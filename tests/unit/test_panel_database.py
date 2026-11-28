@@ -42,21 +42,21 @@ def test_database_loads_and_declares_its_schema() -> None:
 
 
 def test_known_panel_has_drive_packets_that_start_with_the_panel_packet() -> None:
-    entry = DB.entry_for(0x0001, TargetClass.DEFAULT)
+    entry = DB.entry_for(0x0002, TargetClass.DEFAULT)
 
     assert isinstance(entry, PanelEntry)
-    assert (entry.name, entry.width, entry.height, entry.color_scheme) == ("EP42_400x300", 400, 300, 0)
+    assert (entry.name, entry.width, entry.height, entry.color_scheme) == ("EP42B_400x300", 400, 300, 0)
     assert entry.usable and entry.blocked_reason is None
     assert entry.packets[0].packet_type == 0xB1
     assert {p.packet_type for p in entry.packets} <= {0xAE, 0xAF, 0xB0, 0xB1}
-    assert entry.drive_bytes == 1087
+    assert entry.drive_bytes == 1121
     assert entry.target_class is TargetClass.DEFAULT
 
 
 def test_the_bg22_view_has_its_own_packets() -> None:
-    default = DB.entry_for(0x0001, TargetClass.BG22)
+    default = DB.entry_for(0x0002, TargetClass.BG22)
     assert default is not None and default.usable
-    assert default.packets != DB.entry_for(0x0001, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
+    assert default.packets != DB.entry_for(0x0002, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize("target_class", list(TargetClass))
@@ -91,12 +91,12 @@ def test_native_controller_board() -> None:  # Review Focus 4
         "IT8951",
     )
     assert [p.packet_type for p in native.packets] == [0xB3]
-    assert DB.native_controller_for(0x0001) is None
+    assert DB.native_controller_for(0x0002) is None
 
 
 def test_entry_that_does_not_fit_a_class_says_why() -> None:  # Review Focus 2
-    # 0x0001 has no nRF52811 view, and its default packets use WINDOW, which nRF52811 lacks.
-    entry = DB.entry_for(0x0001, TargetClass.NRF52811)
+    # 0x0002 has no nRF52811 view, and its default packets use WINDOW, which nRF52811 lacks.
+    entry = DB.entry_for(0x0002, TargetClass.NRF52811)
 
     assert entry is not None and not entry.usable
     assert entry.packets == ()
@@ -107,8 +107,10 @@ def test_entry_that_does_not_fit_a_class_says_why() -> None:  # Review Focus 2
 
 def test_glass_verified_panels_are_marked() -> None:
     in_file = sum(1 for p in _RAW["panels"].values() if p["targets"]["default"]["verified"] == "glass")
-    entries = [DB.entry_for(i, TargetClass.DEFAULT) for i in DB.panel_ids()]
-    glass = [e for e in entries if e is not None and e.usable and e.verified == "glass"]
+    # Only this file's panels (the nRF52811 file has its own), usable or not: 3.2.0's 0x004E is
+    # glass-verified but its entry status is still "untested".
+    entries = [DB.entry_for(int(key, 16), TargetClass.DEFAULT) for key in _RAW["panels"]]
+    glass = [e for e in entries if e is not None and e.verified == "glass"]
 
     # Which panels are glass-verified is data (a sync may add or drop reports, and the sync PR
     # lists the changes); the code must mark exactly the ones the file marks.
@@ -181,7 +183,7 @@ def test_target_class_for(target: FirmwareTarget | int | None, expected: TargetC
 @pytest.mark.parametrize(
     ("panel_ic_type", "needs"),
     [
-        (0x0001, True),
+        (0x0002, True),
         (999, True),
         (0, False),
         (1000, False),
@@ -197,7 +199,7 @@ def test_needs_drive_data(panel_ic_type: int, needs: bool) -> None:
 
 
 def test_fit_check_names_the_limit() -> None:
-    entry = DB.entry_for(0x0001, TargetClass.DEFAULT)
+    entry = DB.entry_for(0x0002, TargetClass.DEFAULT)
     assert entry is not None
 
     problems = check_drive_packets_fit(entry.packets, TargetClass.DEFAULT, max_steps=3)
@@ -209,7 +211,7 @@ def test_nrf52811_panel_for_a_2x_firmware_nrf_id() -> None:
     assert DB.nrf52811_panel_for(1001) == 0xE002
     assert DB.nrf52811_panel_for(1016) == 0xE011
     assert DB.nrf52811_panel_for(1002) is None  # no preset
-    assert DB.nrf52811_panel_for(0x0001) is None  # not a Firmware_NRF 2.x id
+    assert DB.nrf52811_panel_for(0x0002) is None  # not a Firmware_NRF 2.x id
 
 
 def test_nrf52811_panel_for_prefers_entries_derived_from_the_2x_driver() -> None:
