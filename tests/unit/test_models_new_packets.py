@@ -784,6 +784,7 @@ class TestJsonRoundTrip:
         (0x10, {"has_pwr_latch_dff"}),
         (0x20, {"needs_nm420_init"}),
         (0x41, {"has_pwr_pin", "pwr_pin_active_low"}),  # a Telink tag's rail switch
+        (0x80, {"channel_sounding"}),
     ],
 )
 def test_device_flags_name_every_firmware_bit(flags: int, named: set[str]) -> None:
@@ -798,6 +799,7 @@ def test_device_flags_name_every_firmware_bit(flags: int, named: set[str]) -> No
         "has_pwr_latch_dff",
         "needs_nm420_init",
         "pwr_pin_active_low",
+        "channel_sounding",
     }
 
     assert {name for name in every if getattr(system, name)} == named

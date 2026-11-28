@@ -62,6 +62,17 @@ def test_reads_sht40_at_default_slot() -> None:
     assert readings[0].humidity_percent == 47.1
 
 
+def test_reads_aht20_in_the_sht40_format() -> None:
+    """Firmware 3.2 packs an AHT20 reading exactly as an SHT40 one, default slot 7 included."""
+    config = _config(SensorData(instance_number=0, sensor_type=SensorType.AHT20, bus_id=1))
+
+    readings = read_sensor_values(config, _advertisement())
+
+    assert [(r.sensor_type_enum, r.temperature_c, r.humidity_percent) for r in readings] == [
+        (SensorType.AHT20, 22.4, 47.1)
+    ]
+
+
 def test_reads_sht40_at_relocated_slot() -> None:
     """The offset comes from config, not from the default."""
     config = _config(

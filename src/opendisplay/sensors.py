@@ -41,7 +41,8 @@ class SensorReading:
 
 def _read_one(sensor: SensorData, advertisement: AdvertisementData) -> SensorReading | None:
     """Decode one configured sensor, or None if it has no readable value."""
-    if sensor.sensor_type_enum is not SensorType.SHT40:
+    # The AHT20 writes the SHT40's 3-byte format at the same default slot (structs 2.6).
+    if sensor.sensor_type_enum not in (SensorType.SHT40, SensorType.AHT20):
         return None
 
     reading = advertisement.sht40_reading(sensor.sht40_msd_start_byte)
