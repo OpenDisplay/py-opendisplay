@@ -23,6 +23,7 @@ from opendisplay.exceptions import FrameLayoutError
 from opendisplay.models.capabilities import DeviceCapabilities
 from opendisplay.models.config import DisplayConfig
 from opendisplay.models.enums import ColorScheme, FrameScan, RowOrder
+from opendisplay.models.firmware_form import config_for_firmware
 from opendisplay.models.frame_layout import IDENTITY, FrameLayout
 from opendisplay.models.panel_drive import CalibrationEntry, DisplayCalibration
 from opendisplay.models.profile import build_profile
@@ -330,24 +331,23 @@ def _db_with_layout(panel: str, layout: dict[str, int]) -> PanelDatabase:
     return PanelDatabase(doc)
 
 
-def test_a_scheme_8_config_migrates_to_bwgbry_halves() -> None:
-    db = PanelDatabase.load()
+def test_a_scheme_8_config_on_3_2_needs_a_rewrite_only() -> None:
+    db = _db_with_layout("0x0002", {"frame_split": 1})
     config = _config(displays=[_display(panel_ic_type=0x0002, color_scheme=8)])
     plan = plan_migration(config, build_profile(FW32, config, None), db)
 
-    assert (plan.needed, plan.blocked, plan.color_scheme) == (True, False, 4)
-    assert plan.frame_layout == FrameLayout(frame_split=1)
-    assert "color scheme 8 becomes 4" in plan.reason
+    # The preset's HALVES is what scheme 8 already means: no layout to write, only the form.
+    assert (plan.needed, plan.blocked, plan.frame_layout) == (True, False, None)
+    assert "colour scheme 8" in plan.reason
 
-    migrated = apply_migration(config, plan).displays[0]
-    assert (migrated.color_scheme, migrated.frame_split, migrated.part_width) == (4, 1, 0)
-    assert migrated.frame_layout == FrameLayout(frame_split=1)
-    # Encoding the migrated display gives the bytes scheme 8 sent.
+    # The write stores it as 4 + HALVES; encoding that gives the bytes scheme 8 sent.
+    written = config_for_firmware(apply_migration(config, plan), FW32).displays[0]
+    assert (written.color_scheme, written.frame_layout) == (4, FrameLayout(frame_split=1))
     indices = RNG.integers(0, 6, size=(4, 8), dtype=np.uint8)
     lut = np.array([0, 1, 2, 3, 5, 6], dtype=np.uint8)
-    assert encode_4bpp(_p(indices), True, migrated.frame_layout) == _retired_half_planes(lut[indices])
+    assert encode_4bpp(_p(indices), True, written.frame_layout) == _retired_half_planes(lut[indices])
 
-    again = apply_migration(config, plan)
+    again = config_for_firmware(apply_migration(config, plan), FW32)
     assert not plan_migration(again, build_profile(FW32, again, None), db).needed
 
 
@@ -356,10 +356,11 @@ def test_firmware_before_3_2_keeps_scheme_8(minor: int) -> None:
     """3.0 and 3.1 route the two halves by scheme 8 and ignore the layout bytes."""
     db = _db_with_layout("0x0002", {"frame_split": 1})
     config = _config(displays=[_display(panel_ic_type=0x0002, color_scheme=8)])
-    plan = plan_migration(config, build_profile({**FW3, "major": 3, "minor": minor}, config, None), db)
+    firmware = {**FW3, "major": 3, "minor": minor}
+    plan = plan_migration(config, build_profile(firmware, config, None), db)
 
-    assert (plan.color_scheme, plan.frame_layout) == (None, None)
-    assert apply_migration(config, plan).displays[0].color_scheme == 8
+    assert plan.frame_layout is None and "colour scheme 8" not in plan.reason
+    assert config_for_firmware(apply_migration(config, plan), firmware).displays[0].color_scheme == 8
 
 
 def test_the_preset_frame_layout_is_written_and_a_mismatch_needs_migration() -> None:
@@ -385,7 +386,7 @@ def test_an_entry_without_frame_layout_leaves_the_stored_layout() -> None:
     db = PanelDatabase.load()
     entry = db.entry_for(0x0002, TargetClass.DEFAULT)
     assert entry is not None and entry.frame_layout is None
-    assert display_layout_fix(_display(frame_scan=2), entry) == (None, None)
+    assert display_layout_fix(_display(frame_scan=2), entry) is None
 
 
 def test_an_invalid_preset_frame_layout_blocks_the_entry() -> None:

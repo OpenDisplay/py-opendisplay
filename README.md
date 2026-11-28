@@ -475,12 +475,14 @@ before sending it (`opendisplay.encoding.layout`). All zero is the plain row-maj
 other panel uses. An undefined value is refused with `FrameLayoutError` before dithering.
 
 Colour scheme 8 (`BWGBRY_SPLIT`, the dual-controller Spectra 6 panels such as the EE02 and the
-reTerminal E1004) is BWGBRY with `frame_split` HALVES. Firmware 2.x and Firmware_Unified 3.0/3.1
-still need scheme 8, and the library keeps encoding it for them. **Firmware 3.2 refuses it**:
-after updating such a display to 3.2 it shows no boot screen and refuses uploads until the config
-is rewritten. `opendisplay migrate` does that on 3.2 and later (scheme 4 with `frame_split` 1, the
-same bytes on the wire). It also writes the layout a panel's preset needs, for example the
-GDEY0579F52 5.79" BWRY (`0x004E`, split + FOLD).
+reTerminal E1004) is BWGBRY with `frame_split` HALVES, the same frame. Firmware 2.x and
+Firmware_Unified 3.0/3.1 need scheme 8; firmware 3.2 refuses it and takes scheme 4 + HALVES. The
+library reads either and **writes whichever form the device's firmware takes**, so a config
+written through it is always right for that device. A display updated to 3.2 while it stores
+scheme 8 shows no boot screen and refuses uploads until its config is written again; an upload
+then fails with a message that says so, and `opendisplay migrate` (or any config write) fixes it.
+`migrate` also writes the layout a panel's preset needs, for example the GDEY0579F52 5.79" BWRY
+(`0x004E`, split + FOLD).
 
 Partial updates fall back to a full frame on a layout that moves pixels.
 

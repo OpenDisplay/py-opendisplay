@@ -33,6 +33,7 @@ from ..models.capabilities import DeviceCapabilities
 from ..models.config import GlobalConfig
 from ..models.enums import BoardManufacturer, ColorScheme, FitMode, NfcRecordType, RefreshMode, Rotation
 from ..models.firmware import FirmwareVersion
+from ..models.firmware_form import config_for_firmware
 from ..models.ident import DeviceIdent
 from ..models.led_flash import LedFlashConfig
 from ..partial import (
@@ -450,6 +451,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             config=self._config,
             color_scheme=self._capabilities.color_scheme if self._capabilities else None,
             name=self.mac_address,
+            firmware=self._fw_version,
         )
 
     def _session_timeout_seconds(self) -> int:
@@ -1184,7 +1186,8 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         ``config=`` or ``capabilities=`` to skip interrogation).
 
         Args:
-            config: GlobalConfig to write to device
+            config: GlobalConfig to write to device; written in the form the firmware takes
+                (``config_for_firmware``: colour scheme 8 or 4 + frame_split HALVES)
 
         Raises:
             ValueError: If config serialization fails or exceeds size limit
@@ -1207,7 +1210,8 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         if not config.displays:
             raise ValueError("Config must have at least one display")
 
-        # Serialize config to binary
+        if self._fw_version is not None:  # colour scheme 8 or 4 + HALVES, as this firmware takes it
+            config = config_for_firmware(config, self._fw_version)
         config_data = serialize_config(config)
 
         _LOGGER.info(
