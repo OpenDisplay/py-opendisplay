@@ -39,6 +39,7 @@ from .enums import (
     get_board_type_name,
     get_manufacturer_name,
 )
+from .frame_layout import FrameLayout
 from .panel_drive import (
     PACKET_TYPE_ACTION_TABLE,
     PACKET_TYPE_DISPLAY_CALIBRATION,
@@ -122,6 +123,11 @@ class SystemConfig:
         it so far; ESP32, Nordic and BG22 still drive ``pwr_pin`` HIGH.
         """
         return bool(self.device_flags & 0x40)
+
+    @property
+    def channel_sounding(self) -> bool:
+        """BLE Channel Sounding reflector on nRF54L firmware (bit 7, protocol structs 2.7)."""
+        return bool(self.device_flags & 0x80)
 
     @property
     def ic_type_enum(self) -> ICType | int:
@@ -323,7 +329,7 @@ class PowerOption:
 
 
 @dataclass
-class DisplayConfig:
+class DisplayConfig:  # pylint: disable=too-many-instance-attributes
     """Display configuration (TLV packet type 0x20, repeatable max 4).
 
     Size: 46 bytes (packed struct from firmware)
@@ -349,7 +355,20 @@ class DisplayConfig:
     clk_pin: int  # uint8
     reserved_pins: bytes  # 7 reserved pins
     full_update_mC: int  # uint16 (milli-coulombs per full update)
-    reserved: bytes  # 13 bytes
+    reserved: bytes  # 4 bytes (offsets 42-45); a reader must refuse non-zero ones
+    # Frame layout (protocol structs 2.5, offsets 33-41): the byte order the panel takes.
+    frame_split: int = 0  # uint8, FrameSplit
+    frame_scan: int = 0  # uint8, FrameScan bits
+    part_width: int = 0  # uint16 LE, px; 0 = pixel_width / parts
+    part_stride: int = 0  # uint16 LE, px; 0 = part_width
+    plane_invert: int = 0  # uint8, PlaneInvert bits
+    pixel_pack: int = 0  # uint8, PixelPack
+    row_order: int = 0  # uint8, RowOrder
+
+    @property
+    def frame_layout(self) -> FrameLayout:
+        """The frame layout fields, unchecked (``FrameLayout.check_defined`` refuses bad ones)."""
+        return FrameLayout.from_display(self)
 
     @property
     def supports_streaming_decompression(self) -> bool:
@@ -486,7 +505,14 @@ class DisplayConfig:
             clk_pin=data[23],
             reserved_pins=data[24:31],  # pins 2-8
             full_update_mC=int.from_bytes(data[31:33], "little"),
-            reserved=data[33:46],
+            frame_split=data[33],
+            frame_scan=data[34],
+            part_width=int.from_bytes(data[35:37], "little"),
+            part_stride=int.from_bytes(data[37:39], "little"),
+            plane_invert=data[39],
+            pixel_pack=data[40],
+            row_order=data[41],
+            reserved=data[42:46],
         )
 
 
@@ -563,7 +589,7 @@ class SensorData:
         Mirrors the firmware's sht40_msd_start(): 0 and 0xFF both mean "use the
         default slot", so callers never have to re-derive that rule.
 
-        This rule is specific to the SHT40. The fuel gauges (BQ27220, NPM1300)
+        The AHT20 (firmware 3.2) follows the same rule and format. The fuel gauges (BQ27220, NPM1300)
         read msd_data_start_byte literally -- 0 means byte 0, and 0xFF means
         "do not publish" -- so they must not use this property.
         """
