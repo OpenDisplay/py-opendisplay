@@ -28,6 +28,7 @@ library keeps raw (see ``GlobalConfig.action_table`` and ``GlobalConfig.display_
 from __future__ import annotations
 
 import struct
+import zlib
 from dataclasses import dataclass
 from typing import ClassVar, Self
 
@@ -50,6 +51,16 @@ COLOR_SCHEME_INHERIT = 0xFF
 LUT_SLOT_NONE = 0xFF
 
 MAX_PASSES = 8
+
+#: ``display_mode.seq_len`` bit 15: the sequence is stored as a raw DEFLATE stream (structs 2.8).
+MODE_SEQ_COMPRESSED = 0x8000
+
+#: ``display_mode.seq_len`` bits 14..0: the stored length of the sequence, compressed or not.
+MODE_SEQ_LEN_MASK = 0x7FFF
+
+#: The most a compressed sequence may inflate to: the firmware inflates it whole into a buffer of
+#: at most this size (``OD_LUT_MAX_BYTES``) and treats a mode that does not fit as absent.
+MODE_SEQ_INFLATE_MAX = 1024
 
 
 @dataclass(frozen=True)
@@ -87,6 +98,30 @@ def _require(body: bytes, size: int, name: str) -> None:
         raise ValueError(f"{name} body too short: {len(body)} bytes (need at least {size})")
 
 
+def inflate_mode_sequence(stored: bytes) -> bytes:
+    """Inflate a compressed display_mode sequence the way the firmware does.
+
+    ``stored`` is a raw DEFLATE stream (RFC 1951, no zlib header). The firmware inflates it
+    whole into a buffer of :data:`MODE_SEQ_INFLATE_MAX` bytes and treats the mode as absent when
+    the stream does not inflate, is cut short, inflates to nothing or does not fit.
+
+    Raises:
+        ValueError: In each of those cases
+    """
+    inflater = zlib.decompressobj(wbits=-10)
+    try:
+        sequence = inflater.decompress(stored, MODE_SEQ_INFLATE_MAX)
+    except zlib.error as err:
+        raise ValueError(f"compressed drive sequence does not inflate: {err}") from err
+    if inflater.unconsumed_tail:
+        raise ValueError(f"compressed drive sequence inflates past {MODE_SEQ_INFLATE_MAX} bytes")
+    if not inflater.eof:
+        raise ValueError("compressed drive sequence is truncated")
+    if not sequence:
+        raise ValueError("compressed drive sequence inflates to nothing")
+    return sequence
+
+
 @dataclass(frozen=True)
 class DisplayMode:
     """One drive mode of a display (packet 0xAE)."""
@@ -101,7 +136,8 @@ class DisplayMode:
     temp_policy: int  # what the device does outside the window: 0 advisory, 1 substitute, 2 reject
     lut_slots: tuple[int, ...]  # waveform slot per pass; LUT_SLOT_NONE = none
     vsn1: tuple[int, ...]  # per-pass waveform byte-3 patch value; 0 = none
-    sequence: bytes  # encoded drive sequence, executed by the firmware
+    sequence: bytes  # encoded drive sequence, executed by the firmware (inflated when stored compressed)
+    sequence_compressed: bool = False  # whether the packet stores ``sequence`` deflated (seq_len bit 15)
 
     _HEAD: ClassVar[struct.Struct] = struct.Struct("<BB12sBBbbB8s8sH")
 
@@ -119,12 +155,20 @@ class DisplayMode:
     def from_body(cls, body: bytes) -> Self:
         """Parse a display_mode packet body.
 
+        A sequence stored compressed (``seq_len`` bit 15) is inflated, so ``sequence`` is always
+        the steps the firmware executes. Bytes after the stored sequence (the mode tail) are
+        not read here.
+
         Raises:
-            ValueError: If the body is shorter than its head or its declared sequence
+            ValueError: If the body is shorter than its head or its declared sequence, or a
+                compressed sequence does not inflate (see :func:`inflate_mode_sequence`)
         """
         _require(body, cls._HEAD.size, "display_mode")
         instance, index, name, scheme, passes, t_min, t_max, policy, slots, vsn1, seq_len = cls._HEAD.unpack_from(body)
-        _require(body, cls._HEAD.size + seq_len, "display_mode")
+        stored_len = seq_len & MODE_SEQ_LEN_MASK
+        _require(body, cls._HEAD.size + stored_len, "display_mode")
+        compressed = bool(seq_len & MODE_SEQ_COMPRESSED)
+        stored = body[cls._HEAD.size : cls._HEAD.size + stored_len]
         used = min(passes, MAX_PASSES)
         return cls(
             instance_number=instance,
@@ -137,7 +181,8 @@ class DisplayMode:
             temp_policy=policy,
             lut_slots=tuple(slots[:used]),
             vsn1=tuple(vsn1[:used]),
-            sequence=body[cls._HEAD.size : cls._HEAD.size + seq_len],
+            sequence=inflate_mode_sequence(stored) if compressed else stored,
+            sequence_compressed=compressed,
         )
 
 
