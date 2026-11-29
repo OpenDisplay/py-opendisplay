@@ -26,7 +26,7 @@ ALPHA_CONFIG = parse_config_response(
 IDENT_MAX_CONFIG_600 = parse_read_ident(bytes.fromhex("0046040100295802800303"))
 IDENT_MAX_STEPS_3 = parse_read_ident(bytes.fromhex("004604010029a00f030003"))
 GLASS_PANEL = 0x001E  # glass on the default class
-EQUIVALENT_PANEL = 0x0001  # EP42_400x300
+EQUIVALENT_PANEL = 0x0045  # EP397_800x480, "equivalent", not seen on glass
 
 
 def _esp32(panel_ic_type: int = EQUIVALENT_PANEL, **overrides: object) -> GlobalConfig:
@@ -175,7 +175,7 @@ def test_panel_override_replaces_existing_drive_packets() -> None:
 
 
 def test_drive_packets_that_do_not_run_on_the_target_are_replaced() -> None:
-    # 0x0001's default-class packets use WINDOW, which BG22 does not implement.
+    # 0x0002's default-class packets use WINDOW, which BG22 does not implement.
     default = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
     system = dataclasses.replace(_config().system, ic_type=ICType.EFR32BG22)
     config = _esp32(system=system, length_prefixed_packets=list(default))
@@ -255,7 +255,7 @@ def test_check_fits_uses_the_identity_limits() -> None:
 def test_apply_refuses_packets_that_do_not_run_on_the_target() -> None:
     config = _esp32()
     plan = plan_migration(config, build_profile(FW3, config, None), DB)
-    bad = dataclasses.replace(plan, target_class=TargetClass.NRF52811)  # 0x0001 default packets use WINDOW
+    bad = dataclasses.replace(plan, target_class=TargetClass.NRF52811)  # 0x0002 default packets use WINDOW
 
     with pytest.raises(ValueError, match="does not run on this target"):
         apply_migration(config, bad)

@@ -1,7 +1,7 @@
 """The panel drive database: which drive packets make a panel draw on firmware 3.0."""
 
 from .database import NativeController, PanelDatabase, PanelEntry, TargetClass, target_class_for
-from .migration import MigrationPlan, apply_migration, check_fits, plan_migration
+from .migration import MigrationPlan, apply_migration, check_fits, display_layout_fix, plan_migration
 
 __all__ = [
     "MigrationPlan",
@@ -11,6 +11,7 @@ __all__ = [
     "TargetClass",
     "apply_migration",
     "check_fits",
+    "display_layout_fix",
     "plan_migration",
     "target_class_for",
 ]

@@ -25,7 +25,7 @@ from opendisplay.protocol.config_serializer import serialize_config
 DB = PanelDatabase.load()
 KEY = bytes(range(1, 17))
 GLASS_PANEL = 0x001E
-EQUIVALENT_PANEL = 0x0001
+EQUIVALENT_PANEL = 0x0045  # EP397_800x480, "equivalent", not seen on glass
 
 
 def _security(**overrides: Any) -> SecurityConfig:
@@ -218,7 +218,7 @@ def test_equivalent_panel_is_not_written_when_the_confirmation_is_declined(
 
     assert exit_info.value.code == 1
     assert device.written == []
-    assert "EP42_400x300" in prompts[0] and "0x0001" in prompts[0]
+    assert "EP397_800x480" in prompts[0] and "0x0045" in prompts[0]
     assert "byte-identically" in prompts[0] and "nobody has watched" in prompts[0]
 
 

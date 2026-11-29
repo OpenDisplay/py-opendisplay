@@ -34,6 +34,7 @@ from ..firmware.releases import BoardRelease, ReleaseManifest
 from ..models.config import GlobalConfig
 from ..models.config_json import config_from_json, config_to_json
 from ..models.enums import ColorScheme, ICType
+from ..models.firmware_form import config_for_firmware
 from ..ota import perform_silabs_ota
 from ..panels import PanelDatabase, apply_migration, plan_migration
 from ..protocol.config_serializer import serialize_config
@@ -472,7 +473,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         subject = f"{plan.panel_ic_type:#06x}" if plan.panel_ic_type is not None else ""
         if plan.needs_confirmation and f"untested_panel:{subject}" not in self._accepted:
             return rq.NeedConfirmation(reason="untested_panel", detail=plan.reason, subject=subject)
-        config = apply_migration(start, plan) if plan.needed else start
+        config = config_for_firmware(apply_migration(start, plan) if plan.needed else start, dev.profile.firmware)
         stored = dev.config.cached
         if stored is not None and serialize_config(stored) == serialize_config(config):
             self._done.add(Step.CONFIGURE_DISPLAY)  # nothing to write; the device says otherwise

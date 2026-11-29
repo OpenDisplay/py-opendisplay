@@ -32,8 +32,11 @@ from ..models.config import (
 )
 from ..models.enums import (
     ColorScheme,
+    PlaneInvert,
     RefreshMode,
 )
+from ..models.firmware import FirmwareVersion
+from ..models.firmware_form import config_for_firmware
 from ..partial import (
     PARTIAL_FLAG_COMPRESSED,
     PartialRegion,
@@ -115,6 +118,8 @@ class UploadTarget:
     """``None`` when the device's capabilities are not known."""
     name: str
     """The device address, for log lines."""
+    firmware: FirmwareVersion | None = None
+    """``None`` when the firmware version was not read."""
 
 
 class UploadTimeouts(Protocol):  # pylint: disable=too-few-public-methods
@@ -259,6 +264,26 @@ class Uploader:
             and self._channel.transport.max_frame <= DEFAULT_MAX_FRAME
         )
 
+    def refuse_config_in_other_form(self) -> None:
+        """Refuse an upload the firmware cannot draw because of the form its config is stored in.
+
+        A config stored as colour scheme 8 on firmware 3.2 (or as scheme 4 + frame_split HALVES
+        before 3.2) keeps the device reachable but not drawing, and the firmware's NACK is a
+        generic panel error. Any config write fixes it (``config_for_firmware``).
+
+        Raises:
+            ProtocolError: Saying so, before anything is sent.
+        """
+        target = self._target()
+        if target.firmware is None or target.config is None:
+            return
+        if config_for_firmware(target.config, target.firmware) is not target.config:
+            raise ProtocolError(
+                "The display's config is stored in a form this firmware cannot draw (colour scheme 8 and "
+                "firmware 3.2 or later, or scheme 4 with frame_split HALVES before 3.2). Write the config "
+                "again, for example with `opendisplay migrate`, and the library stores the right form."
+            )
+
     async def upload_prepared(
         self,
         image_data: bytes,
@@ -274,7 +299,12 @@ class Uploader:
         With a ``state`` a full upload commits a new etag, so the next upload can
         be a partial one against this frame. It refreshes in the requested mode;
         PARTIAL is not a mode for a whole new frame, so that request refreshes FULL.
+
+        Raises:
+            ProtocolError: The stored config is in a form this firmware cannot draw
+                (``refuse_config_in_other_form``).
         """
+        self.refuse_config_in_other_form()
         if state is None:
             await self.dispatch_upload(image_data, refresh_mode, compress, compressed_data, progress_callback)
             _LOGGER.info("Image upload complete")
@@ -467,6 +497,10 @@ class Uploader:
             region.color_scheme,
         )
 
+        if display.plane_invert & PlaneInvert.PLANE_0:
+            # The panel takes its one plane bit-inverted, in a partial window as in a full frame.
+            old_rect_bytes = bytes(b ^ 0xFF for b in old_rect_bytes)
+            new_rect_bytes = bytes(b ^ 0xFF for b in new_rect_bytes)
         logical_stream = build_partial_logical_stream(old_rect_bytes, new_rect_bytes)
         # A partial stream rides inside the 0x76 initial bytes; firmware only
         # accepts a <= 9-bit zlib window, so always use a 9-bit window (a 15-bit

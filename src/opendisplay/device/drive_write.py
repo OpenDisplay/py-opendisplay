@@ -71,7 +71,9 @@ async def drive_write(  # pylint: disable=too-many-arguments
         DriveModeTemperatureError, DriveSequenceUnsupportedError, PanelBusyError,
         NeedsMigrationError: The device refused the START.
         InvalidResponseError: Another refusal, or the device expects another pass count.
+        ProtocolError: The stored config is in a form this firmware cannot draw; nothing was sent.
     """
+    uploader.refuse_config_in_other_form()
     compressed = stream is not None
     if stream is not None:
         room = channel.start_payload_limit() - _START_HEAD

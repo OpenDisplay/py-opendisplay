@@ -15,6 +15,7 @@ from .exceptions import OpenDisplayError
 from .firmware.download import ReleaseDownloader
 from .models.config import GlobalConfig
 from .models.config_json import config_from_json, config_to_json
+from .models.firmware_form import config_for_firmware
 from .models.panel_drive import LengthPrefixedPacket
 from .panels import MigrationPlan, PanelDatabase, PanelEntry, apply_migration, plan_migration
 from .protocol import config_parser as packet_ids
@@ -98,6 +99,9 @@ def _print_plan(plan: MigrationPlan) -> None:
         )
     if plan.remap_panel_ic_type is not None:
         _console.print(f"Display panel id becomes {plan.remap_panel_ic_type:#06x}")
+    if plan.frame_layout is not None:
+        fields = ", ".join(f"{k}={v}" for k, v in plan.frame_layout.to_mapping().items() if v)
+        _console.print(f"Display frame layout becomes {fields or 'all zero'}")
     for packet in plan.add:
         _console.print(f"  Add    {_describe(packet)}")
     for packet in plan.remove:
@@ -271,6 +275,7 @@ async def _migrate_connected(dev: Any, args: argparse.Namespace, backup: GlobalC
 async def _restore(dev: Any, backup: GlobalConfig, *, dry_run: bool) -> None:
     """Write a backup that needs no migration, unless the device already stores exactly it."""
     stored = dev.config.cached
+    backup = config_for_firmware(backup, dev.profile.firmware)  # the form a write would store
     if stored is not None and serialize_config(stored) == serialize_config(backup):
         _console.print("The device already stores this backup: already stored, nothing written.")
         return

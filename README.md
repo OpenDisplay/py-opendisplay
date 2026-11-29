@@ -464,6 +464,31 @@ config and reads it back. `plan_migration(db)` takes a database:
 `await PanelDatabase.for_release(manifest, fetch)` builds it from a release (falling back to the
 bundled copy), `PanelDatabase.load()` is the bundled copy.
 
+#### Frame layout and firmware 3.2
+
+Some panels take their frame in a different byte order: split across two controllers, rows
+folded from both ends, column-major, mirrored, LSB-first or one pixel per nibble. Firmware 3.2
+(protocol structs 2.5) describes this in the display packet (0x20) with `frame_split`,
+`frame_scan`, `part_width`, `part_stride`, `plane_invert`, `pixel_pack` and `row_order`. The
+device forwards uploaded bytes unchanged, so the library lays every frame out in that order
+before sending it (`opendisplay.encoding.layout`). All zero is the plain row-major frame every
+other panel uses. An undefined value is refused with `FrameLayoutError` before dithering.
+
+Colour scheme 8 (`BWGBRY_SPLIT`, the dual-controller Spectra 6 panels such as the EE02 and the
+reTerminal E1004) is BWGBRY with `frame_split` HALVES, the same frame. Firmware 2.x and
+Firmware_Unified 3.0/3.1 need scheme 8; firmware 3.2 refuses it and takes scheme 4 + HALVES. The
+library reads either and **writes whichever form the device's firmware takes**, so a config
+written through it is always right for that device. An update through the library
+(`firmware.update()`, `opendisplay update`, Home Assistant) writes the config again in the new
+firmware's form right after the update, and `UpdateResult.detail` says so. A display updated to
+3.2 another way (the website, USB) while it stores scheme 8 shows no boot screen and refuses
+uploads until its config is written again; an upload then fails with a message that says so, and
+`opendisplay migrate` (or any config write) fixes it.
+`migrate` also writes the layout a panel's preset needs, for example the GDEY0579F52 5.79" BWRY
+(`0x004E`, split + FOLD).
+
+Partial updates fall back to a full frame on a layout that moves pixels.
+
 ### Firmware 3.0 security (claiming a display)
 
 Firmware 3.0 replaces the 2.x key with a key the display generates itself. A display without a key

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ..exceptions import OpenDisplayError
 from ..models.config import GlobalConfig, SecurityConfig, WifiConfig
+from ..models.firmware_form import config_for_firmware
 from ..protocol import config_parser as packet_ids
 from ..protocol.config_serializer import serialize_config
 
@@ -117,6 +118,7 @@ async def write_and_verify(dev: Device, config: GlobalConfig) -> bool:
     Raises:
         ConfigMismatchError: Anything but the 0x27 differs; the write may have been interrupted.
     """
+    config = config_for_firmware(config, dev.profile.firmware)  # the form the write stores
     await dev.config.write(config)
     stored = await dev.config.read()
     if without_security(stored) != without_security(config):

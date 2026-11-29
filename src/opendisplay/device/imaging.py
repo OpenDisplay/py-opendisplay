@@ -20,6 +20,7 @@ from ..encoding import (
     fit_image,
     normalize_source_image,
 )
+from ..encoding.layout import normalize_split_scheme, resolve_layout, scheme_geometry
 from ..encoding.multipass import SCHEME_BWRY16, encode_multipass, mode_palette
 from ..exceptions import ImageEncodingError
 from ..models.capabilities import DeviceCapabilities
@@ -84,6 +85,7 @@ def _capabilities_from_config(config: GlobalConfig) -> DeviceCapabilities:
         color_scheme=color_scheme,
         rotation=rotation.value if isinstance(rotation, Rotation) else 0,
         bwry_codes=panel.code_map if panel is not None else None,
+        frame_layout=display.frame_layout,
     )
 
 
@@ -109,7 +111,6 @@ _DIRECT_WRITE_PIXELS_PER_BYTE: dict[ColorScheme, int] = {
     ColorScheme.BWY: 8,
     ColorScheme.BWRY: 4,
     ColorScheme.BWGBRY: 2,
-    ColorScheme.BWGBRY_SPLIT: 2,
     ColorScheme.SEVEN_COLOR: 2,
     ColorScheme.GRAYSCALE_16: 2,
 }
@@ -237,10 +238,13 @@ def prepare_image(
             a full panel.
 
     Returns:
-        Tuple of (uncompressed_data, compressed_data or None, processed_image)
+        Tuple of (uncompressed_data, compressed_data or None, processed_image). The data is laid
+        out by the display's frame layout (``capabilities.frame_layout``), so its size is the
+        laid-out frame size.
 
     Raises:
         RuntimeError: If config has no display information
+        FrameLayoutError: A frame layout the scheme cannot take
         ValueError: If ``dither_mode`` is unknown, or ``tone``/``gamut`` is outside 0.0–1.0
         TypeError: If ``tone`` or ``gamut`` is not a number (e.g. the 6.x ``"auto"``)
     """
@@ -252,9 +256,13 @@ def prepare_image(
     if panel_ic_type is None and config is not None and config.displays:
         panel_ic_type = config.displays[0].panel_ic_type
 
+    # Scheme 8 (2.x, Firmware_Unified 3.0/3.1) packs as BWGBRY in two halves.
+    scheme, layout = normalize_split_scheme(capabilities.color_scheme, capabilities.frame_layout)
+    color_scheme = ColorScheme(scheme)
+    # Refuse a layout before the (slow) dither, not after it.
+    scheme_geometry(layout, color_scheme, capabilities.width, capabilities.height)
     image = _fit_for_display(image, capabilities, rotate, fit)
 
-    color_scheme = capabilities.color_scheme
     if color_scheme == ColorScheme.GRAYSCALE_4 and panel_ic_type is not None and panel_ic_type not in PANELS_4GRAY:
         _LOGGER.warning(
             "Panel IC 0x%04x is not a known 4-gray panel. GRAYSCALE_4 encoding may not display correctly.",
@@ -281,18 +289,18 @@ def prepare_image(
 
     # Encode to device format
     if color_scheme in (ColorScheme.BWR, ColorScheme.BWY):
-        plane1, plane2 = encode_bitplanes(dithered, color_scheme)
+        plane1, plane2 = encode_bitplanes(dithered, color_scheme, layout)
         image_data = plane1 + plane2
     elif color_scheme == ColorScheme.GRAYSCALE_4:
         # Two pre-split 1-bit planes concatenated; firmware streams the halves to PLANE_0/PLANE_1.
-        image_data = b"".join(encode_gray4_bitplanes(dithered, get_gray4_codes(panel_ic_type)))
+        image_data = b"".join(encode_gray4_bitplanes(dithered, get_gray4_codes(panel_ic_type), layout))
     elif color_scheme == ColorScheme.BWRY:
         # Some YR panels (0x001D) use a native 4-color code order with
         # yellow/red swapped relative to the dither palette; apply the per-panel
         # code table so the firmware's raw-nibble direct write shows the right color.
-        image_data = encode_2bpp(dithered, codes=_bwry_codes(capabilities, panel_ic_type))
+        image_data = encode_2bpp(dithered, codes=_bwry_codes(capabilities, panel_ic_type), layout=layout)
     else:
-        image_data = encode_image(dithered, color_scheme)
+        image_data = encode_image(dithered, color_scheme, layout)
 
     # Optionally compress
     compressed_data = None
@@ -349,9 +357,11 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
     (``encoding.multipass``). A single-pass mode is its scheme's normal frame (``prepare_image``).
 
     Returns:
-        The uncompressed frames, concatenated, and the dithered preview.
+        The uncompressed frames, concatenated, and the dithered preview. Each pass frame is laid
+        out by the display's frame layout before the frames are concatenated.
 
     Raises:
+        FrameLayoutError: A frame layout the frames cannot take.
         ImageEncodingError: A multi-pass mode without a 0xB0 calibration packet or with a scheme
             other than BWRY16, or a single-pass mode whose scheme is not the display's.
     """
@@ -393,10 +403,16 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
             f"Drive mode '{mode.name}' has {mode.passes} passes but the config has no 0xB0 calibration "
             "packet for it, so its colours are unknown"
         )
-    image = _fit_for_display(image, _capabilities_from_config(config), rotate, fit)
+    capabilities = _capabilities_from_config(config)
+    layout = capabilities.frame_layout
+    resolve_layout(layout, 2, capabilities.width, capabilities.height)
+    # Columns past the panel's edge get the BWRY white of the panel's code_map.
+    white = _bwry_codes(capabilities, config.displays[0].panel_ic_type)[1]
+    image = _fit_for_display(image, capabilities, rotate, fit)
     dithered = dither_image(
         image,
         mode_palette(calibration),
         DitherOptions(mode=dither_mode, serpentine=serpentine, exposure=exposure, saturation=saturation),
     )
-    return encode_multipass(np.asarray(dithered), calibration, mode.passes), dithered
+    frames = encode_multipass(np.asarray(dithered), calibration, mode.passes, layout=layout, white=white)
+    return frames, dithered

@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from typing import Final
 
 from ..models.config import DisplayConfig, GlobalConfig
+from ..models.firmware import FirmwareVersion
+from ..models.firmware_form import config_for_firmware, knows_frame_layout
+from ..models.frame_layout import FrameLayout
 from ..models.ident import FirmwareTarget
 from ..models.panel_drive import (
     PACKET_TYPE_DISPLAY_CALIBRATION,
@@ -73,6 +76,8 @@ class MigrationPlan:  # pylint: disable=too-many-instance-attributes
             2.x sent, but nobody has watched this panel draw with it.
         remap_panel_ic_type: The id that replaces the display's ``panel_ic_type`` in 0x20, when
             it changes (a Firmware_NRF 2.x id, or a panel the caller named).
+        frame_layout: The frame layout written into the display's 0x20, when the entry's
+            ``frame_layout`` differs from the stored one (firmware 3.2 and later).
     """
 
     needed: bool
@@ -85,6 +90,54 @@ class MigrationPlan:  # pylint: disable=too-many-instance-attributes
     remove: tuple[LengthPrefixedPacket, ...] = ()
     needs_confirmation: bool = False
     remap_panel_ic_type: int | None = None
+    frame_layout: FrameLayout | None = None
+
+
+# Any firmware that reads the frame layout: the form a preset's layout is compared in.
+_LAYOUT_AWARE: Final[FirmwareVersion] = {"major": 3, "minor": 2, "patch": 0, "sha": ""}
+
+
+def display_layout_fix(display: DisplayConfig, entry: PanelEntry | NativeController | None) -> FrameLayout | None:
+    """The frame layout a migration writes into a display's 0x20, ``None`` = unchanged.
+
+    ``display`` is in the form firmware 3.2 takes (``config_for_firmware``), so a scheme-8
+    display already reads as BWGBRY + HALVES. An entry without a ``frame_layout`` leaves the
+    stored layout alone.
+    """
+    if not isinstance(entry, PanelEntry) or entry.frame_layout is None or entry.frame_layout == display.frame_layout:
+        return None
+    return entry.frame_layout
+
+
+def _with_display_fix(
+    plan: MigrationPlan, config: GlobalConfig, profile: DeviceProfile, db: PanelDatabase
+) -> MigrationPlan:
+    """``plan`` with the 0x20 rewrites this firmware needs; a changed 0x20 is a needed migration.
+
+    A config stored in another firmware's form (colour scheme 8 on 3.2) is rewritten as it is:
+    the config write puts it in this firmware's form. On 3.2 and later the preset's frame layout
+    is written too.
+    """
+    if plan.blocked or not config.displays:
+        return plan
+    current = config_for_firmware(config, profile.firmware)
+    what = []
+    if current is not config:
+        what.append(
+            "the config is stored in the form older firmware takes (colour scheme 8); it is rewritten "
+            "as colour scheme 4 with frame_split HALVES"
+        )
+    layout = None
+    if knows_frame_layout(profile.firmware) and plan.panel_ic_type is not None:
+        entry = plan.entry if plan.entry is not None else db.entry_for(plan.panel_ic_type, plan.target_class)
+        layout = display_layout_fix(config_for_firmware(config, _LAYOUT_AWARE).displays[0], entry)
+        if layout is not None:
+            what.append("the frame layout differs from the panel's preset")
+    if not what:
+        return plan
+    note = "; ".join(what)
+    reason = f"{plan.reason}; {note}" if plan.needed else note
+    return dataclasses.replace(plan, needed=True, reason=reason, frame_layout=layout)
 
 
 def _limits(profile: DeviceProfile) -> tuple[int | None, bool | None]:
@@ -187,6 +240,8 @@ def plan_migration(
         panel_ic_type: The panel to migrate to, overriding the config's.
     """
     plan = _plan(config, profile, db, panel_ic_type)
+    if config is not None and profile.generation is Generation.V3:
+        plan = _with_display_fix(plan, config, profile, db)
     if plan.blocked and profile.target is None:
         return dataclasses.replace(plan, reason=plan.reason + UNKNOWN_TARGET_NOTE)
     return plan
@@ -282,14 +337,28 @@ def _apply(config: GlobalConfig, plan: MigrationPlan) -> GlobalConfig:
     displays = list(config.displays)
     if plan.remap_panel_ic_type is not None and displays:
         displays[0] = dataclasses.replace(displays[0], panel_ic_type=plan.remap_panel_ic_type)
+    if plan.frame_layout is not None and displays:
+        layout = plan.frame_layout
+        displays[0] = dataclasses.replace(
+            config_for_firmware(dataclasses.replace(config, displays=displays), _LAYOUT_AWARE).displays[0],
+            frame_split=layout.frame_split,
+            frame_scan=layout.frame_scan,
+            part_width=layout.part_width,
+            part_stride=layout.part_stride,
+            plane_invert=layout.plane_invert,
+            pixel_pack=layout.pixel_pack,
+            row_order=layout.row_order,
+            reserved=layout.reserved,
+        )
     return dataclasses.replace(config, length_prefixed_packets=packets, displays=displays)
 
 
 def apply_migration(config: GlobalConfig, plan: MigrationPlan) -> GlobalConfig:
-    """Apply a plan (od-v3.js ``applyMigration``): drop ``remove``, append ``add``, remap 0x20.
+    """Apply a plan (od-v3.js ``applyMigration``): drop ``remove``, append ``add``, rewrite 0x20.
 
     Every other packet is kept as it is; legacy packets are written back byte for byte except
-    the remapped ``panel_ic_type``.
+    the remapped ``panel_ic_type`` and frame layout. The result may be in either firmware's form
+    for colour scheme 8; the config write stores it in the device's (``config_for_firmware``).
 
     Raises:
         ValueError: The plan is blocked, or a sequence in ``add`` does not run on its class.
