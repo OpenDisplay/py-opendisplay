@@ -1,5 +1,21 @@
 # Changelog
 
+## [8.5.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.4.0...v8.5.0) (2026-11-29)
+
+
+### Features
+
+* **config:** write colour scheme 8 in the form the firmware takes ([41d1b15](https://github.com/OpenDisplay/py-opendisplay/commit/41d1b152f844dc2fe3107affe4ff753fd9e632ee))
+* **firmware:** store the config in the new firmware's form after an update ([7bc7974](https://github.com/OpenDisplay/py-opendisplay/commit/7bc797483616e40ddbd68a0b0ba0d8ca8003a65a))
+* **layout:** DisplayConfig frame layout (protocol structs 2.5) ([36667d0](https://github.com/OpenDisplay/py-opendisplay/commit/36667d019fbc8640ad0d75f285b58038c8c48bc7))
+* **sensors:** decode AHT20 readings; test the Channel Sounding flag ([1fbd9d2](https://github.com/OpenDisplay/py-opendisplay/commit/1fbd9d2e65483dd427367ddf80a540c2e35a20e8))
+
+
+### Bug Fixes
+
+* accept any epaper-dithering 7.x from 7.0.1 ([92e9bc8](https://github.com/OpenDisplay/py-opendisplay/commit/92e9bc81c6ca59b2e9b774924e4a804ce4ad5d29))
+* **config:** change a display's drive modes with its colour scheme ([7bd73e0](https://github.com/OpenDisplay/py-opendisplay/commit/7bd73e06fdce12a2f07d062bffb617d9afd825ae))
+
 ## [8.4.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.3.1...v8.4.0) (2026-11-26)
 
 
