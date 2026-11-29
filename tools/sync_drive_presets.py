@@ -30,7 +30,9 @@ from typing import Any
 REPO = "OpenDisplay/Firmware_Unified"
 PANELS = Path(__file__).resolve().parents[1] / "src" / "opendisplay" / "panels"
 RECORD = PANELS / "source.json"
-# Release file -> bundled file. A release file not named here is a new database: stop and ask.
+# ``presets[].type`` of a drive database.
+DRIVE_PRESETS = "drive-presets"
+# Release file -> bundled file. A drive database not named here is a new one: stop and ask.
 BUNDLED = {
     "drive_presets.json": "drive_presets.json.gz",
     "drive_presets_nrf52811.json": "drive_presets_nrf52811.json.gz",
@@ -58,7 +60,9 @@ def fetch_release(tag: str) -> tuple[dict[str, Any], dict[str, bytes]]:
     """The release's manifest and its drive preset files, each checked against the manifest."""
     base = f"https://github.com/{REPO}/releases/download/{tag}/"
     manifest = json.loads(_get(base + "manifest.json"))
-    presets = manifest.get("presets") or []
+    # Releases after 3.2.0 also list other presets here (simple_config_presets.json, Firmware_Unified
+    # #129: the setup tool's board, display and power presets); this script syncs drive data only.
+    presets = [e for e in manifest.get("presets") or [] if e["type"] == DRIVE_PRESETS]
     if not presets:
         raise SystemExit(f"Release {tag} lists no drive presets (releases before 3.1.0 have none)")
     files: dict[str, bytes] = {}
