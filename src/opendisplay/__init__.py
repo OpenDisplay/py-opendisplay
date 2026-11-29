@@ -129,6 +129,8 @@ from .models.panel_drive import (
     DisplayLut,
     DisplayMode,
     DisplayPanel,
+    DriveModeExt,
+    DriveModeFlags,
     LengthPrefixedPacket,
 )
 from .models.profile import DeviceProfile, Generation, ProfileMode, build_profile
@@ -246,6 +248,8 @@ __all__ = [
     # Models - Panel drive data (length-prefixed config packets)
     "LengthPrefixedPacket",
     "DisplayMode",
+    "DriveModeExt",
+    "DriveModeFlags",
     "DisplayLut",
     "DisplayCalibration",
     "CalibrationEntry",

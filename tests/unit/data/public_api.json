@@ -95,6 +95,8 @@
     "DisplayPanel",
     "DisplayView",
     "DitherMode",
+    "DriveModeExt",
+    "DriveModeFlags",
     "DriveModeSubstitutedError",
     "DriveModeTemperatureError",
     "DriveSequenceUnsupportedError",

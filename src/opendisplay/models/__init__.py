@@ -62,6 +62,8 @@ from .panel_drive import (
     DisplayLut,
     DisplayMode,
     DisplayPanel,
+    DriveModeExt,
+    DriveModeFlags,
     LengthPrefixedPacket,
 )
 from .profile import DeviceProfile, Generation, ProfileMode, build_profile
@@ -88,6 +90,8 @@ __all__ = [
     "DisplayLut",
     "DisplayMode",
     "DisplayPanel",
+    "DriveModeExt",
+    "DriveModeFlags",
     "LengthPrefixedPacket",
     "DIYBoardType",
     "config_from_json",

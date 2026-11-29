@@ -25,6 +25,8 @@ from opendisplay.models.panel_drive import (
     DisplayLut,
     DisplayMode,
     DisplayPanel,
+    DriveModeExt,
+    DriveModeFlags,
     LengthPrefixedPacket,
     _crc16_ccitt_false,
 )
@@ -215,6 +217,62 @@ def test_a_compressed_sequence_the_firmware_would_not_inflate_is_refused(stored:
 
 def test_a_compressed_sequence_may_fill_the_firmware_buffer_exactly() -> None:
     assert len(DisplayMode.from_body(_mode_body(sequence=_deflate(bytes(1024)), compressed=True)).sequence) == 1024
+
+
+def test_a_full_mode_tail_is_read() -> None:
+    """Structs 2.9: [ext_version][mode_flags][budget_cost][scrub_before][hold_mask][held_k_code][rect_align]."""
+    tail = bytes([1, 0x07, 2, 3, 0x08, 2, 16]) + b"\xaa"  # a later version's byte, left alone
+    ext = DisplayMode.from_body(_mode_body(tail=tail)).ext
+
+    assert ext == DriveModeExt(
+        flags=DriveModeFlags.EXPERIMENTAL | DriveModeFlags.AREA | DriveModeFlags.FAST,
+        budget_cost=2,
+        scrub_before=3,
+        hold_mask=0x08,
+        held_k_code=2,
+        rect_align=16,
+    )
+    assert ext.experimental and ext.takes_rect
+
+
+def test_a_short_tail_reads_its_missing_fields_as_none() -> None:
+    """Shipped presets carry the 4-byte form; a tail may end after mode_flags."""
+    assert DisplayMode.from_body(_mode_body(tail=bytes([1, 0x01, 2, 0xFF]))).ext == DriveModeExt(
+        flags=DriveModeFlags.EXPERIMENTAL, budget_cost=2, scrub_before=None, hold_mask=0, held_k_code=None, rect_align=8
+    )
+    only_flags = DriveModeExt.from_tail(bytes([1, 0x02]))
+    assert only_flags is not None and only_flags.takes_rect and only_flags.rect_align == 8
+    version_only = DriveModeExt.from_tail(bytes([1]))
+    assert version_only is not None and version_only.flags == 0 and not version_only.takes_rect
+
+
+def test_none_values_in_a_tail_read_as_none() -> None:
+    ext = DriveModeExt.from_tail(bytes([1, 0, 0, 0xFF, 0xFF, 0xFF, 0]))
+
+    assert ext is not None
+    assert (ext.scrub_before, ext.hold_mask, ext.held_k_code, ext.rect_align) == (None, 0, None, 8)
+    assert ext.budget_cost == 0  # a stock or scrub mode, which resets the count: not "none"
+
+
+def test_no_tail_or_another_version_is_no_ext() -> None:
+    assert DisplayMode.from_body(_mode_body()).ext is None
+    assert DisplayMode.from_body(_mode_body(tail=bytes([2, 0x06, 0, 0xFF]))).ext is None  # the device ignores it too
+
+
+def test_reserved_flag_bits_are_kept() -> None:
+    ext = DriveModeExt.from_tail(bytes([1, 0x0A]))
+
+    assert ext is not None and int(ext.flags) == 0x0A and DriveModeFlags.AREA in ext.flags
+
+
+def test_the_tail_follows_a_compressed_sequence() -> None:
+    sequence = b"\x02\x12\x00\x00\x00" * 40
+    mode = DisplayMode.from_body(
+        _mode_body(sequence=_deflate(sequence), compressed=True, tail=bytes([1, 0x04, 0, 0xFF]))
+    )
+
+    assert mode.sequence == sequence
+    assert mode.ext is not None and mode.ext.flags == DriveModeFlags.FAST
 
 
 def test_display_mode_scheme_inherits_or_names_a_known_scheme() -> None:
