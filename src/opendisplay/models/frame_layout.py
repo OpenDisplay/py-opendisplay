@@ -41,6 +41,13 @@ class FrameLayout:  # pylint: disable=too-many-instance-attributes
         "row_order",
     )
 
+    def __post_init__(self) -> None:
+        # Zero bytes of any length are the 4 zero reserved bytes: the serializer pads and cuts
+        # ``reserved`` to its size, a config built in code may leave it empty, and one built for
+        # 8.4 and earlier carries 13.
+        if not any(self.reserved) and len(self.reserved) != _RESERVED_SIZE:
+            object.__setattr__(self, "reserved", bytes(_RESERVED_SIZE))
+
     @classmethod
     def from_display(cls, display: Any) -> FrameLayout:
         """The layout of a ``DisplayConfig``."""
@@ -112,8 +119,8 @@ class FrameLayout:  # pylint: disable=too-many-instance-attributes
             raise FrameLayoutError(f"frame_scan 0x{self.frame_scan:02x} sets reserved bits 4-7")
         if self.plane_invert & ~_PLANE_INVERT_DEFINED:
             raise FrameLayoutError(f"plane_invert 0x{self.plane_invert:02x} sets reserved bits 2-7")
-        if len(self.reserved) != _RESERVED_SIZE or any(self.reserved):
-            raise FrameLayoutError(f"DisplayConfig reserved bytes must be 4 zero bytes, not {self.reserved.hex()}")
+        if any(self.reserved):
+            raise FrameLayoutError(f"DisplayConfig reserved bytes must be zero, not {self.reserved.hex()}")
         for name in ("part_width", "part_stride"):
             value = getattr(self, name)
             if not 0 <= value <= 0xFFFF:
