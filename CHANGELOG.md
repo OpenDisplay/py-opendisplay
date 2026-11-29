@@ -1,5 +1,18 @@
 # Changelog
 
+## [8.6.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.5.1...v8.6.0) (2026-11-29)
+
+
+### Features
+
+* **drive:** read compressed display_mode sequences (structs 2.8) ([d8d68ad](https://github.com/OpenDisplay/py-opendisplay/commit/d8d68adf29aa2c4eafd5fbbd3c807a785f868d89)), closes [#267](https://github.com/OpenDisplay/py-opendisplay/issues/267)
+
+
+### Bug Fixes
+
+* **presets:** let the drive presets sync skip other preset types ([d9b9b53](https://github.com/OpenDisplay/py-opendisplay/commit/d9b9b534b9d45c17758ebf7406373854dcfd9da5))
+* **presets:** read only drive-presets entries of a release manifest ([430d1a7](https://github.com/OpenDisplay/py-opendisplay/commit/430d1a71dc1433313725caecd8a70125a4987164))
+
 ## [8.5.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.5.0...v8.5.1) (2026-11-29)
 
 
