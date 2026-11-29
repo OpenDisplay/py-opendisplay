@@ -16,8 +16,10 @@ from PIL import Image
 
 import opendisplay
 from opendisplay import OpenDisplayDevice
+from opendisplay.device.drive_write import drive_frame_key
 from opendisplay.device.imaging import prepare_multipass
 from opendisplay.exceptions import (
+    DriveEtagMismatchError,
     DriveModeSubstitutedError,
     DriveModeTemperatureError,
     DriveSequenceUnsupportedError,
@@ -342,3 +344,186 @@ async def test_nominal_colours_are_reported_for_an_unmeasured_multi_pass_mode(fa
 
     assert dev.display.nominal_colours(dev.display.drive_mode("colour16")) is True
     assert dev.display.nominal_colours(dev.display.drive_mode("full")) is False
+
+
+# ── the etag claim (protocol 2.5) ────────────────────────────────────────────
+
+
+def test_start_with_an_etag_claim_carries_it_after_the_header() -> None:
+    """Flag bit3 ETAG; [old_etag:4 BE] follows the header, before uncompressed_size."""
+    assert build_drive_write_start(1, 0, old_etag=0x11223344) == bytes.fromhex("00850100080000") + bytes.fromhex(
+        "11223344"
+    )
+    cmd = build_drive_write_start(1, 1, old_etag=0x11223344, uncompressed_size=100, first_chunk=b"\x78")
+    assert cmd == bytes.fromhex("00850101090000") + bytes.fromhex("11223344") + (100).to_bytes(4, "little") + b"\x78"
+
+
+def test_an_etag_mismatch_raises_its_own_error() -> None:
+    with pytest.raises(DriveEtagMismatchError):
+        parse_drive_write_start(bytes([0xFF, 0x85, 0x09, 0x00]))
+
+
+# ── what the display shows: state=, the etag, hold codes ─────────────────────
+
+# The same BG22 identity at protocol minor 5: the firmware checks a drive write's etag claim.
+IDENT_V5 = bytes.fromhex("004605030001300c800000")
+HOLD_TAIL = bytes([1, 0x01, 1, 0xFF, 0x08, 2, 0])  # experimental, hold code 3, held_k_code 2
+
+
+def _with_hold_mode(config: GlobalConfig = ALPHA) -> GlobalConfig:
+    """``config`` plus mode 2 ``partial_bw``: ``full``'s sequence with a hold-code tail."""
+    full = next(p for p in config.length_prefixed_packets if p.packet_type == 0xAE and p.body[1] == 0)
+    body = bytearray(full.body)
+    body[1] = 2
+    body[2:14] = b"partial_bw".ljust(12, b"\x00")
+    packet = dataclasses.replace(full, number=2, body=bytes(body) + HOLD_TAIL)
+    return dataclasses.replace(config, length_prefixed_packets=[*config.length_prefixed_packets, packet])
+
+
+HOLD = _with_hold_mode()
+
+
+async def _connected_v5(fake_transport, config: GlobalConfig = HOLD):  # noqa: ANN001, ANN202
+    fake = fake_transport([_version(), IDENT_V5, SEC_UNCLAIMED, _config_reply(config)])
+    dev = opendisplay.connect(transport=fake)
+    await dev.__aenter__()
+    fake.written.clear()
+    fake.timeouts.clear()
+    return dev, fake
+
+
+def _plain(color: tuple[int, int, int] = (255, 255, 255), box: tuple[int, int, int] | None = None) -> Image.Image:
+    image = Image.new("RGB", (184, 360), color)
+    if box is not None:
+        image.paste(box, (40, 80, 120, 200))
+    return image
+
+
+def _frames(image: Image.Image, mode: str, config: GlobalConfig = HOLD) -> bytes:
+    return prepare_multipass(image, config, config_mode(config, mode), dither_mode=opendisplay.DitherMode.NONE)[0]
+
+
+def config_mode(config: GlobalConfig, name: str):  # noqa: ANN201
+    return next(m for m in config.display_modes if m.name == name)
+
+
+def _sent(fake) -> bytes:  # noqa: ANN001
+    return b"".join(frame[2:] for frame in fake.written[1:-1])
+
+
+async def test_a_mode_write_with_state_names_the_new_frame_and_records_it(fake_transport) -> None:
+    dev, fake = await _connected_v5(fake_transport)
+    frames = _frames(_plain(), "full")
+    _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(frames))
+    state = opendisplay.PartialState()
+
+    await dev.display.show(_plain(), mode="full", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == bytes.fromhex("00850000000000")  # a whole frame claims nothing
+    end = fake.written[-1]
+    assert end[:3] == b"\x00\x72\x00" and len(end) == 7
+    assert state.etag == int.from_bytes(end[3:7], "big") != 0
+    assert state.last_image == frames and state.frame_key
+
+
+async def test_a_hold_mode_sends_only_the_changed_pixels_and_claims_the_prior(fake_transport) -> None:
+    from opendisplay.encoding.hold import hold_unchanged
+    from opendisplay.encoding.layout import scheme_geometry
+
+    dev, fake = await _connected_v5(fake_transport)
+    white, boxed = _frames(_plain(), "full"), _frames(_plain(box=(0, 0, 0)), "partial_bw")
+    state = opendisplay.PartialState()
+    _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(white))
+    await dev.display.show(_plain(), mode="full", state=state, dither_mode=opendisplay.DitherMode.NONE)
+    prior_etag = state.etag
+    fake.written.clear()
+    _script_transfer(dev, fake, bytes.fromhex("0085020119"), len(boxed))
+
+    await dev.display.show(
+        _plain(box=(0, 0, 0)), mode="partial_bw", state=state, dither_mode=opendisplay.DitherMode.NONE
+    )
+
+    assert fake.written[0] == bytes.fromhex("00850200080000") + prior_etag.to_bytes(4, "big")
+    ext = config_mode(HOLD, "partial_bw").ext
+    cells = scheme_geometry(HOLD.displays[0].frame_layout, 3, 184, 360).cells
+    assert _sent(fake) == hold_unchanged(boxed, white, ext, cells=cells).frame
+    assert state.last_image == boxed  # the frame the panel shows, not the one with hold codes
+    assert state.etag == int.from_bytes(fake.written[-1][3:7], "big") not in (0, prior_etag)
+
+
+async def test_a_refused_claim_sends_the_whole_frame_without_one(fake_transport) -> None:
+    """A reboot or another host's write: the device refuses the claim and clears its etag."""
+    dev, fake = await _connected_v5(fake_transport)
+    boxed = _frames(_plain(box=(0, 0, 0)), "partial_bw")
+    state = opendisplay.PartialState()
+    state.commit(0x11223344, _frames(_plain(), "full"), 184, 360, frame_key=drive_frame_key(HOLD.displays[0]))
+    fake._responses.append(bytes([0xFF, 0x85, 0x09, 0x02]))  # noqa: SLF001
+    _script_transfer(dev, fake, bytes.fromhex("0085020119"), len(boxed))
+
+    await dev.display.show(
+        _plain(box=(0, 0, 0)), mode="partial_bw", state=state, dither_mode=opendisplay.DitherMode.NONE
+    )
+
+    assert fake.written[0] == bytes.fromhex("00850200080000") + bytes.fromhex("11223344")
+    assert fake.written[1] == bytes.fromhex("00850200000000")
+    assert b"".join(frame[2:] for frame in fake.written[2:-1]) == boxed
+    assert state.last_image == boxed and state.etag not in (0, 0x11223344)
+
+
+async def test_a_hold_mode_without_a_prior_sends_the_whole_frame(fake_transport) -> None:
+    dev, fake = await _connected_v5(fake_transport)
+    boxed = _frames(_plain(box=(0, 0, 0)), "partial_bw")
+    state = opendisplay.PartialState()
+    state.commit(0x11223344, b"\x00" * 16, 16, 8)  # a palette frame of the plain upload path
+    _script_transfer(dev, fake, bytes.fromhex("0085020119"), len(boxed))
+
+    await dev.display.show(
+        _plain(box=(0, 0, 0)), mode="partial_bw", state=state, dither_mode=opendisplay.DitherMode.NONE
+    )
+
+    assert fake.written[0] == bytes.fromhex("00850200000000")
+    assert _sent(fake) == boxed
+
+
+async def test_firmware_that_does_not_check_the_claim_keeps_no_frame(fake_transport) -> None:
+    """Protocol minor 4: no claim can be proven, so the state is forgotten."""
+    dev, fake = await _connected(fake_transport, HOLD)
+    frames = _frames(_plain(), "full")
+    state = opendisplay.PartialState()
+    state.commit(0x11223344, frames, 184, 360, frame_key="stale")
+    _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(frames))
+
+    await dev.display.show(_plain(), mode="full", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == bytes.fromhex("00850000000000")
+    assert fake.written[-1] == b"\x00\x72\x00"
+    assert (state.etag, state.last_image) == (0, None)
+
+
+async def test_a_multi_pass_write_keeps_no_frame(fake_transport) -> None:
+    dev, fake = await _connected_v5(fake_transport)
+    frames, _ = prepare_multipass(_image(), HOLD, config_mode(HOLD, "colour16"))
+    state = opendisplay.PartialState()
+    state.commit(0x11223344, b"\x00", 1, 1, frame_key="x")
+    _script_transfer(dev, fake, bytes.fromhex("0085010319"), len(frames))
+
+    await dev.display.show(_image(), mode="colour16", state=state)
+
+    assert fake.written[-1] == b"\x00\x72\x00"
+    assert (state.etag, state.last_image) == (0, None)
+
+
+async def test_show_without_a_mode_passes_the_state_to_the_upload(fake_transport, monkeypatch) -> None:
+    dev, _ = await _connected(fake_transport)
+    seen: list[object] = []
+
+    async def upload_image(self: OpenDisplayDevice, image: Image.Image, **kwargs: object) -> Image.Image:
+        seen.append(kwargs.get("state"))
+        return image
+
+    monkeypatch.setattr(OpenDisplayDevice, "upload_image", upload_image)
+    state = opendisplay.PartialState()
+
+    await dev.display.show(_image(), state=state)
+
+    assert seen == [state]

@@ -21,6 +21,7 @@ from .device import (
 )
 from .discovery import discover_devices, discover_devices_with_adv
 from .discovery_ip import IpDeviceInfo, discover_ip_devices
+from .encoding.hold import PriorConflictError
 from .exceptions import (
     AuthenticationError,
     AuthenticationFailedError,
@@ -190,6 +191,7 @@ __all__ = [
     "DriveModeSubstitutedError",
     "DriveModeTemperatureError",
     "DriveSequenceUnsupportedError",
+    "PriorConflictError",
     "DisplayView",
     "DeviceKey",
     "LegacyKey",
