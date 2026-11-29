@@ -19,8 +19,11 @@ from .. import redraw
 from ..credentials import DeviceKey
 from ..encoding import compress_image_data
 from ..encoding.compression import FIRMWARE_ZLIB_WINDOW_BITS
+from ..encoding.hold import hold_unchanged
+from ..encoding.layout import SCHEME_PLANES, scheme_geometry
 from ..exceptions import (
     AuthenticationRequiredError,
+    DriveEtagMismatchError,
     IdentNotSupportedError,
     InvalidResponseError,
     NoStoredConfigError,
@@ -31,10 +34,11 @@ from ..firmware.releases import can_roll_back
 from ..models.enums import FitMode, RefreshMode, Rotation
 from ..models.profile import DeviceProfile, build_profile
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
+from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
 from ..sec2.keystore import KeyStore
 from ..sec2.wire import SecState
-from .drive_write import drive_write
+from .drive_write import drive_frame_key, drive_write
 from .facade import OpenDisplayDevice
 from .imaging import prepare_multipass
 from .security import SecurityView
@@ -60,6 +64,7 @@ ONLY_WIRED_RECOVERY_WARNING = (
 # meanwhile; the read-back retries every 10 s, 9 times. Each attempt first waits out its own
 # command timeout (5 s), so it gives up after about 2.5 minutes at most.
 
+_DRIVE_ETAG_MIN_PROTO_MINOR = 5  # protocol 2.5: 0x0085 flag ETAG, checked before any panel I/O
 _IDENT_MIN_MAJOR = 3  # earlier firmware is silent on READ_IDENT and would cost every connect its timeout
 
 
@@ -200,6 +205,7 @@ class DisplayView:
         rotate: Rotation = Rotation.ROTATE_0,
         compress: bool = True,
         use_measured_palettes: bool = True,
+        state: PartialState | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> int | None:
         """Draw ``image``, in a config-declared drive mode when ``mode`` names one.
@@ -207,8 +213,15 @@ class DisplayView:
         Without ``mode`` this is ``OpenDisplayDevice.upload_image`` with the same options
         (``use_measured_palettes`` is then the device's own setting). With ``mode`` the image is
         encoded for that mode (every pass of a multi-pass mode) off the event loop and sent with
-        CMD_DRIVE_WRITE_START. Options the drive-mode path cannot honour (tone, gamut, partial
-        state) are not parameters; ``OpenDisplayDevice.upload_image`` still has them.
+        CMD_DRIVE_WRITE_START. Options the drive-mode path cannot honour (tone, gamut) are not
+        parameters; ``OpenDisplayDevice.upload_image`` still has them.
+
+        ``state`` is the caller's record of what the display shows, one per display, shared with
+        ``upload_image`` and kept across connections. After a single-pass mode write on firmware
+        that checks drive-write etags (protocol minor 5) it holds the frame now shown and its
+        etag. A mode with hold codes (``DisplayMode.ext.hold_mask``) then sends only the pixels
+        that changed, and claims the etag; when the panel shows something else (a reboot,
+        another host's write) the device refuses the claim and the whole frame is sent instead.
 
         Returns:
             The panel temperature the device reported for a mode upload (``None`` when unknown),
@@ -216,6 +229,8 @@ class DisplayView:
 
         Raises:
             ValueError: See ``drive_mode``; raised before any I/O.
+            PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
+                before any I/O.
             DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
         """
         legacy = self._device.legacy
@@ -230,17 +245,15 @@ class DisplayView:
                 saturation=saturation,
                 fit=fit,
                 rotate=rotate,
+                state=state,
                 progress_callback=progress_callback,
             )
             return None
         drive_mode = self.drive_mode(mode)
         config = self._device.config.cached
         assert config is not None
-        # Device wraps OpenDisplayDevice until piece 7 inverts the two; these are its internals.
-        uploader = legacy._uploader  # pylint: disable=protected-access
-        compressed = compress and uploader.supports_compression
 
-        def encode() -> tuple[bytes, bytes | None]:
+        def encode() -> bytes:
             frames, _ = prepare_multipass(
                 image,
                 config,
@@ -253,20 +266,88 @@ class DisplayView:
                 fit=fit,
                 rotate=rotate,
             )
-            stream = compress_image_data(frames, level=6, window_bits=FIRMWARE_ZLIB_WINDOW_BITS) if compressed else None
-            return frames, stream
+            return frames
 
-        frames, stream = await asyncio.to_thread(encode)
-        async with legacy._transaction():  # pylint: disable=protected-access
-            return await drive_write(
-                uploader,
-                legacy._channel,  # pylint: disable=protected-access
-                drive_mode,
-                frames,
-                stream=stream,
-                refresh=refresh_mode,
-                progress_callback=progress_callback,
-            )
+        frames = await asyncio.to_thread(encode)
+        return await self._write_mode(
+            drive_mode, frames, state, refresh=refresh_mode, compress=compress, progress_callback=progress_callback
+        )
+
+    async def _write_mode(  # pylint: disable=too-many-arguments
+        self,
+        mode: DisplayMode,
+        frames: bytes,
+        state: PartialState | None,
+        *,
+        refresh: RefreshMode,
+        compress: bool,
+        progress_callback: Callable[[int, int], None] | None,
+    ) -> int | None:
+        """Send encoded ``frames`` in ``mode``, with only the changed pixels when ``state`` allows it."""
+        legacy = self._device.legacy
+        config = self._device.config.cached
+        assert config is not None and config.displays
+        display = config.displays[0]
+        # Device wraps OpenDisplayDevice until piece 7 inverts the two; these are its internals.
+        uploader = legacy._uploader  # pylint: disable=protected-access
+        compressed = compress and uploader.supports_compression
+        ident = self._device.profile.ident
+        keeps_frame = (
+            state is not None
+            and mode.passes == 1
+            and ident is not None
+            and ident.proto_minor >= _DRIVE_ETAG_MIN_PROTO_MINOR
+        )
+        key = drive_frame_key(display)
+        prior = state.last_image if state is not None and state.etag and state.frame_key == key else None
+        held = (
+            keeps_frame
+            and prior is not None
+            and mode.ext is not None
+            and bool(mode.ext.hold_mask)
+            and not display.plane_invert  # an inverted plane would need inverted hold codes
+            and SCHEME_PLANES.get(display.color_scheme, 1) == 1
+        )
+        old_etag = state.etag if held and state is not None else None
+        new_etag = _generate_etag() if keeps_frame else None
+
+        def payload(send_held: bool) -> tuple[bytes, bytes | None]:
+            data = frames
+            if send_held and prior is not None and mode.ext is not None:
+                cells = scheme_geometry(
+                    display.frame_layout, display.color_scheme, display.pixel_width, display.pixel_height
+                ).cells
+                data = hold_unchanged(frames, prior, mode.ext, cells=cells).frame
+            stream = compress_image_data(data, level=6, window_bits=FIRMWARE_ZLIB_WINDOW_BITS) if compressed else None
+            return data, stream
+
+        data, stream = await asyncio.to_thread(payload, held)
+        if state is not None:
+            state.invalidate()  # whatever happens now, the panel no longer shows the old frame for sure
+
+        async def send(data: bytes, stream: bytes | None, claim: int | None) -> tuple[int | None, bool]:
+            async with legacy._transaction():  # pylint: disable=protected-access
+                return await drive_write(
+                    uploader,
+                    legacy._channel,  # pylint: disable=protected-access
+                    mode,
+                    data,
+                    stream=stream,
+                    refresh=refresh,
+                    progress_callback=progress_callback,
+                    old_etag=claim,
+                    new_etag=new_etag,
+                )
+
+        try:
+            temp_c, committed = await send(data, stream, old_etag)
+        except DriveEtagMismatchError:
+            _LOGGER.info("The panel no longer shows the prior frame; sending '%s' in full", mode.name)
+            data, stream = await asyncio.to_thread(payload, False)
+            temp_c, committed = await send(data, stream, None)
+        if state is not None and committed and new_etag is not None:
+            state.commit(new_etag, frames, display.pixel_width, display.pixel_height, frame_key=key)
+        return temp_c
 
 
 class FirmwareView:

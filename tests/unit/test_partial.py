@@ -48,6 +48,30 @@ class TestPartialState:
         assert out.height == state.height
         assert out.bytes_per_pixel == state.bytes_per_pixel
 
+    def test_roundtrip_keeps_the_frame_key(self):
+        state = PartialState(etag=7, last_image=b"\x12\x34", width=4, height=1, bytes_per_pixel=1)
+        state.commit(9, b"\x56\x78", 4, 1, frame_key="4:4x1:abcd")
+
+        assert PartialState.from_bytes(state.to_bytes()) == state
+
+    def test_a_version_1_blob_is_a_palette_frame(self):
+        """Written by py-opendisplay up to 8.6 (no frame key): the plain upload's palette frame."""
+        import struct
+
+        blob = struct.pack(">4sBIIII", b"PDST", 1, 0xDEADBEEF, 2, 1, 1) + struct.pack(">I", 2) + b"\x00\x01"
+
+        state = PartialState.from_bytes(blob)
+
+        assert (state.etag, state.last_image, state.frame_key) == (0xDEADBEEF, b"\x00\x01", "")
+
+    def test_invalidate_forgets_the_frame_key(self):
+        state = PartialState()
+        state.commit(9, b"\x56", 2, 1, frame_key="4:2x1:abcd")
+
+        state.invalidate()
+
+        assert (state.etag, state.last_image, state.frame_key) == (0, None, "")
+
     def test_bad_magic_rejected(self):
         with pytest.raises(ValueError, match="magic"):
             PartialState.from_bytes(b"XXXX" + b"\x00" * 21)

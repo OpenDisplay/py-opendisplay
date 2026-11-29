@@ -272,29 +272,43 @@ def build_direct_write_start_compressed(
 
 
 DRIVE_WRITE_FLAG_COMPRESSED = 0x01  # payload carries uncompressed_size + zlib stream
+DRIVE_WRITE_FLAG_ETAG = 0x08  # [old_etag:4 BE] follows the header (protocol 2.5)
 # DRIVE_WRITE_FLAG_PIPELINED (0x02) is never set: Firmware target only, and data goes over 0x71.
 
 
 def build_drive_write_start(
-    mode: int, refresh: int, *, uncompressed_size: int | None = None, first_chunk: bytes = b""
+    mode: int,
+    refresh: int,
+    *,
+    old_etag: int | None = None,
+    uncompressed_size: int | None = None,
+    first_chunk: bytes = b"",
 ) -> bytes:
     """Build CMD_DRIVE_WRITE_START (0x0085): a full-frame write in a config-declared drive mode.
 
-    Format: ``[00][85][mode][refresh][flags][rsv:2]``, then, when compressed,
-    ``[uncompressed_size:4 LE]`` and the first bytes of the zlib stream.
+    Format: ``[00][85][mode][refresh][flags][rsv:2]``, then ``[old_etag:4 BE]`` with an etag
+    claim, then, when compressed, ``[uncompressed_size:4 LE]`` and the first bytes of the zlib
+    stream.
 
     Args:
         mode: The mode's ``mode_index``.
         refresh: The refresh byte (``RefreshMode`` value).
+        old_etag: The etag of the frame the panel is claimed to show (flag ETAG, protocol 2.5);
+            ``None`` claims nothing. Send it only to firmware that knows the flag.
         uncompressed_size: The frames' total uncompressed size; ``None`` for an uncompressed write.
         first_chunk: The first compressed bytes (compressed writes only).
     """
-    if uncompressed_size is None:
-        if first_chunk:
-            raise ValueError("first_chunk needs uncompressed_size: inline data is only sent compressed")
-        return bytes([0x00, 0x85, mode, refresh, 0x00, 0x00, 0x00])
-    head = bytes([0x00, 0x85, mode, refresh, DRIVE_WRITE_FLAG_COMPRESSED, 0x00, 0x00])
-    return head + uncompressed_size.to_bytes(4, "little") + first_chunk
+    if uncompressed_size is None and first_chunk:
+        raise ValueError("first_chunk needs uncompressed_size: inline data is only sent compressed")
+    flags = (DRIVE_WRITE_FLAG_COMPRESSED if uncompressed_size is not None else 0) | (
+        DRIVE_WRITE_FLAG_ETAG if old_etag is not None else 0
+    )
+    cmd = bytes([0x00, 0x85, mode, refresh, flags, 0x00, 0x00])
+    if old_etag is not None:
+        cmd += old_etag.to_bytes(4, "big")
+    if uncompressed_size is not None:
+        cmd += uncompressed_size.to_bytes(4, "little") + first_chunk
+    return cmd
 
 
 def build_direct_write_start_uncompressed() -> bytes:

@@ -13,6 +13,7 @@ from ..exceptions import (
     ConfigKeyMismatchError,
     ConfigSecretNeedsClaimError,
     ConfigWriteBusyError,
+    DriveEtagMismatchError,
     DriveModeTemperatureError,
     DriveSequenceUnsupportedError,
     InvalidResponseError,
@@ -462,8 +463,7 @@ DRIVE_NACK_UNSUPPORTED = 0x05
 DRIVE_NACK_TEMP_RANGE = 0x06
 DRIVE_NACK_SEQ_UNSUPPORTED = 0x07
 DRIVE_NACK_PANEL_BUSY = 0x08
-# Protocol 2.5: the ETAG flag's old_etag is not the displayed etag. The library never sets that
-# flag, so this only names the code; the device has cleared its displayed etag.
+# Protocol 2.5: the ETAG flag's old_etag is not the displayed etag; the device has cleared it.
 DRIVE_NACK_ETAG_MISMATCH = 0x09
 _DRIVE_NACK_NAMES = {
     DRIVE_NACK_BAD_ARGS: "bad arguments",
@@ -487,6 +487,7 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         DriveSequenceUnsupportedError: 0x07.
         PanelBusyError: 0x08, transient.
         NeedsMigrationError: 0x02, no display or no drive data.
+        DriveEtagMismatchError: 0x09, the etag claim is not what the panel shows.
         InvalidResponseError: Any other refusal (code named), or a malformed answer.
     """
     if len(data) >= 4 and data[0] == 0xFF and data[1] == 0x85:
@@ -500,7 +501,8 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         if err == DRIVE_NACK_NO_CONFIG:
             raise NeedsMigrationError()
         name = _DRIVE_NACK_NAMES.get(err, "unknown error")
-        raise InvalidResponseError(f"Drive write START for mode {mode} refused: 0x{err:02x} ({name})")
+        error = DriveEtagMismatchError if err == DRIVE_NACK_ETAG_MISMATCH else InvalidResponseError
+        raise error(f"Drive write START for mode {mode} refused: 0x{err:02x} ({name})")
     if len(data) < 5 or data[0] != 0x00 or data[1] != 0x85:
         raise InvalidResponseError(f"Unexpected answer to drive write START: {data.hex() or '<empty>'}")
     temp = data[4]

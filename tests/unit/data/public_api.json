@@ -143,6 +143,7 @@
     "PassiveBuzzer",
     "PowerMode",
     "PowerOption",
+    "PriorConflictError",
     "ProfileMode",
     "ProtocolError",
     "RefreshMode",

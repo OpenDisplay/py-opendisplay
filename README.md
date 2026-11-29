@@ -86,6 +86,35 @@ experimental (`ext.experimental`) and whether it can draw on a rectangle (`ext.t
 the `AREA` and `FAST` flags), along with the host hints `budget_cost`, `scrub_before`,
 `hold_mask`, `held_k_code` and `rect_align`.
 
+#### What the display shows: `PartialState`
+
+The device keeps no copy of the frame it shows, only an etag naming it. To update only what
+changed, the caller keeps the frame: a `PartialState`, **one per display, kept across
+connections**, passed as `state=` to every write, `show()` and `upload_image()` alike.
+
+```python
+state = opendisplay.PartialState()  # keep this as long as you keep the display
+
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    await dev.display.show(image, mode="full", state=state)          # whole frame, recorded
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    await dev.display.show(changed, mode="partial_bw", state=state)  # only the changed pixels
+```
+
+- A mode with hold codes (`ext.hold_mask`) sends the pixels that did not change as hold codes,
+  so only the changed pixels are driven. It compares against the frame the previous
+  single-pass mode write left in `state`; without one it sends the whole frame.
+- A stale `state` is safe. The write names the etag of the frame it expects on the glass, and
+  after a reboot, the boot screen or another host's write the device refuses that claim before
+  drawing anything. The library then sends the whole frame. Losing the state costs one full
+  update, nothing more.
+- A changed pixel whose colour the hold mode cannot draw raises `PriorConflictError` before
+  anything is sent; draw that update in a stock mode such as `full`.
+- Firmware 3.1.1 and later check the etag. On older firmware the state is cleared after each
+  write, so every write is a whole frame.
+- `state.to_bytes()` / `PartialState.from_bytes()` persist it, but a frame is large (up to about
+  1 MB) and losing it only costs one full update, so keeping it in memory is usually enough.
+
 ## CLI
 
 Run without installing (requires [uv](https://docs.astral.sh/uv/)):

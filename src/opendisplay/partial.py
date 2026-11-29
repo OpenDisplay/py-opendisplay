@@ -106,7 +106,13 @@ def compute_partial_region(
         return "fallback_full"
 
     width, height = processed_image.size
-    if state.etag == 0 or state.last_image is None or state.width != width or state.height != height:
+    if (
+        state.etag == 0
+        or state.last_image is None
+        or state.frame_key  # a drive-mode frame, not a palette image
+        or state.width != width
+        or state.height != height
+    ):
         return "fallback_full"
 
     palette_image = processed_image.convert("P") if processed_image.mode != "P" else processed_image
@@ -267,42 +273,47 @@ def _generate_etag() -> int:
 
 # Serialization header: b"PDST" magic(4) + version(B) + etag(4BE) + width(4LE)
 #                       + height(4LE) + bpp(4LE)
-# Followed by: img_len(4BE) + img_bytes(img_len)
+# Followed by: img_len(4BE) + img_bytes(img_len); from version 2 on, key_len(2BE) + frame_key
+# (UTF-8). Version 1 (py-opendisplay up to 8.6) has no frame key: a palette frame.
 _MAGIC = b"PDST"
-_VERSION = 1
+_VERSION = 2
 _HEADER_FMT = ">4sBIIII"  # magic(4s), version(B), etag(I BE), width(I), height(I), bpp(I)
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)  # 4+1+4+4+4+4 = 21 bytes
 
 
 @dataclass
 class PartialState:
-    """Mutable, opaque state tracked by the caller across partial updates.
+    """What the display shows, tracked by the caller across updates: the frame and its etag.
 
     Treat fields as opaque; persist only via ``to_bytes`` / ``from_bytes``.
 
-    ``last_image`` holds raw palette bytes (1 byte per pixel) from
-    ``PIL.Image.tobytes()`` on the dithered palette image.
-    ``bytes_per_pixel`` is always 1 for library-populated instances.
+    ``last_image`` is the frame in the encoding ``frame_key`` names. An empty key is the plain
+    upload's palette image (1 byte per pixel, ``PIL.Image.tobytes()`` on the dithered image); a
+    drive-mode write keys its packed frame by scheme, size and layout. An update only uses a
+    frame in its own encoding; any other one makes it a full update.
     """
 
     etag: int = 0  # last new_etag successfully sent (0 = unknown)
-    last_image: bytes | None = None  # raw palette pixel buffer matching etag
+    last_image: bytes | None = None  # the frame matching etag, in the encoding frame_key names
     width: int = 0
     height: int = 0
     bytes_per_pixel: int = 0
+    frame_key: str = ""  # "" = palette image (plain upload); else a drive-mode frame encoding
 
-    def commit(self, etag: int, image: bytes, width: int, height: int) -> None:
+    def commit(self, etag: int, image: bytes, width: int, height: int, *, frame_key: str = "") -> None:
         """Record the frame the device now shows under ``etag``."""
         self.etag = etag
         self.last_image = image
         self.width = width
         self.height = height
         self.bytes_per_pixel = 1
+        self.frame_key = frame_key
 
     def invalidate(self) -> None:
         """Forget the displayed frame, so the next upload is a full one."""
         self.etag = 0
         self.last_image = None
+        self.frame_key = ""
 
     # ------------------------------------------------------------------
     # Serialization
@@ -320,8 +331,8 @@ class PartialState:
             self.height,
             self.bytes_per_pixel,
         )
-        img_len_bytes = struct.pack(">I", len(img))
-        return header + img_len_bytes + img
+        key = self.frame_key.encode()
+        return header + struct.pack(">I", len(img)) + img + struct.pack(">H", len(key)) + key
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "PartialState":
@@ -332,11 +343,20 @@ class PartialState:
         magic, version, etag, width, height, bpp = struct.unpack_from(_HEADER_FMT, data, 0)
         if magic != _MAGIC:
             raise ValueError(f"PartialState magic mismatch: {magic!r}")
-        if version != _VERSION:
+        if version not in (1, _VERSION):
             raise ValueError(f"PartialState version unsupported: {version}")
         (img_len,) = struct.unpack_from(">I", data, _HEADER_SIZE)
         offset = _HEADER_SIZE + 4
         if len(data) < offset + img_len:
             raise ValueError("PartialState image data truncated")
         img: bytes | None = data[offset : offset + img_len] if img_len > 0 else None
-        return cls(etag=etag, last_image=img, width=width, height=height, bytes_per_pixel=bpp)
+        frame_key = ""
+        if version >= 2:
+            offset += img_len
+            if len(data) < offset + 2:
+                raise ValueError("PartialState frame key truncated")
+            (key_len,) = struct.unpack_from(">H", data, offset)
+            if len(data) < offset + 2 + key_len:
+                raise ValueError("PartialState frame key truncated")
+            frame_key = data[offset + 2 : offset + 2 + key_len].decode()
+        return cls(etag=etag, last_image=img, width=width, height=height, bytes_per_pixel=bpp, frame_key=frame_key)

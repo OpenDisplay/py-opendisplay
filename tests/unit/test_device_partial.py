@@ -417,6 +417,16 @@ def test_partial_request_uses_partial_even_when_full_compressed_is_smaller(monke
     assert len(writes[-1]) == 3
 
 
+def test_a_drive_mode_frame_is_not_diffed_as_a_palette_image():
+    """The 0x76 path diffs palette images; a frame a drive-mode write left is in another encoding."""
+    from opendisplay.partial import compute_partial_region
+
+    state = PartialState()
+    state.commit(0x01, _image().tobytes(), 16, 8, frame_key="0:16x8:0000")
+
+    assert compute_partial_region(_image(changed=True), state, _config(), ColorScheme.MONO) == "fallback_full"
+
+
 def test_full_frame_support_expands_region_to_whole_panel():
     """partial_update_support=2 (FULL_FRAME) expands the rect to the whole panel.
 

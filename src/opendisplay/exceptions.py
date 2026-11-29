@@ -214,6 +214,13 @@ class DriveModeTemperatureError(ProtocolError):
         super().__init__(f"The panel temperature is outside drive mode '{mode}''s window{window}.")
 
 
+class DriveEtagMismatchError(InvalidResponseError):
+    """The device refused a drive write whose etag claim is not what the panel shows (0x09).
+
+    Nothing was drawn and the device cleared its etag, so a write without a claim goes through.
+    """
+
+
 class DriveSequenceUnsupportedError(ProtocolError):
     """The drive mode's sequence uses an escape this firmware does not implement (refused at START)."""
 
