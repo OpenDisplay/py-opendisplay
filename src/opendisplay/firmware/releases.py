@@ -59,16 +59,26 @@ class BoardRelease:  # pylint: disable=too-many-instance-attributes
     from_2x_erases_config: bool | None = None
 
 
+#: ``presets[].type`` of a drive database (``drive_presets*.json``).
+DRIVE_PRESETS: Final = "drive-presets"
+
+
 @dataclass(frozen=True)
 class PresetsFile:
-    """One drive database of the release: the READ_IDENT ``fw_target`` values it serves, its
-    schema minor, size and SHA-256."""
+    """One presets file of the release: its type, the READ_IDENT ``fw_target`` values it
+    serves, its schema minor, size and SHA-256.
+
+    ``type`` is :data:`DRIVE_PRESETS` for a drive database. Releases after 3.2.0 also list the
+    setup tool's board, display and power presets (``"simple-config-presets"``), which serve
+    every target and name none.
+    """
 
     file: str
     ident_targets: frozenset[int]
     schema_minor: int
     size: int
     sha256: str
+    type: str
 
 
 def _flow(flows: Mapping[str, Any], name: str) -> tuple[tuple[str, ...], str | None, bool | None]:
@@ -86,6 +96,11 @@ class ReleaseManifest:
     boards: tuple[BoardRelease, ...]
     artefacts: tuple[Artefact, ...]
     presets: tuple[PresetsFile, ...] = ()
+
+    @property
+    def drive_presets(self) -> tuple[PresetsFile, ...]:
+        """The release's drive databases: the ``presets`` of type :data:`DRIVE_PRESETS`."""
+        return tuple(p for p in self.presets if p.type == DRIVE_PRESETS)
 
     @classmethod
     def parse(cls, data: bytes) -> ReleaseManifest:
@@ -137,12 +152,13 @@ class ReleaseManifest:
                 schema_minor=int(p.get("schema_minor", 0)),
                 size=p["size"],
                 sha256=p["sha256"],
+                type=p["type"],
             )
             for p in doc.get("presets") or ()
         )
         # The presets are release files too, so whatever fetches and checks artefacts takes them.
         artefacts += tuple(
-            Artefact(file=p.file, board=None, kind="drive-presets", offset=None, size=p.size, sha256=p.sha256)
+            Artefact(file=p.file, board=None, kind=p.type, offset=None, size=p.size, sha256=p.sha256)
             for p in presets
             if all(a.file != p.file for a in artefacts)
         )

@@ -522,7 +522,7 @@ class PanelDatabase:
     async def for_release(cls, manifest: ReleaseManifest, fetch: Callable[[str], Awaitable[bytes]]) -> PanelDatabase:
         """The release's drive database, or the bundled copy when the release cannot give one.
 
-        The release's ``presets`` name one main file and the class-only files (nRF52811) by the
+        The release's drive ``presets`` name one main file and the class-only files (nRF52811) by the
         READ_IDENT targets they serve. Each file is used only when its size and SHA-256 match the
         manifest. A release without presets (before 3.1.0), a failed download, a mismatch or an
         unreadable file falls back to the bundled copy, with a warning.
@@ -532,12 +532,12 @@ class PanelDatabase:
             fetch: Returns a release file's bytes by name (``ReleaseDownloader.fetch``, or Home
                 Assistant's own fetcher).
         """
-        if not manifest.presets:
+        if not manifest.drive_presets:
             return cls.load()
         try:
             main: Mapping[str, Any] | None = None
             class_files: dict[TargetClass, Mapping[str, Any]] = {}
-            for preset in manifest.presets:
+            for preset in manifest.drive_presets:  # other preset types are not drive data
                 data = await fetch(preset.file)
                 if len(data) != preset.size or hashlib.sha256(data).hexdigest() != preset.sha256:
                     raise ValueError(f"{preset.file} does not match the manifest's size and SHA-256")
