@@ -24,10 +24,13 @@ from typing import TYPE_CHECKING, Any, Final
 from ..models.frame_layout import FrameLayout
 from ..models.ident import FirmwareTarget
 from ..models.panel_drive import (
+    MODE_SEQ_COMPRESSED,
+    MODE_SEQ_LEN_MASK,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_MODE,
     PACKET_TYPE_DISPLAY_PANEL,
     LengthPrefixedPacket,
+    inflate_mode_sequence,
 )
 
 if TYPE_CHECKING:
@@ -180,11 +183,19 @@ def check_drive_packets_fit(
                 problems.append("0xAE body shorter than its 37-byte head")
                 continue
             seq_len = body[35] | (body[36] << 8)
-            if _MODE_HEAD + seq_len > len(body):
-                problems.append(f"0xAE mode {body[1]}: seq_len {seq_len} does not match the body")
+            stored_len = seq_len & MODE_SEQ_LEN_MASK
+            if _MODE_HEAD + stored_len > len(body):
+                problems.append(f"0xAE mode {body[1]}: seq_len {stored_len} does not match the body")
                 continue
-            # Bytes after the sequence are the mode tail (schema 1.4), read by length and ignored here.
-            seq, what, cap = body[_MODE_HEAD : _MODE_HEAD + seq_len], f"mode {body[1]}", None  # streamed: no byte cap
+            # Bytes after the stored sequence are the mode tail (schema 1.4), ignored here.
+            seq = body[_MODE_HEAD : _MODE_HEAD + stored_len]
+            what, cap = f"mode {body[1]}", None  # streamed: no byte cap
+            if seq_len & MODE_SEQ_COMPRESSED:  # structs 2.8: lint the steps it inflates to
+                try:
+                    seq = inflate_mode_sequence(seq)
+                except ValueError as err:
+                    problems.append(f"{what}: {err}")
+                    continue
         elif packet.packet_type == PACKET_TYPE_DISPLAY_PANEL:
             if len(body) < _PANEL_HEAD:
                 problems.append("0xB1 body shorter than its 13-byte head")

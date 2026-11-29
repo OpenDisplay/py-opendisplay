@@ -6,6 +6,7 @@ import dataclasses
 import gzip
 import hashlib
 import json
+import zlib
 from importlib.resources import files
 
 import pytest
@@ -238,6 +239,47 @@ def test_a_mode_or_panel_tail_after_the_sequence_still_fits() -> None:
     packets = _with_tail(_with_tail(entry.packets, 0xAE, mode_tail), 0xB1, panel_tail)
 
     assert check_drive_packets_fit(packets, TargetClass.DEFAULT) == []
+
+
+def _compress_modes(packets: tuple[LengthPrefixedPacket, ...], tail: bytes = b"") -> list[LengthPrefixedPacket]:
+    """Store every 0xAE sequence deflated (structs 2.8), as Firmware_Unified's pdlib.py does."""
+    out = []
+    for p in packets:
+        if p.packet_type == 0xAE:
+            seq_len = p.body[35] | (p.body[36] << 8)
+            compressor = zlib.compressobj(9, zlib.DEFLATED, -10)
+            z = compressor.compress(p.body[37 : 37 + seq_len]) + compressor.flush()
+            body = p.body[:35] + (len(z) | 0x8000).to_bytes(2, "little") + z + tail
+            p = dataclasses.replace(p, body=body)
+        out.append(p)
+    return out
+
+
+def test_compressed_mode_sequences_are_linted_as_the_steps_they_inflate_to() -> None:
+    entry = DB.entry_for(0x0023, TargetClass.DEFAULT)
+    assert entry is not None
+    packets = _compress_modes(entry.packets, tail=bytes([1, 0x01, 2, 0xFF]))
+    assert packets != list(entry.packets)
+
+    assert check_drive_packets_fit(packets, TargetClass.DEFAULT) == []
+    assert check_drive_packets_fit(packets, TargetClass.DEFAULT, max_steps=3) == check_drive_packets_fit(
+        entry.packets, TargetClass.DEFAULT, max_steps=3
+    )
+
+
+def test_a_compressed_mode_sequence_that_does_not_inflate_is_a_problem() -> None:
+    entry = DB.entry_for(0x0023, TargetClass.DEFAULT)
+    assert entry is not None
+    broken = [
+        dataclasses.replace(p, body=p.body[:35] + (4 | 0x8000).to_bytes(2, "little") + b"\xff" * 4)
+        if p.packet_type == 0xAE
+        else p
+        for p in entry.packets
+    ]
+
+    problems = check_drive_packets_fit(broken, TargetClass.DEFAULT)
+
+    assert problems and all("does not inflate" in p for p in problems)
 
 
 def test_a_body_shorter_than_its_sequence_is_still_refused() -> None:

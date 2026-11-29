@@ -6,6 +6,7 @@ import dataclasses
 import json
 import logging
 import struct
+import zlib
 
 import pytest
 from test_config_json_roundtrip import _base_config, _display
@@ -15,6 +16,7 @@ from opendisplay.models import config_from_json, config_to_json
 from opendisplay.models.panel_drive import (
     COLOR_SCHEME_INHERIT,
     LUT_SLOT_NONE,
+    MODE_SEQ_COMPRESSED,
     PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_LUT,
     PACKET_TYPE_DISPLAY_MODE,
@@ -39,12 +41,22 @@ def _mode_body(
     scheme: int = 10,
     passes: int = 3,
     sequence: bytes = b"\x02\x12\x00\x00\x00",
+    compressed: bool = False,
+    tail: bytes = b"",
 ) -> bytes:
+    """``compressed`` stores ``sequence`` as-is under seq_len bit 15: pass it already deflated."""
     lut_slots = bytes([0, 1, 1]) + bytes([LUT_SLOT_NONE]) * 5
     vsn1 = bytes([0, 20, 65, 0, 0, 0, 0, 0])
-    head = struct.pack("<BB12sBBbbB8s8sH", 0, index, name, scheme, passes, -5, 32, 1, lut_slots, vsn1, len(sequence))
+    seq_len = len(sequence) | (MODE_SEQ_COMPRESSED if compressed else 0)
+    head = struct.pack("<BB12sBBbbB8s8sH", 0, index, name, scheme, passes, -5, 32, 1, lut_slots, vsn1, seq_len)
     assert len(head) == 37
-    return head + sequence
+    return head + sequence + tail
+
+
+def _deflate(data: bytes) -> bytes:
+    """Raw DEFLATE with a 1024 B window, as Firmware_Unified's pdlib.py stores a sequence."""
+    compressor = zlib.compressobj(9, zlib.DEFLATED, -10)
+    return compressor.compress(data) + compressor.flush()
 
 
 def _lut_body(data: bytes = bytes(range(64)), *, slot: int = 1, crc: int | None = None) -> bytes:
@@ -171,6 +183,38 @@ def test_display_mode() -> None:
     assert mode.vsn1 == (0, 20, 65)
     assert mode.sequence == b"\x02\x12\x00\x00\x00"
     assert mode.color_scheme_enum == 10  # BWRY16: a scheme the library has no enum member for
+
+
+def test_display_mode_inflates_a_compressed_sequence_and_keeps_its_tail_apart() -> None:
+    """Structs 2.8: seq_len bit 15 = raw DEFLATE; the mode tail follows the stored bytes."""
+    sequence = b"\x02\x12\x00\x00\x00" * 40
+    tail = bytes([1, 0x01, 2, 0xFF])
+    body = _mode_body(sequence=_deflate(sequence), compressed=True, tail=tail)
+
+    mode = DisplayMode.from_body(body)
+
+    assert mode.sequence == sequence
+    assert mode.sequence_compressed
+    assert not DisplayMode.from_body(_mode_body(tail=tail)).sequence_compressed
+
+
+@pytest.mark.parametrize(
+    ("stored", "match"),
+    [
+        (b"\xff\xff\xff\xff", "does not inflate"),
+        (_deflate(b"\x02\x12\x00\x00\x00" * 40)[:-2], "truncated"),
+        (_deflate(bytes(1025)), "past 1024"),  # the firmware's whole-sequence buffer
+        (_deflate(b""), "nothing"),
+        (b"", "truncated"),
+    ],
+)
+def test_a_compressed_sequence_the_firmware_would_not_inflate_is_refused(stored: bytes, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        DisplayMode.from_body(_mode_body(sequence=stored, compressed=True))
+
+
+def test_a_compressed_sequence_may_fill_the_firmware_buffer_exactly() -> None:
+    assert len(DisplayMode.from_body(_mode_body(sequence=_deflate(bytes(1024)), compressed=True)).sequence) == 1024
 
 
 def test_display_mode_scheme_inherits_or_names_a_known_scheme() -> None:
