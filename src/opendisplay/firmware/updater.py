@@ -13,6 +13,10 @@
    confirm: an ESP32 release reports 3.0.0 in CMD_FIRMWARE_VERSION whatever it is
    (Firmware_Unified#103), and SMP reports the image's own version.
 
+After an update the config is stored again when the new firmware takes it in another form
+(``config_for_firmware``: colour scheme 8 becomes BWGBRY + frame_split HALVES on 3.2), so the
+display draws without a separate step. A failed write leaves the update standing and says so.
+
 SMP and the device's own link are separate connections, one after the other: a central holds one
 link to a peripheral. The device is left connected when ``update()`` returns, where it can be.
 """
@@ -28,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Final
 from .. import redraw
 from ..exceptions import BLEConnectionError, OpenDisplayError, OTAError
 from ..models.enums import ICType
+from ..models.firmware_form import config_for_firmware
 from ..models.ident import FirmwareTarget
 from ..ota import perform_silabs_ota
 from ..sec2.wire import SecState
@@ -195,6 +200,27 @@ async def _reconnect_quietly(device: Device) -> None:
         _LOGGER.warning("Could not reconnect to %s after a failed update: %s", device.legacy.mac_address, err)
 
 
+async def _store_for_new_firmware(device: Device, result: UpdateResult) -> UpdateResult:
+    """Write the config again when the updated firmware takes it in another form."""
+    stored = device.config.cached
+    if result.outcome is not UpdateOutcome.UPDATED or stored is None:
+        return result
+    wanted = config_for_firmware(stored, device.profile.firmware)
+    if wanted is stored:
+        return result
+    try:
+        await device.config.write(wanted)
+    except OpenDisplayError as err:
+        _LOGGER.warning("Could not store the config in the form %s takes: %s", result.version_after, err)
+        note = (
+            f" Its config is in a form this firmware cannot draw and could not be written again ({err}): "
+            "write the config again, for example with `opendisplay migrate`."
+        )
+    else:
+        note = " Its config was stored again in the form this firmware takes."
+    return UpdateResult(result.outcome, result.version_before, result.version_after, result.detail + note)
+
+
 def _slot_version(slot: Any, device: Device) -> str:
     """The slot's version, or READ_IDENT's where the image header says 0.0.0.
 
@@ -355,6 +381,9 @@ async def update(
 ) -> UpdateResult:
     """Update a firmware 3.x device over Bluetooth with ``image`` (see the module docstring).
 
+    When the new firmware takes the stored config in another form, the config is written again
+    after the update; ``UpdateResult.detail`` says so, or why that write failed.
+
     Args:
         device: A connected ``Device``; connected again on return where it can be.
         image: The release file for this board's ``ble-ota`` flow (``ReleaseManifest``).
@@ -375,5 +404,7 @@ async def update(
     await device.__aexit__(None, None, None)
     find = find_device or _scan
     if chosen == SMP:
-        return await _update_smp(device, image, find, on_progress)
-    return await _update_apploader(device, image, find, on_progress)
+        result = await _update_smp(device, image, find, on_progress)
+    else:
+        result = await _update_apploader(device, image, find, on_progress)
+    return await _store_for_new_firmware(device, result)

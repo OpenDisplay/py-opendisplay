@@ -46,6 +46,23 @@ class _Legacy:
         return (ADDRESS,)
 
 
+class _Config:
+    """Stands in for ``Device.config``: the cached config, and writes of it."""
+
+    def __init__(self, calls: list[str], cached: Any) -> None:
+        self.calls = calls
+        self.cached = cached
+        self.written: list[Any] = []
+        self.write_error: Exception | None = None
+
+    async def write(self, config: Any) -> None:
+        self.calls.append("write_config")
+        if self.write_error is not None:
+            raise self.write_error
+        self.written.append(config)
+        self.cached = config
+
+
 class _Device:
     """Stands in for ``Device``: a profile, a security state, and a scripted reconnect."""
 
@@ -64,7 +81,7 @@ class _Device:
         self.legacy = _Legacy(self.calls)
         self.profile = SimpleNamespace(target=target, firmware=_fw(version))
         self.security = SimpleNamespace(status=SimpleNamespace(state=state, claim_mode=claim_mode))
-        self.config = SimpleNamespace(cached=SimpleNamespace(system=SimpleNamespace(ic_type=ic_type)))
+        self.config = _Config(self.calls, SimpleNamespace(system=SimpleNamespace(ic_type=ic_type), displays=[]))
         self._versions_after = list(versions_after or [])
         self._reconnect_fails = reconnect_fails
         self.connected = True
@@ -501,3 +518,80 @@ async def test_enable_ota_refuses_in_claim_mode() -> None:
 
     with pytest.raises(UpdateRefusedError, match="claim mode"):
         await FirmwareView(_Device(claim_mode=True)).enable_ota()  # type: ignore[arg-type]
+
+
+# ── after the update: the config in the form the new firmware takes ──────────
+
+
+def _forms(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """From 3.2 on, the stored config has another form (as scheme 8 does); before, it is kept."""
+    other = SimpleNamespace(form="3.2")
+
+    def config_for_firmware(config: Any, firmware: dict[str, Any]) -> Any:
+        return other if (firmware["major"], firmware["minor"]) >= (3, 2) else config
+
+    monkeypatch.setattr(updater, "config_for_firmware", config_for_firmware)
+    return other
+
+
+async def test_a_config_the_new_firmware_takes_in_another_form_is_written_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = _forms(monkeypatch)
+    device = _bg22(versions_after=["3.2.0"])
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert device.config.written == [other]
+    assert device.calls[-1] == "write_config"
+    assert result.detail == "The display runs 3.2.0. Its config was stored again in the form this firmware takes."
+
+
+async def test_a_config_already_in_the_new_firmwares_form_is_not_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forms(monkeypatch)
+    device = _bg22(versions_after=["3.1.1"])
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert "write_config" not in device.calls
+    assert result.detail == "The display runs 3.1.1."
+
+
+async def test_a_failed_config_write_leaves_the_update_standing_and_says_what_to_do(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forms(monkeypatch)
+    device = _bg22(versions_after=["3.2.0"])
+    device.config.write_error = BLEConnectionError("link lost")
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert "could not be written again (link lost)" in result.detail
+    assert "opendisplay migrate" in result.detail
+
+
+async def test_nothing_is_written_when_the_update_did_not_happen(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forms(monkeypatch)
+    device = _bg22(reconnect_fails=True, versions_after=["3.2.0"])
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is not UpdateOutcome.UPDATED
+    assert "write_config" not in device.calls
+
+
+async def test_a_device_without_a_config_is_left_without_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forms(monkeypatch)
+    device = _bg22(versions_after=["3.2.0"])
+    device.config.cached = None
+    _silabs(monkeypatch, device)
+
+    await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert "write_config" not in device.calls

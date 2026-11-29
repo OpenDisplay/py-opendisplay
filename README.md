@@ -478,9 +478,12 @@ Colour scheme 8 (`BWGBRY_SPLIT`, the dual-controller Spectra 6 panels such as th
 reTerminal E1004) is BWGBRY with `frame_split` HALVES, the same frame. Firmware 2.x and
 Firmware_Unified 3.0/3.1 need scheme 8; firmware 3.2 refuses it and takes scheme 4 + HALVES. The
 library reads either and **writes whichever form the device's firmware takes**, so a config
-written through it is always right for that device. A display updated to 3.2 while it stores
-scheme 8 shows no boot screen and refuses uploads until its config is written again; an upload
-then fails with a message that says so, and `opendisplay migrate` (or any config write) fixes it.
+written through it is always right for that device. An update through the library
+(`firmware.update()`, `opendisplay update`, Home Assistant) writes the config again in the new
+firmware's form right after the update, and `UpdateResult.detail` says so. A display updated to
+3.2 another way (the website, USB) while it stores scheme 8 shows no boot screen and refuses
+uploads until its config is written again; an upload then fails with a message that says so, and
+`opendisplay migrate` (or any config write) fixes it.
 `migrate` also writes the layout a panel's preset needs, for example the GDEY0579F52 5.79" BWRY
 (`0x004E`, split + FOLD).
 
