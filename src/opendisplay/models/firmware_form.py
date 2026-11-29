@@ -5,6 +5,10 @@ Firmware_Unified 3.0/3.1 say so with colour scheme 8 (BWGBRY_SPLIT) and route th
 they ignore the 0x20 frame layout bytes. Firmware 3.2 (protocol structs 2.5) says it with scheme
 4 + ``frame_split`` HALVES and refuses scheme 8. Both forms are the same frame, so the library
 writes whichever the device's firmware takes (``config_for_firmware``) and reads either. No I/O.
+
+A drive mode (0xAE) names its own scheme, and 3.2 counts a display as having drive data only when
+mode 0's scheme is the display's or "inherit" (``od_cfg_has_drive_data``). So the display's modes
+that carry the old scheme change with it.
 """
 
 from __future__ import annotations
@@ -16,11 +20,13 @@ from .config import DisplayConfig, GlobalConfig
 from .enums import ColorScheme, FrameSplit
 from .firmware import FirmwareVersion
 from .frame_layout import FrameLayout
+from .panel_drive import PACKET_TYPE_DISPLAY_MODE, LengthPrefixedPacket
 
 __all__ = ["FRAME_LAYOUT_FIRMWARE", "config_for_firmware", "knows_frame_layout"]
 
 FRAME_LAYOUT_FIRMWARE: Final = (3, 2)  # Firmware_Unified 3.2.0 reads the 0x20 frame layout
 _HALVES: Final = FrameLayout(frame_split=FrameSplit.HALVES)
+_MODE_SCHEME_OFFSET: Final = 14  # display_mode body: instance, index, name[12], then color_scheme
 
 
 def knows_frame_layout(firmware: FirmwareVersion) -> bool:
@@ -51,14 +57,33 @@ def _display_for(display: DisplayConfig, layout_aware: bool) -> DisplayConfig:
     return display
 
 
+def _mode_for(packet: LengthPrefixedPacket, schemes: dict[int, tuple[int, int]]) -> LengthPrefixedPacket:
+    """A display_mode packet with the scheme its display changed from replaced by the new one."""
+    body = packet.body
+    if packet.packet_type != PACKET_TYPE_DISPLAY_MODE or len(body) <= _MODE_SCHEME_OFFSET or body[0] not in schemes:
+        return packet
+    old, new = schemes[body[0]]
+    if body[_MODE_SCHEME_OFFSET] != old:
+        return packet  # inherit (0xFF), or a mode that renders a scheme of its own
+    patched = body[:_MODE_SCHEME_OFFSET] + bytes([new]) + body[_MODE_SCHEME_OFFSET + 1 :]
+    return dataclasses.replace(packet, body=patched)
+
+
 def config_for_firmware(config: GlobalConfig, firmware: FirmwareVersion) -> GlobalConfig:
     """``config`` in the form ``firmware`` takes; ``config`` itself when nothing changes.
 
     On 3.2 and later scheme 8 becomes scheme 4 + HALVES; before 3.2, scheme 4 + HALVES becomes
-    scheme 8. Any other display, layout or packet is left as it is.
+    scheme 8. The display's drive modes that name the old scheme follow it. Any other display,
+    layout or packet is left as it is.
     """
     aware = knows_frame_layout(firmware)
     displays = [_display_for(d, aware) for d in config.displays]
     if all(new is old for new, old in zip(displays, config.displays, strict=True)):
         return config
-    return dataclasses.replace(config, displays=displays)
+    schemes = {
+        new.instance_number: (old.color_scheme, new.color_scheme)
+        for new, old in zip(displays, config.displays, strict=True)
+        if new is not old
+    }
+    packets = [_mode_for(p, schemes) for p in config.length_prefixed_packets]
+    return dataclasses.replace(config, displays=displays, length_prefixed_packets=packets)

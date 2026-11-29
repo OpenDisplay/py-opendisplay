@@ -12,7 +12,7 @@ import dataclasses
 import pytest
 from PIL import Image
 from test_device_upload_flow import _FakeConnection, _make_config
-from test_profile import FW3, _config, _display
+from test_profile import FW3, _config, _display, _mode
 
 from opendisplay import OpenDisplayDevice
 from opendisplay.exceptions import ProtocolError
@@ -71,6 +71,45 @@ def test_other_displays_are_left_alone() -> None:
     second = _display(instance_number=1, color_scheme=0)
     config = dataclasses.replace(_split(), displays=[_split().displays[0], second])
     assert config_for_firmware(config, _fw(3, 2)).displays[1] is second
+
+
+# ── drive modes (0xAE) name their own scheme ────────────────────────────────
+
+
+def _with_modes(config, *modes):  # type: ignore[no-untyped-def]
+    return dataclasses.replace(config, length_prefixed_packets=list(modes))
+
+
+def _schemes(config) -> list[int]:  # type: ignore[no-untyped-def]
+    return [m.color_scheme for m in config.display_modes]
+
+
+def test_a_mode_naming_scheme_8_follows_the_display_on_3_2() -> None:
+    # The EE02 after its update to 3.2.0: display 4 + HALVES, mode 0 still 8, and the firmware
+    # flagged it NEEDS_MIGRATION (od_cfg_has_drive_data wants mode 0 = the display's scheme or 0xFF).
+    config = _with_modes(_split(), _mode(0, "full", scheme=8), _mode(1, "fast", scheme=8))
+    assert _schemes(config_for_firmware(config, _fw(3, 2))) == [4, 4]
+
+
+def test_a_mode_follows_back_to_scheme_8_before_3_2() -> None:
+    config = _with_modes(_halves(), _mode(0, "full", scheme=4))
+    assert _schemes(config_for_firmware(config, _fw(3, 1))) == [8]
+
+
+def test_inheriting_modes_other_schemes_and_other_displays_modes_are_kept() -> None:
+    config = _with_modes(
+        _split(),
+        _mode(0, "full"),  # inherit
+        _mode(1, "mono", scheme=0),
+        _mode(0, "full", instance=1, scheme=8),  # a display that was not converted
+    )
+    assert config_for_firmware(config, _fw(3, 2)).length_prefixed_packets[1:] == config.length_prefixed_packets[1:]
+    assert _schemes(config_for_firmware(config, _fw(3, 2))) == [0xFF, 0, 8]
+
+
+def test_modes_round_trip_with_their_display() -> None:
+    config = _with_modes(_split(), _mode(0, "full", scheme=8), _mode(1, "mono", scheme=0))
+    assert config_for_firmware(config_for_firmware(config, _fw(3, 2)), _fw(3, 1)) == config
 
 
 # ── the device: writes the firmware's form, refuses uploads in the other one ────
