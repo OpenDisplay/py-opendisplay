@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.5.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.5.0...v8.5.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **config:** let a config packet's reserved bytes default to zero ([5a5e829](https://github.com/OpenDisplay/py-opendisplay/commit/5a5e829fca4f1989162997b5df89cca31b070984))
+
 ## [8.5.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.4.0...v8.5.0) (2026-11-29)
 
 
