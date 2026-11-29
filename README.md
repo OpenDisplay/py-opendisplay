@@ -80,6 +80,12 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
 Without `mode`, `show()` is `upload_image()` with the same options. If the device runs a different
 mode than the one asked for, `DriveModeSubstitutedError` is raised and nothing is uploaded.
 
+`dev.display.drive_mode(name)` returns the mode as the config declares it. Its `ext` is the mode's
+tail (protocol structs 2.9), or `None` when it has none. The tail says whether the mode is
+experimental (`ext.experimental`) and whether it can draw on a rectangle (`ext.takes_rect`, from
+the `AREA` and `FAST` flags), along with the host hints `budget_cost`, `scrub_before`,
+`hold_mask`, `held_k_code` and `rect_align`.
+
 ## CLI
 
 Run without installing (requires [uv](https://docs.astral.sh/uv/)):

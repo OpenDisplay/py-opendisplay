@@ -30,6 +30,7 @@ from __future__ import annotations
 import struct
 import zlib
 from dataclasses import dataclass
+from enum import IntFlag
 from typing import ClassVar, Self
 
 from .enums import ColorScheme
@@ -57,6 +58,12 @@ MODE_SEQ_COMPRESSED = 0x8000
 
 #: ``display_mode.seq_len`` bits 14..0: the stored length of the sequence, compressed or not.
 MODE_SEQ_LEN_MASK = 0x7FFF
+
+#: The display_mode tail version (its first byte) this library reads; another version is ignored.
+DRIVE_MODE_EXT_VERSION = 1
+
+#: ``DriveModeExt.rect_align`` when the tail stores 0 or ends before it.
+DRIVE_MODE_RECT_ALIGN_DEFAULT = 8
 
 #: The most a compressed sequence may inflate to: the firmware inflates it whole into a buffer of
 #: at most this size (``OD_LUT_MAX_BYTES``) and treats a mode that does not fit as absent.
@@ -122,6 +129,66 @@ def inflate_mode_sequence(stored: bytes) -> bytes:
     return sequence
 
 
+class DriveModeFlags(IntFlag):
+    """``mode_flags`` of a display_mode tail (structs 2.9). Bits 3-7 are reserved."""
+
+    EXPERIMENTAL = 0x01  # host only: not a stock mode; offer it as experimental
+    AREA = 0x02  # takes a RECT; the mode's own waveform, drawn only inside it, no prior on the wire
+    FAST = 0x04  # takes a RECT with a differential waveform that draws against the prior
+
+
+@dataclass(frozen=True)
+class DriveModeExt:
+    """The version-1 tail of a display_mode packet (structs 2.9): bytes after the stored sequence.
+
+    A tail may end after any field from ``mode_flags`` on; a field it leaves out reads as its
+    "none", and so do the values the spec gives that meaning. Only ``mode_flags`` and
+    ``rect_align`` are read by the device; the rest is for the host.
+    """
+
+    flags: DriveModeFlags
+    budget_cost: int | None  # units of the panel's update budget one update uses; 0 = stock/scrub (resets it)
+    scrub_before: int | None  # mode_index to run right before pass 1
+    hold_mask: int  # bit n = frame code n leaves a pixel as it is; 0 = none
+    held_k_code: int | None  # code for an unchanged pixel whose prior code is 0 (black)
+    rect_align: int  # x and w of a RECT write are multiples of this
+
+    _NONE: ClassVar[int] = 0xFF
+
+    @property
+    def experimental(self) -> bool:
+        """Not a stock mode: offer it only as experimental."""
+        return DriveModeFlags.EXPERIMENTAL in self.flags
+
+    @property
+    def takes_rect(self) -> bool:
+        """Whether the mode draws on a rectangle (AREA or FAST)."""
+        return bool(self.flags & (DriveModeFlags.AREA | DriveModeFlags.FAST))
+
+    @classmethod
+    def from_tail(cls, tail: bytes) -> Self | None:
+        """Parse the bytes after a display_mode's stored sequence.
+
+        Returns ``None`` for no tail, or one of another ``ext_version`` (which the device ignores
+        too). Bytes past the last field this version knows are left for later versions.
+        """
+        if not tail or tail[0] != DRIVE_MODE_EXT_VERSION:
+            return None
+
+        def field(offset: int) -> int | None:
+            return tail[offset] if offset < len(tail) else None
+
+        flags, budget, scrub, hold, held_k, align = (field(i) for i in range(1, 7))
+        return cls(
+            flags=DriveModeFlags(flags or 0),
+            budget_cost=budget,
+            scrub_before=None if scrub in (None, cls._NONE) else scrub,
+            hold_mask=0 if hold in (None, cls._NONE) else hold,
+            held_k_code=None if held_k in (None, cls._NONE) else held_k,
+            rect_align=align or DRIVE_MODE_RECT_ALIGN_DEFAULT,
+        )
+
+
 @dataclass(frozen=True)
 class DisplayMode:
     """One drive mode of a display (packet 0xAE)."""
@@ -138,6 +205,7 @@ class DisplayMode:
     vsn1: tuple[int, ...]  # per-pass waveform byte-3 patch value; 0 = none
     sequence: bytes  # encoded drive sequence, executed by the firmware (inflated when stored compressed)
     sequence_compressed: bool = False  # whether the packet stores ``sequence`` deflated (seq_len bit 15)
+    ext: DriveModeExt | None = None  # the version-1 tail; None = none, so the mode takes no rectangle
 
     _HEAD: ClassVar[struct.Struct] = struct.Struct("<BB12sBBbbB8s8sH")
 
@@ -156,8 +224,8 @@ class DisplayMode:
         """Parse a display_mode packet body.
 
         A sequence stored compressed (``seq_len`` bit 15) is inflated, so ``sequence`` is always
-        the steps the firmware executes. Bytes after the stored sequence (the mode tail) are
-        not read here.
+        the steps the firmware executes. The bytes after the stored sequence are the mode tail
+        (``ext``).
 
         Raises:
             ValueError: If the body is shorter than its head or its declared sequence, or a
@@ -183,6 +251,7 @@ class DisplayMode:
             vsn1=tuple(vsn1[:used]),
             sequence=inflate_mode_sequence(stored) if compressed else stored,
             sequence_compressed=compressed,
+            ext=DriveModeExt.from_tail(body[cls._HEAD.size + stored_len :]),
         )
 
 
