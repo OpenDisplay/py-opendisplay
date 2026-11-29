@@ -81,7 +81,7 @@ class SystemConfig:
     communication_modes: int  # uint8 bitfield
     device_flags: int  # uint8 bitfield
     pwr_pin: int  # uint8 (0xFF = none)
-    reserved: bytes  # 15 bytes
+    reserved: bytes = b""  # 15 bytes; empty = all zero
     pwr_pin_2: int = 0xFF  # uint8 (0xFF = firmware default)
     pwr_pin_3: int = 0xFF  # uint8 (0xFF = firmware default)
 
@@ -166,7 +166,7 @@ class ManufacturerData:
     manufacturer_id: int  # uint16
     board_type: int  # uint8
     board_revision: int  # uint8
-    reserved: bytes  # 6 bytes
+    reserved: bytes = b""  # 6 bytes; empty = all zero
     simple_config_driver_index: int = 0  # uint16 (1-based; 0 = not set)
     simple_config_display_index: int = 0  # uint16 (1-based; 0 = not set)
     simple_config_power_index: int = 0  # uint16 (1-based; 0 = not set)
@@ -261,7 +261,7 @@ class PowerOption:
     charger_flags: int  # uint8 bitfield (bit0/bit1 active-low)
     min_wake_time_seconds: int  # uint16 (0 -> firmware default 120 s)
     screen_timeout_seconds: int  # uint8 EPD keep-alive; fw clamps to 30, forced 0 on AXP2101
-    reserved: bytes  # 4 bytes (offsets 26-29)
+    reserved: bytes = b""  # 4 bytes (offsets 26-29); empty = all zero
 
     @property
     def battery_mah(self) -> int:
@@ -355,7 +355,7 @@ class DisplayConfig:  # pylint: disable=too-many-instance-attributes
     clk_pin: int  # uint8
     reserved_pins: bytes  # 7 reserved pins
     full_update_mC: int  # uint16 (milli-coulombs per full update)
-    reserved: bytes  # 4 bytes (offsets 42-45); a reader must refuse non-zero ones
+    reserved: bytes = b""  # 4 bytes (offsets 42-45); a reader must refuse non-zero ones; empty = all zero
     # Frame layout (protocol structs 2.5, offsets 33-41): the byte order the panel takes.
     frame_split: int = 0  # uint8, FrameSplit
     frame_scan: int = 0  # uint8, FrameScan bits
@@ -530,7 +530,7 @@ class LedConfig:
     led_3_b: int  # uint8 (blue channel pin)
     led_4: int  # uint8 (4th channel pin)
     led_flags: int  # uint8 bitfield
-    reserved: bytes  # 15 bytes
+    reserved: bytes = b""  # 15 bytes; empty = all zero
 
     @property
     def led_type_enum(self) -> LedType | int:
@@ -635,7 +635,7 @@ class DataBus:
     bus_flags: int  # uint8 bitfield
     pullups: int  # uint8 bitfield
     pulldowns: int  # uint8 bitfield
-    reserved: bytes  # 14 bytes
+    reserved: bytes = b""  # 14 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 30
 
@@ -798,7 +798,7 @@ class WifiConfig:
     encryption_type: int  # uint8
     server_url: bytes  # 64-byte null-terminated string buffer
     server_port: int  # uint16 (big-endian / network byte order)
-    reserved: bytes  # 29 bytes
+    reserved: bytes = b""  # 29 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 160
 
@@ -899,7 +899,7 @@ class SecurityConfig:
     session_timeout_seconds: int  # uint16 LE: 0 = no timeout
     flags: int  # uint8 bitfield (see flag properties below)
     reset_pin: int  # uint8: pin number for hardware reset
-    reserved: bytes  # 43 bytes
+    reserved: bytes = b""  # 43 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 64
 
@@ -985,7 +985,7 @@ class TouchController:
     flags: int  # uint8 bitfield
     poll_interval_ms: int  # uint8 (0 = default 25ms)
     touch_data_start_byte: int  # uint8 (0-6)
-    reserved: bytes  # 21 bytes
+    reserved: bytes = b""  # 21 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 32
 
@@ -1045,7 +1045,7 @@ class PassiveBuzzer:
     enable_pin: int  # uint8 (0xFF = unused)
     flags: int  # uint8 bitfield
     duty_percent: int  # uint8 (0 = default 50%)
-    reserved: bytes  # 27 bytes
+    reserved: bytes = b""  # 27 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 32
 
@@ -1096,7 +1096,7 @@ class NfcConfig:
     adv_button_button_id: int  # uint8 (3-bit id in lower bits)
     reserved_pin_1: int  # uint8
     reserved_pin_2: int  # uint8
-    reserved: bytes  # 16 bytes
+    reserved: bytes = b""  # 16 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 32
 
@@ -1185,7 +1185,7 @@ class FlashConfig:
     power_on_delay_ms: int  # uint8 (reserved in current firmware)
     power_off_delay_ms: int  # uint8 (reserved in current firmware)
     mode: int  # uint8 (reserved for future)
-    reserved: bytes  # 20 bytes
+    reserved: bytes = b""  # 20 bytes; empty = all zero
 
     SIZE: ClassVar[int] = 32
 
