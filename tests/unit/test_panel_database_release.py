@@ -25,8 +25,14 @@ def _release_main() -> bytes:
     return json.dumps(doc).encode()
 
 
-def _manifest(files_: dict[str, tuple[bytes, list[int]]], *, sha_of: dict[str, bytes] | None = None) -> ReleaseManifest:
+def _manifest(
+    files_: dict[str, tuple[bytes, list[int]]],
+    *,
+    sha_of: dict[str, bytes] | None = None,
+    types: dict[str, str] | None = None,
+) -> ReleaseManifest:
     sha_of = sha_of or {}
+    types = types or {}
     doc: dict[str, Any] = {
         "schema": "opendisplay-release/1",
         "version": "3.1.1",
@@ -35,7 +41,7 @@ def _manifest(files_: dict[str, tuple[bytes, list[int]]], *, sha_of: dict[str, b
         "presets": [
             {
                 "file": name,
-                "type": "drive-presets",
+                "type": types.get(name, "drive-presets"),
                 "ident_targets": targets,
                 "schema": "opendisplay.drive_presets",
                 "schema_version": 1,
@@ -126,3 +132,25 @@ async def test_two_main_files_or_none_use_the_bundled_copy(caplog: pytest.LogCap
     db = await PanelDatabase.for_release(only_class, _fetcher({"drive_presets_nrf52811.json": _NRF52811}))
     assert db.source == "bundled"
     assert "no main" in caplog.text
+
+
+_SIMPLE = json.dumps({"schema": "opendisplay.simple_config_presets", "schema_version": 1}).encode()
+
+
+async def test_other_preset_types_are_not_read_as_drive_data(caplog: pytest.LogCaptureFixture) -> None:
+    """Releases after 3.2.0 list simple_config_presets.json in ``presets`` too (Firmware_Unified #129)."""
+    main = _release_main()
+    manifest = _manifest(
+        {"drive_presets.json": (main, [1, 2, 3, 5]), "simple_config_presets.json": (_SIMPLE, [])},
+        types={"simple_config_presets.json": "simple-config-presets"},
+    )
+    seen: list[str] = []
+
+    db = await PanelDatabase.for_release(manifest, _fetcher({"drive_presets.json": main}, seen))
+
+    assert db.source == "release 3.1.1"
+    assert seen == ["drive_presets.json"]
+    assert "not used" not in caplog.text
+    assert [p.file for p in manifest.drive_presets] == ["drive_presets.json"]
+    kinds = {a.file: a.kind for a in manifest.artefacts}
+    assert kinds["simple_config_presets.json"] == "simple-config-presets"  # still a checked release file
