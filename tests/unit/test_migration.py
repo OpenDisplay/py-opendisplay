@@ -309,3 +309,73 @@ def test_a_block_without_an_identity_says_the_restrictive_class_was_assumed() ->
     assert plan.blocked and plan.target_class is TargetClass.BG22
     assert "identity could not be read" in plan.reason
     assert "identity" not in plan_migration(config, build_profile(FW3, config, None), DB).reason
+
+
+# ── native controllers with their own modes (drive_presets schema_minor 6) ───
+# Firmware_Unified main: the E1003's 0xB3, two of its native 0xAE modes (seq_len 0: gc16 AREA and
+# du FAST) and the measured 0xB0 of mode 4.
+_NATIVE_B3 = "00000105dc057f00080b1500"
+_NATIVE_GC16 = "0001676331360000000000000000ff0100000002ffffffffffffff00000000000000000000010200ff00ff00"
+_NATIVE_DU = "0004647500000000000000000000000100000001ffffffffffffff00000000000000000000010400ff00ff00"
+_NATIVE_B0 = "0004000200009a0f4d00c0fe0100102700000000"
+
+
+def _native_db() -> PanelDatabase:
+    raw = {
+        "panel_ic_type": 3000,
+        "name": "ED103TC2_1872x1404",
+        "board": "Seeed reTerminal E1003",
+        "controller_class": "IT8951",
+        "packets": [
+            {"id": 0xB3, "body_hex": _NATIVE_B3},
+            {"id": 0xAE, "body_hex": _NATIVE_GC16},
+            {"id": 0xAE, "body_hex": _NATIVE_DU},
+            {"id": 0xB0, "body_hex": _NATIVE_B0},
+        ],
+    }
+    doc = {"schema": "opendisplay.drive_presets", "schema_version": 1, "schema_minor": 6, "caps": {}, "panels": {}}
+    return PanelDatabase({**doc, "native_controllers": {"0x0BB8": raw}})
+
+
+def test_native_controller_keeps_its_own_modes_and_palettes() -> None:
+    native = _native_db().native_controller_for(3000)
+
+    assert native is not None
+    assert [(p.packet_type, p.body.hex()) for p in native.packets] == [
+        (0xB3, _NATIVE_B3),
+        (0xAE, _NATIVE_GC16),
+        (0xAE, _NATIVE_DU),
+        (0xB0, _NATIVE_B0),
+    ]
+
+
+def test_native_board_is_given_its_modes() -> None:
+    db = _native_db()
+    config = _esp32(panel_ic_type=3000)
+
+    migrated = apply_migration(config, plan_migration(config, build_profile(FW3, config, None), db))
+
+    assert [m.name for m in migrated.display_modes] == ["gc16", "du"]
+
+
+def test_native_board_with_its_modes_needs_nothing() -> None:
+    db = _native_db()
+    config = _esp32(panel_ic_type=3000)
+    migrated = apply_migration(config, plan_migration(config, build_profile(FW3, config, None), db))
+
+    plan = plan_migration(migrated, build_profile(FW3, migrated, None), db)
+
+    assert (plan.needed, plan.reason) == (False, "already has its display controller packet")
+
+
+def test_native_board_drops_sequence_modes_but_keeps_its_own() -> None:
+    db = _native_db()
+    native = db.native_controller_for(3000)
+    assert native is not None
+    stale = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
+    config = _esp32(panel_ic_type=3000, length_prefixed_packets=[*native.packets, *stale])
+
+    plan = plan_migration(config, build_profile(FW3, config, None), db)
+
+    assert (plan.needed, plan.reason) == (True, "remove packets a native-controller panel does not use")
+    assert set(plan.remove) == set(stale) and plan.add == ()

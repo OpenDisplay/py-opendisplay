@@ -26,6 +26,7 @@ from ..models.ident import FirmwareTarget
 from ..models.panel_drive import (
     MODE_SEQ_COMPRESSED,
     MODE_SEQ_LEN_MASK,
+    PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_MODE,
     PACKET_TYPE_DISPLAY_PANEL,
@@ -187,6 +188,8 @@ def check_drive_packets_fit(
             if _MODE_HEAD + stored_len > len(body):
                 problems.append(f"0xAE mode {body[1]}: seq_len {stored_len} does not match the body")
                 continue
+            if stored_len == 0:  # a built-in controller's mode (0xB3 display) carries no sequence
+                continue
             # Bytes after the stored sequence are the mode tail (schema 1.4), ignored here.
             seq = body[_MODE_HEAD : _MODE_HEAD + stored_len]
             what, cap = f"mode {body[1]}", None  # streamed: no byte cap
@@ -262,9 +265,18 @@ class PanelEntry:  # pylint: disable=too-many-instance-attributes
         return self.blocked_reason is None
 
 
+_NATIVE_TYPES: Final = frozenset(
+    {PACKET_TYPE_DISPLAY_CONTROLLER, PACKET_TYPE_DISPLAY_MODE, PACKET_TYPE_DISPLAY_CALIBRATION}
+)
+
+
 @dataclass(frozen=True)
 class NativeController:
-    """A board with a built-in controller driver: one 0xB3 packet, no 0xAE-0xB1."""
+    """A board with a built-in controller driver: its 0xB3, then its own modes.
+
+    The modes (0xAE with no sequence, drive_presets schema_minor 6) name waveforms the controller
+    holds; a 0xB0 is the measured palette of one of them. An older file carries the 0xB3 alone.
+    """
 
     panel_ic_type: int
     name: str
@@ -295,7 +307,7 @@ def _normalize_verified(value: Any) -> str:
     return "untested"
 
 
-def _packets(raw: Iterable[Mapping[str, Any]], only: int | None = None) -> tuple[LengthPrefixedPacket, ...]:
+def _packets(raw: Iterable[Mapping[str, Any]], only: frozenset[int] | None = None) -> tuple[LengthPrefixedPacket, ...]:
     """od-v3.js ``normalizePacketList``: drive presets are length-prefixed (0x80+) packets only."""
     out = []
     for item in raw:
@@ -303,7 +315,7 @@ def _packets(raw: Iterable[Mapping[str, Any]], only: int | None = None) -> tuple
         body_hex = item.get("body_hex", item.get("raw"))
         if packet_type is None or body_hex is None or not 0x80 <= packet_type <= 0xFF:
             continue
-        if only is not None and packet_type != only:
+        if only is not None and packet_type not in only:
             continue
         body = bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", str(body_hex)))
         out.append(LengthPrefixedPacket(number=_num(item.get("number")) or 0, packet_type=packet_type, body=body))
@@ -490,8 +502,8 @@ class PanelDatabase:
         self._natives: dict[int, NativeController] = {}
         for key, raw in (generated.get("native_controllers") or {}).items():
             panel_ic_type = _num(raw.get("panel_ic_type", key)) if raw else None
-            packets = _packets((raw or {}).get("packets") or [], only=PACKET_TYPE_DISPLAY_CONTROLLER)
-            if panel_ic_type is None or not packets:
+            packets = _packets((raw or {}).get("packets") or [], only=_NATIVE_TYPES)
+            if panel_ic_type is None or not any(p.packet_type == PACKET_TYPE_DISPLAY_CONTROLLER for p in packets):
                 continue
             self._natives[panel_ic_type] = NativeController(
                 panel_ic_type=panel_ic_type,

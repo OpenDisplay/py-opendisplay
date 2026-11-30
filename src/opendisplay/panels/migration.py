@@ -26,6 +26,7 @@ from ..models.firmware_form import config_for_firmware, knows_frame_layout
 from ..models.frame_layout import FrameLayout
 from ..models.ident import FirmwareTarget
 from ..models.panel_drive import (
+    MODE_SEQ_LEN_MASK,
     PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_LUT,
@@ -48,6 +49,7 @@ from .database import (
 _DRIVE_TYPES: Final = frozenset(
     {PACKET_TYPE_DISPLAY_MODE, PACKET_TYPE_DISPLAY_LUT, PACKET_TYPE_DISPLAY_CALIBRATION, PACKET_TYPE_DISPLAY_PANEL}
 )
+_MODE_HEAD: Final = 37  # struct DisplayModeHead; seq_len is its last two bytes
 _DEFAULT_MAX_CONFIG: Final = 4096
 NO_DISPLAY_REASON: Final = (
     "no display configured: a display packet cannot be made from a panel id alone (pins, size and wiring "
@@ -181,6 +183,26 @@ def _drive_packets(config: GlobalConfig | None) -> tuple[LengthPrefixedPacket, .
     return tuple(p for p in config.length_prefixed_packets if p.packet_type in _DRIVE_TYPES)
 
 
+def _native_mode_packets(config: GlobalConfig) -> tuple[LengthPrefixedPacket, ...]:
+    """The modes of a built-in controller (0xAE with no sequence) and their 0xB0 palettes."""
+
+    def native(p: LengthPrefixedPacket) -> bool:
+        return (
+            p.packet_type == PACKET_TYPE_DISPLAY_MODE
+            and len(p.body) >= _MODE_HEAD
+            and (p.body[35] | (p.body[36] << 8)) & MODE_SEQ_LEN_MASK == 0
+        )
+
+    modes = tuple(p for p in config.length_prefixed_packets if native(p))
+    owners = {(p.body[0], p.body[1]) for p in modes}
+    palettes = tuple(
+        p
+        for p in config.length_prefixed_packets
+        if p.packet_type == PACKET_TYPE_DISPLAY_CALIBRATION and len(p.body) >= 2 and (p.body[0], p.body[1]) in owners
+    )
+    return modes + palettes
+
+
 def _target_name(target: FirmwareTarget | int) -> str:
     return target.name if isinstance(target, FirmwareTarget) else f"0x{target:02x}"
 
@@ -188,7 +210,7 @@ def _target_name(target: FirmwareTarget | int) -> str:
 def _plan_native(
     base: MigrationPlan, config: GlobalConfig, native: NativeController, profile: DeviceProfile
 ) -> MigrationPlan:
-    """od-v3.js ``planNativeController``: one 0xB3 and no 0xAE-0xB1 (ESP32 only)."""
+    """od-v3.js ``planNativeController``: the 0xB3 and the controller's own modes (ESP32 only)."""
     plan = dataclasses.replace(base, entry=native)
     if profile.target is not None and profile.target != FirmwareTarget.ESP32:
         return dataclasses.replace(
@@ -204,7 +226,8 @@ def _plan_native(
     builtin_driver = None if ident is None else ident.builtin_driver
     device_says = bool(ident is not None and ident.needs_migration)
     controllers = tuple(p for p in config.length_prefixed_packets if p.packet_type == PACKET_TYPE_DISPLAY_CONTROLLER)
-    stale = _drive_packets(config)
+    own = _native_mode_packets(config)
+    stale = tuple(p for p in _drive_packets(config) if p not in own)
     if controllers and builtin_driver is not False and not device_says:
         if not stale:
             return dataclasses.replace(plan, reason="already has its display controller packet")
@@ -219,7 +242,7 @@ def _plan_native(
         plan,
         needed=True,
         reason=f"add the {native.controller_class} display controller packet (0xB3)",
-        remove=stale + controllers,
+        remove=stale + controllers + own,
         add=native.packets,
     )
 
