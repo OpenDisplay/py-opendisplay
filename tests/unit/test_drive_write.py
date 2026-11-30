@@ -18,6 +18,7 @@ import opendisplay
 from opendisplay import OpenDisplayDevice
 from opendisplay.device.drive_write import drive_frame_key
 from opendisplay.device.imaging import prepare_multipass
+from opendisplay.encoding.rect import Rect
 from opendisplay.exceptions import (
     DriveEtagMismatchError,
     DriveModeSubstitutedError,
@@ -358,6 +359,24 @@ def test_start_with_an_etag_claim_carries_it_after_the_header() -> None:
     assert cmd == bytes.fromhex("00850101090000") + bytes.fromhex("11223344") + (100).to_bytes(4, "little") + b"\x78"
 
 
+def test_start_with_a_rectangle_carries_it_after_the_claim() -> None:
+    """Flag bit4 RECT; [x,y,w,h:2 LE] after old_etag, before uncompressed_size."""
+    rect = Rect(8, 2, 16, 3)
+    cmd = build_drive_write_start(1, 0, old_etag=0x11223344, rect=rect, uncompressed_size=6, first_chunk=b"\x78")
+    assert cmd == (
+        bytes.fromhex("00850100190000")
+        + bytes.fromhex("11223344")
+        + bytes.fromhex("0800020010000300")
+        + (6).to_bytes(4, "little")
+        + b"\x78"
+    )
+
+
+def test_a_rectangle_without_a_claim_is_refused() -> None:
+    with pytest.raises(ValueError, match="claim"):
+        build_drive_write_start(1, 0, rect=Rect(0, 0, 8, 1))
+
+
 def test_an_etag_mismatch_raises_its_own_error() -> None:
     with pytest.raises(DriveEtagMismatchError):
         parse_drive_write_start(bytes([0xFF, 0x85, 0x09, 0x00]))
@@ -527,3 +546,136 @@ async def test_show_without_a_mode_passes_the_state_to_the_upload(fake_transport
     await dev.display.show(_image(), state=state)
 
     assert seen == [state]
+
+
+# ── rectangles (START flag RECT) ─────────────────────────────────────────────
+AREA_TAIL = bytes([1, 0x02])  # AREA, rect_align 8 (absent)
+FAST_TAIL = bytes([1, 0x04])  # FAST
+
+
+def _mode_packet(config: GlobalConfig, index: int, name: str, tail: bytes, *, native: int | None = None):  # noqa: ANN202
+    """``full``'s 0xAE renamed to ``index``/``name`` with ``tail``; ``native`` = a built-in waveform, no sequence."""
+    full = next(p for p in config.length_prefixed_packets if p.packet_type == 0xAE and p.body[1] == 0)
+    head = bytearray(full.body[:37])
+    head[1] = index
+    head[2:14] = name.encode().ljust(12, b"\x00")
+    seq = full.body[37 : 37 + (head[35] | head[36] << 8)]
+    if native is not None:
+        head[19] = native
+        head[35:37] = b"\x00\x00"
+        seq = b""
+    return dataclasses.replace(full, number=10 + index, body=bytes(head) + seq + tail)
+
+
+RECT = dataclasses.replace(
+    ALPHA,
+    length_prefixed_packets=[
+        *ALPHA.length_prefixed_packets,
+        _mode_packet(ALPHA, 3, "area", AREA_TAIL),
+        _mode_packet(ALPHA, 4, "fastseq", FAST_TAIL),
+        _mode_packet(ALPHA, 5, "du", FAST_TAIL, native=1),
+        _mode_packet(ALPHA, 6, "loadbw", b"", native=0xFE),
+    ],
+)
+BOX = Rect(40, 80, 80, 120)  # _plain's box, x and w on 8-pixel steps
+
+
+def _crop(frame: bytes) -> bytes:
+    from opendisplay.encoding.rect import crop_rect
+
+    return crop_rect(frame, BOX, width=184, height=360, bits=2, planes=1)
+
+
+async def _rect_device(fake_transport, mode: str):  # noqa: ANN001, ANN202
+    """Connected, with a white frame drawn in ``full`` and recorded in the returned state."""
+    dev, fake = await _connected_v5(fake_transport, RECT)
+    white = _frames(_plain(), "full", RECT)
+    state = opendisplay.PartialState()
+    _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(white))
+    await dev.display.show(_plain(), mode="full", state=state, dither_mode=opendisplay.DitherMode.NONE)
+    fake.written.clear()
+    return dev, fake, state, white, _frames(_plain(box=(0, 0, 0)), mode, RECT)
+
+
+def _rect_start(mode: int, etag: int, rect: Rect = BOX) -> bytes:
+    return build_drive_write_start(mode, 0, old_etag=etag, rect=rect)
+
+
+async def test_an_area_mode_sends_only_the_changed_rectangle(fake_transport) -> None:
+    dev, fake, state, _, boxed = await _rect_device(fake_transport, "area")
+    prior = state.etag
+    _script_transfer(dev, fake, bytes.fromhex("0085030119"), len(_crop(boxed)))
+
+    await dev.display.show(_plain(box=(0, 0, 0)), mode="area", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == _rect_start(3, prior)
+    assert _sent(fake) == _crop(boxed)
+    assert state.last_image == boxed  # the whole frame the glass now shows
+    assert state.etag == int.from_bytes(fake.written[-1][3:7], "big") not in (0, prior)
+
+
+async def test_a_fast_sequence_mode_sends_the_old_rectangle_then_the_new(fake_transport) -> None:
+    dev, fake, state, white, boxed = await _rect_device(fake_transport, "fastseq")
+    _script_transfer(dev, fake, bytes.fromhex("0085040119"), 2 * len(_crop(boxed)))
+
+    await dev.display.show(_plain(box=(0, 0, 0)), mode="fastseq", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert _sent(fake) == _crop(white) + _crop(boxed)
+
+
+async def test_an_unchanged_frame_is_sent_whole(fake_transport) -> None:
+    dev, fake, state, white, _ = await _rect_device(fake_transport, "area")
+    _script_transfer(dev, fake, bytes.fromhex("0085030119"), len(white))
+
+    await dev.display.show(_plain(), mode="area", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == bytes.fromhex("00850300000000")
+    assert _sent(fake) == white
+
+
+async def test_a_refused_rectangle_claim_sends_the_whole_frame(fake_transport) -> None:
+    dev, fake, state, _, boxed = await _rect_device(fake_transport, "area")
+    prior = state.etag
+    fake._responses.append(bytes([0xFF, 0x85, 0x09, 0x03]))  # noqa: SLF001
+    _script_transfer(dev, fake, bytes.fromhex("0085030119"), len(boxed))
+
+    await dev.display.show(_plain(box=(0, 0, 0)), mode="area", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == _rect_start(3, prior)
+    assert fake.written[1] == bytes.fromhex("00850300000000")
+    assert b"".join(frame[2:] for frame in fake.written[2:-1]) == boxed
+    assert state.last_image == boxed
+
+
+async def test_a_native_controller_that_lost_its_record_is_given_the_prior(fake_transport) -> None:
+    """The ask: refused with the etag kept; the prior goes in the load-state mode, then the rectangle."""
+    dev, fake, state, white, boxed = await _rect_device(fake_transport, "du")
+    prior = state.etag
+    fake._responses.append(bytes([0xFF, 0x85, 0x09, 0x05]))  # noqa: SLF001
+    _script_transfer(dev, fake, bytes.fromhex("0085060119"), len(white))  # the load-state write
+    load_end = 1 + -(-len(white) // dev.legacy._channel.direct_chunk_size()) + 1  # noqa: SLF001
+    _script_transfer(dev, fake, bytes.fromhex("0085050119"), len(_crop(boxed)))
+
+    await dev.display.show(_plain(box=(0, 0, 0)), mode="du", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == _rect_start(5, prior)
+    assert fake.written[1] == build_drive_write_start(6, 0, old_etag=prior)
+    assert b"".join(frame[2:] for frame in fake.written[2:load_end]) == white
+    assert fake.written[load_end] == b"\x00\x72\x00" + prior.to_bytes(4, "big")  # names the same frame
+    assert fake.written[load_end + 1] == _rect_start(5, prior)
+    assert b"".join(frame[2:] for frame in fake.written[load_end + 2 : -1]) == _crop(boxed)
+    assert state.last_image == boxed and state.etag not in (0, prior)
+
+
+async def test_a_stale_prior_refused_again_on_the_load_write_sends_the_whole_frame(fake_transport) -> None:
+    dev, fake, state, _, boxed = await _rect_device(fake_transport, "du")
+    prior = state.etag
+    fake._responses.extend([bytes([0xFF, 0x85, 0x09, 0x05]), bytes([0xFF, 0x85, 0x09, 0x06])])  # noqa: SLF001
+    _script_transfer(dev, fake, bytes.fromhex("0085050119"), len(boxed))
+
+    await dev.display.show(_plain(box=(0, 0, 0)), mode="du", state=state, dither_mode=opendisplay.DitherMode.NONE)
+
+    assert fake.written[0] == _rect_start(5, prior)
+    assert fake.written[1] == build_drive_write_start(6, 0, old_etag=prior)
+    assert fake.written[2] == bytes.fromhex("00850500000000")
+    assert b"".join(frame[2:] for frame in fake.written[3:-1]) == boxed

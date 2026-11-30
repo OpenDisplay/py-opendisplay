@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
@@ -38,7 +38,7 @@ from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
 from ..sec2.keystore import KeyStore
 from ..sec2.wire import SecState
-from .drive_write import drive_frame_key, drive_write
+from .drive_write import RectWrite, drive_frame_key, drive_write, load_state_mode, plan_rect
 from .facade import OpenDisplayDevice
 from .imaging import prepare_multipass
 from .security import SecurityView
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
     from PIL import Image
 
+    from ..encoding.rect import Rect
     from ..models.config import GlobalConfig
     from ..models.firmware import FirmwareVersion
     from ..models.ident import DeviceIdent
@@ -219,9 +220,13 @@ class DisplayView:
         ``state`` is the caller's record of what the display shows, one per display, shared with
         ``upload_image`` and kept across connections. After a single-pass mode write on firmware
         that checks drive-write etags (protocol minor 5) it holds the frame now shown and its
-        etag. A mode with hold codes (``DisplayMode.ext.hold_mask``) then sends only the pixels
-        that changed, and claims the etag; when the panel shows something else (a reboot,
-        another host's write) the device refuses the claim and the whole frame is sent instead.
+        etag. Against that frame, a mode that draws on a rectangle (``DisplayMode.ext.takes_rect``)
+        sends only the rectangle around what changed, and a mode with hold codes
+        (``DisplayMode.ext.hold_mask``) only the pixels that changed; either claims the etag.
+        When the panel shows something else (a reboot, another host's write) the device refuses
+        the claim and the whole frame is sent instead. A built-in controller that lost its record
+        of the glass asks for it: the frame is sent in the config's load-state mode, then the
+        rectangle.
 
         Returns:
             The panel temperature the device reported for a mode upload (``None`` when unknown),
@@ -273,7 +278,7 @@ class DisplayView:
             drive_mode, frames, state, refresh=refresh_mode, compress=compress, progress_callback=progress_callback
         )
 
-    async def _write_mode(  # pylint: disable=too-many-arguments
+    async def _write_mode(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         mode: DisplayMode,
         frames: bytes,
@@ -283,7 +288,7 @@ class DisplayView:
         compress: bool,
         progress_callback: Callable[[int, int], None] | None,
     ) -> int | None:
-        """Send encoded ``frames`` in ``mode``, with only the changed pixels when ``state`` allows it."""
+        """Send encoded ``frames`` in ``mode``: a rectangle or only the changed pixels when ``state`` allows."""
         legacy = self._device.legacy
         config = self._device.config.cached
         assert config is not None and config.displays
@@ -299,55 +304,91 @@ class DisplayView:
             and ident.proto_minor >= _DRIVE_ETAG_MIN_PROTO_MINOR
         )
         key = drive_frame_key(display)
-        prior = state.last_image if state is not None and state.etag and state.frame_key == key else None
+        prior = (
+            state.last_image if keeps_frame and state is not None and state.etag and state.frame_key == key else None
+        )
+        claim = state.etag if prior is not None and state is not None else None
+        rect = await asyncio.to_thread(plan_rect, mode, display, frames, prior) if prior is not None else None
         held = (
-            keeps_frame
+            rect is None
             and prior is not None
             and mode.ext is not None
             and bool(mode.ext.hold_mask)
             and not display.plane_invert  # an inverted plane would need inverted hold codes
             and SCHEME_PLANES.get(display.color_scheme, 1) == 1
         )
-        old_etag = state.etag if held and state is not None else None
         new_etag = _generate_etag() if keeps_frame else None
-
-        def payload(send_held: bool) -> tuple[bytes, bytes | None]:
-            data = frames
-            if send_held and prior is not None and mode.ext is not None:
-                cells = scheme_geometry(
-                    display.frame_layout, display.color_scheme, display.pixel_width, display.pixel_height
-                ).cells
-                data = hold_unchanged(frames, prior, mode.ext, cells=cells).frame
-            stream = compress_image_data(data, level=6, window_bits=FIRMWARE_ZLIB_WINDOW_BITS) if compressed else None
-            return data, stream
-
-        data, stream = await asyncio.to_thread(payload, held)
         if state is not None:
             state.invalidate()  # whatever happens now, the panel no longer shows the old frame for sure
 
-        async def send(data: bytes, stream: bytes | None, claim: int | None) -> tuple[int | None, bool]:
+        async def send(
+            write: DisplayMode, data: bytes, old: int | None, *, at: Rect | None = None, name: int | None = new_etag
+        ) -> tuple[int | None, bool]:
+            def zipped() -> bytes:
+                return compress_image_data(data, level=6, window_bits=FIRMWARE_ZLIB_WINDOW_BITS)
+
+            stream = await asyncio.to_thread(zipped) if compressed else None
             async with legacy._transaction():  # pylint: disable=protected-access
                 return await drive_write(
                     uploader,
                     legacy._channel,  # pylint: disable=protected-access
-                    mode,
+                    write,
                     data,
                     stream=stream,
                     refresh=refresh,
                     progress_callback=progress_callback,
-                    old_etag=claim,
-                    new_etag=new_etag,
+                    old_etag=old,
+                    new_etag=name,
+                    rect=at,
                 )
 
-        try:
-            temp_c, committed = await send(data, stream, old_etag)
-        except DriveEtagMismatchError:
-            _LOGGER.info("The panel no longer shows the prior frame; sending '%s' in full", mode.name)
-            data, stream = await asyncio.to_thread(payload, False)
-            temp_c, committed = await send(data, stream, None)
+        result: tuple[int | None, bool] | None = None
+        if rect is not None:
+            result = await self._send_rect(send, mode, rect, prior, claim, config, display.color_scheme)
+        elif held and prior is not None and mode.ext is not None:
+            cells = scheme_geometry(
+                display.frame_layout, display.color_scheme, display.pixel_width, display.pixel_height
+            ).cells
+            ext = mode.ext
+            data = (await asyncio.to_thread(hold_unchanged, frames, prior, ext, cells=cells)).frame
+            with suppress(DriveEtagMismatchError):
+                result = await send(mode, data, claim)
+        if result is None:
+            if rect is not None or held:
+                _LOGGER.info("The panel no longer shows the prior frame; sending '%s' in full", mode.name)
+            result = await send(mode, frames, None)
+        temp_c, committed = result
         if state is not None and committed and new_etag is not None:
             state.commit(new_etag, frames, display.pixel_width, display.pixel_height, frame_key=key)
         return temp_c
+
+    @staticmethod
+    async def _send_rect(  # pylint: disable=too-many-arguments
+        send: Callable[..., Awaitable[tuple[int | None, bool]]],
+        mode: DisplayMode,
+        rect: RectWrite,
+        prior: bytes | None,
+        claim: int | None,
+        config: GlobalConfig,
+        display_scheme: int,
+    ) -> tuple[int | None, bool] | None:
+        """Draw ``rect`` over the claimed frame; ``None`` when the device refuses the claim.
+
+        A built-in controller that lost its record of the glass (a power cut) refuses a FAST
+        rectangle while keeping the claimed etag, asking for the prior: it is sent in the
+        load-state mode, naming the same etag, and the rectangle is tried once more. A claim
+        that is really stale is refused again on the load-state write.
+        """
+        with suppress(DriveEtagMismatchError):
+            return await send(mode, rect.data, claim, at=rect.rect)
+        load = load_state_mode(config.display_modes, mode, display_scheme)
+        if load is None or prior is None:
+            return None
+        _LOGGER.info("The display asks for the frame it shows; sending it in '%s'", load.name)
+        with suppress(DriveEtagMismatchError):
+            await send(load, prior, claim, name=claim)
+            return await send(mode, rect.data, claim, at=rect.rect)
+        return None
 
 
 class FirmwareView:

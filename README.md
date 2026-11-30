@@ -101,13 +101,20 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
     await dev.display.show(changed, mode="partial_bw", state=state)  # only the changed pixels
 ```
 
+- A mode that draws on a rectangle (`ext.takes_rect`: the tail declares AREA or FAST) sends
+  only the smallest rectangle around what changed, widened to the mode's `rect_align`. The
+  reTerminal E1003's built-in controller modes (`gc16`, `du`, `a2`, ...) are such modes.
 - A mode with hold codes (`ext.hold_mask`) sends the pixels that did not change as hold codes,
-  so only the changed pixels are driven. It compares against the frame the previous
-  single-pass mode write left in `state`; without one it sends the whole frame.
+  so only the changed pixels are driven.
+- Both compare against the frame the previous single-pass mode write left in `state`; without
+  one, or when nothing changed, they send the whole frame.
 - A stale `state` is safe. The write names the etag of the frame it expects on the glass, and
   after a reboot, the boot screen or another host's write the device refuses that claim before
   drawing anything. The library then sends the whole frame. Losing the state costs one full
   update, nothing more.
+- A built-in controller that lost its own record of the glass (a power cut) asks for it
+  before a FAST rectangle. The library sends it the frame from `state` and then the rectangle,
+  so the update still draws without a full refresh.
 - A changed pixel whose colour the hold mode cannot draw raises `PriorConflictError` before
   anything is sent; draw that update in a stock mode such as `full`.
 - Firmware 3.1.1 and later check the etag. On older firmware the state is cleared after each

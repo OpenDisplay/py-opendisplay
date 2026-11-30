@@ -50,6 +50,9 @@ COLOR_SCHEME_INHERIT = 0xFF
 
 #: ``display_mode.lut_slot`` value meaning "no custom waveform for this pass".
 LUT_SLOT_NONE = 0xFF
+#: ``lut_slot[0]`` of a built-in controller's mode (no sequence) that draws nothing: the frame it
+#: carries becomes the controller's record of the glass (od_drive_app.h, the ask).
+NATIVE_LOAD_STATE = 0xFE
 
 MAX_PASSES = 8
 

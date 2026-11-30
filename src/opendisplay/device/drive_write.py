@@ -8,14 +8,17 @@ design note (``2026-11-16-v3-3b-drive-modes-design.md``, the website's rule).
 
 from __future__ import annotations
 
+import dataclasses
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Final, NamedTuple
 
+from ..encoding.layout import SCHEME_BITS, SCHEME_PLANES
+from ..encoding.rect import Rect, changed_rect, crop_rect
 from ..exceptions import DriveModeSubstitutedError, DriveModeTemperatureError, InvalidResponseError
 from ..models.config import DisplayConfig
 from ..models.enums import RefreshMode
-from ..models.panel_drive import DisplayMode
+from ..models.panel_drive import COLOR_SCHEME_INHERIT, NATIVE_LOAD_STATE, DisplayMode, DriveModeFlags
 from ..protocol import CommandCode, validate_ack_response
 from ..protocol.commands import (
     build_direct_write_end_command,
@@ -30,6 +33,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _START_HEAD: Final = 11  # [00][85][mode][refresh][flags][rsv:2][uncompressed_size:4]
 _ETAG_LEN: Final = 4  # [old_etag:4 BE] after the header, with a claim
+_RECT_LEN: Final = 8  # [x,y,w,h:2 LE] after the claim, with a rectangle
 _PASS_REFRESH_S: Final = 45.0  # budget for one pass boundary (a panel refresh, observed up to 35 s)
 _MIN_ACK_S: Final = 90.0
 
@@ -70,6 +74,71 @@ def drive_frame_key(display: DisplayConfig) -> str:
     return f"drive:{display.color_scheme}:{display.pixel_width}x{display.pixel_height}:" + ".".join(map(str, fields))
 
 
+class RectWrite(NamedTuple):
+    """A drive write of one rectangle: where, and the bytes it streams."""
+
+    rect: Rect
+    data: bytes
+
+
+def plan_rect(mode: DisplayMode, display: DisplayConfig, frames: bytes, prior: bytes) -> RectWrite | None:
+    """The rectangle write that turns ``prior`` into ``frames`` in ``mode``; ``None`` = send it whole.
+
+    Only for a single-pass mode whose tail declares AREA or FAST, on a linear frame layout (the
+    firmware draws a rectangle of no other). A FAST mode with a sequence streams the rectangle's
+    old plane, then its new one; a built-in controller's FAST mode keeps its own record. ``None``
+    as well when nothing changed or the change spans the whole panel.
+    """
+    ext = mode.ext
+    if ext is None or not ext.takes_rect or mode.passes != 1 or len(frames) != len(prior):
+        return None
+    if not dataclasses.replace(display.frame_layout, plane_invert=0).is_default:
+        return None
+    bits = SCHEME_BITS.get(display.color_scheme)
+    planes = SCHEME_PLANES.get(display.color_scheme, 1)
+    old_plane = DriveModeFlags.FAST in ext.flags and bool(mode.sequence)
+    if bits is None or (old_plane and planes != 1):
+        return None
+    width, height = display.pixel_width, display.pixel_height
+    try:
+        rect = changed_rect(frames, prior, width=width, height=height, bits=bits, planes=planes, align=ext.rect_align)
+    except ValueError as err:
+        _LOGGER.debug("No rectangle for '%s': %s", mode.name, err)
+        return None
+    if rect is None or rect == Rect(0, 0, width, height):
+        return None
+    data = crop_rect(frames, rect, width=width, height=height, bits=bits, planes=planes)
+    if old_plane:
+        data = crop_rect(prior, rect, width=width, height=height, bits=bits, planes=planes) + data
+    return RectWrite(rect, data)
+
+
+def load_state_mode(modes: Iterable[DisplayMode], mode: DisplayMode, display_scheme: int) -> DisplayMode | None:
+    """The mode that hands a built-in controller its record of the glass, for ``mode``'s frames.
+
+    Only a built-in controller's FAST mode (no sequence) asks for that record; ``None`` otherwise
+    or when the config declares no load-state mode of the same scheme.
+    """
+    if mode.sequence or mode.ext is None or DriveModeFlags.FAST not in mode.ext.flags:
+        return None
+
+    def scheme(m: DisplayMode) -> int:
+        return display_scheme if m.color_scheme == COLOR_SCHEME_INHERIT else m.color_scheme
+
+    return next(
+        (
+            m
+            for m in modes
+            if m.instance_number == mode.instance_number
+            and m.passes == 1
+            and not m.sequence
+            and m.lut_slots[:1] == (NATIVE_LOAD_STATE,)
+            and scheme(m) == scheme(mode)
+        ),
+        None,
+    )
+
+
 class DriveWriteResult(NamedTuple):
     """What a drive write left on the device."""
 
@@ -88,6 +157,7 @@ async def drive_write(  # pylint: disable=too-many-arguments
     progress_callback: Callable[[int, int], None] | None = None,
     old_etag: int | None = None,
     new_etag: int | None = None,
+    rect: tuple[int, int, int, int] | None = None,
 ) -> DriveWriteResult:
     """Upload ``frames`` (every pass, concatenated) in ``mode``; no CPU-heavy work here.
 
@@ -96,6 +166,8 @@ async def drive_write(  # pylint: disable=too-many-arguments
         old_etag: The etag of the frame the panel is claimed to show (START flag ETAG); only for
             firmware that checks it (protocol minor 5).
         new_etag: The etag END names for the frame drawn now; ``None`` names none.
+        rect: ``(x, y, w, h)``: ``frames`` is this rectangle only, drawn over the frame
+            ``old_etag`` names (START flag RECT); the mode's tail must declare AREA or FAST.
 
     Raises:
         DriveEtagMismatchError: The panel does not show the frame ``old_etag`` names; nothing
@@ -109,17 +181,23 @@ async def drive_write(  # pylint: disable=too-many-arguments
     uploader.refuse_config_in_other_form()
     compressed = stream is not None
     if stream is not None:
-        room = channel.start_payload_limit() - _START_HEAD - (_ETAG_LEN if old_etag is not None else 0)
+        room = (
+            channel.start_payload_limit()
+            - _START_HEAD
+            - (_ETAG_LEN if old_etag is not None else 0)
+            - (_RECT_LEN if rect is not None else 0)
+        )
         start = build_drive_write_start(
             mode.mode_index,
             refresh.value,
             old_etag=old_etag,
+            rect=rect,
             uncompressed_size=len(frames),
             first_chunk=stream[:room],
         )
         remaining = stream[room:]
     else:
-        start = build_drive_write_start(mode.mode_index, refresh.value, old_etag=old_etag)
+        start = build_drive_write_start(mode.mode_index, refresh.value, old_etag=old_etag, rect=rect)
         remaining = frames
 
     await channel.write(start)
