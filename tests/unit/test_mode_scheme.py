@@ -145,6 +145,20 @@ def test_a_palette_whose_codes_are_not_the_frame_codes_is_not_used() -> None:
     assert single_pass_palette(_calibration(CODES_3BIT | CODES_4BIT, RAMP), ColorScheme.GRAYSCALE_16) is None
 
 
+def test_a_palette_with_the_paper_white_tail_is_used_as_it_is() -> None:
+    """Structs 2.13: ABS_WHITE (bit 3) appends the paper white's absolute Lab, for previews only."""
+    ABS_WHITE = 0x08
+    tail = struct.pack("<hhh", 9150, -120, 310)
+    plain = DisplayCalibration.from_body(_calibration_body(7, CODES_4BIT, RAMP))
+    with_white = DisplayCalibration.from_body(_calibration_body(7, CODES_4BIT | ABS_WHITE, RAMP) + tail)
+
+    palette = single_pass_palette(with_white, ColorScheme.GRAYSCALE_16)
+    without = single_pass_palette(plain, ColorScheme.GRAYSCALE_16)
+
+    assert palette is not None and without is not None
+    assert palette.entries == without.entries
+
+
 def test_a_1_bit_palette_is_black_and_white_as_2_bit_codes() -> None:
     assert single_pass_palette(_calibration(0, [40.3, 100.0]), ColorScheme.MONO) is not None
     assert single_pass_palette(_calibration(CODES_4BIT, [40.3, 100.0]), ColorScheme.MONO) is None

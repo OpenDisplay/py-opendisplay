@@ -22,7 +22,9 @@ from .layout import IDENTITY, FrameLayout, lay_out_plane
 
 _CODES_3BIT: Final = 0x02  # 0xB0 cal_flags bit1 (structs 2.4)
 _CODES_4BIT: Final = 0x04  # 0xB0 cal_flags bit2 (structs 2.10)
-_KNOWN_CAL_FLAGS: Final = 0x01 | _CODES_3BIT | _CODES_4BIT
+_ABS_WHITE: Final = 0x08  # 0xB0 cal_flags bit3 (structs 2.13): paper white's absolute Lab after the entries
+# The paper white tail is for previews, not quantising, so a palette carrying it is used as it is.
+_KNOWN_CAL_FLAGS: Final = 0x01 | _CODES_3BIT | _CODES_4BIT | _ABS_WHITE
 # Schemes whose single-pass frame code is the palette index, with the code width a 0xB0 names it in.
 # BWRY goes through the panel's code_map and BWGBRY skips code 4, so their palettes stay built in.
 _SINGLE_PASS_CODES: Final = {ColorScheme.MONO: (2, 2), ColorScheme.GRAYSCALE_16: (16, 4)}
