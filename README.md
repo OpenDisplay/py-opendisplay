@@ -114,7 +114,8 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
   update, nothing more.
 - A built-in controller that lost its own record of the glass (a power cut) asks for it
   before a FAST rectangle. The library sends it the frame from `state` and then the rectangle,
-  so the update still draws without a full refresh.
+  so the update still draws without a full refresh. The controller's load-state modes (the
+  E1003's `load` and `loadbw`) are only for this, so the device's mode list leaves them out.
 - A changed pixel whose colour the hold mode cannot draw raises `PriorConflictError` before
   anything is sent; draw that update in a stock mode such as `full`.
 - Firmware 3.1.1 and later check the etag. On older firmware the state is cleared after each

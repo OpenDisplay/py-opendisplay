@@ -14,7 +14,7 @@ from .config import DisplayConfig, GlobalConfig
 from .enums import ColorScheme, ICType
 from .firmware import FirmwareVersion
 from .ident import DeviceIdent, FirmwareTarget
-from .panel_drive import COLOR_SCHEME_INHERIT
+from .panel_drive import COLOR_SCHEME_INHERIT, NATIVE_LOAD_STATE
 
 DEFAULT_MAX_CONFIG: Final = 4096  # config size limit assumed when the identity does not state one
 PARTIAL_MODE_NAME: Final = "partial"  # reserved mode name that enables partial updates on 3.0
@@ -95,7 +95,8 @@ class DeviceProfile:  # pylint: disable=too-many-instance-attributes
         supports_pipe: Display 0 advertises PIPE_WRITE.
         supports_compression: Display 0 accepts compressed uploads (ZIP or streaming).
         drive_modes: Display 0's drive modes (0xAE), in ``mode_index`` order; the first packet
-            per ``mode_index`` wins.
+            per ``mode_index`` wins. A built-in controller's load-state modes are left out: no
+            caller names one, ``show()`` sends one itself when the controller asks.
         code_map: Logical colour index to panel code, from display 0's first 0xB1 packet.
     """
 
@@ -155,6 +156,8 @@ def _drive_modes(config: GlobalConfig | None, display: DisplayConfig | None) -> 
     for mode in config.display_modes:
         if mode.instance_number != display.instance_number or mode.mode_index in first:
             continue
+        if not mode.sequence and mode.lut_slots[:1] == (NATIVE_LOAD_STATE,):
+            continue  # a built-in controller's load-state mode: show() sends it when the controller asks
         scheme = None if mode.color_scheme == COLOR_SCHEME_INHERIT else mode.color_scheme
         first[mode.mode_index] = ProfileMode(mode.mode_index, mode.name, scheme, mode.passes)
     return tuple(first[index] for index in sorted(first))
