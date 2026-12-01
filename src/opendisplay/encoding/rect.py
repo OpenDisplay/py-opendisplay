@@ -78,3 +78,28 @@ def crop_rect(frame: bytes, rect: Rect, *, width: int, height: int, bits: int, p
     first = rect.x * bits // 8
     part = data[:, rect.y : rect.y + rect.h, first : first + rect.w * bits // 8]
     return part.tobytes()
+
+
+def paste_rect(  # pylint: disable=too-many-arguments
+    prior: bytes, frame: bytes, rect: Rect, *, width: int, height: int, bits: int, planes: int
+) -> bytes:
+    """``prior`` with the pixels of ``rect`` taken from ``frame``, to the pixel, in every plane.
+
+    Pixels are packed most significant bits first (the linear frame layout).
+
+    Raises:
+        ValueError: ``rect`` is empty or not inside the panel, or the frames are not of this geometry.
+    """
+    x, y, w, h = rect
+    if not (0 <= x < x + w <= width and 0 <= y < y + h <= height):
+        raise ValueError(f"{rect} is not inside the {width}x{height} panel")
+    old = _planes(prior, width=width, height=height, bits=bits, planes=planes)
+    new = _planes(frame, width=width, height=height, bits=bits, planes=planes)
+    per_byte = 8 // bits
+    pixel = np.arange(old.shape[2] * per_byte)
+    inside = ((pixel >= x) & (pixel < x + w)).reshape(-1, per_byte)
+    weights = ((1 << bits) - 1) << (bits * np.arange(per_byte - 1, -1, -1))
+    mask = (inside * weights).sum(axis=1).astype(np.uint8)  # per row byte: the bits rect covers
+    out = old.copy()
+    out[:, y : y + h] = (old[:, y : y + h] & ~mask) | (new[:, y : y + h] & mask)
+    return out.tobytes()

@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable
 from typing import Final, NamedTuple
 
 from ..encoding.layout import SCHEME_BITS, SCHEME_PLANES
-from ..encoding.rect import Rect, changed_rect, crop_rect
+from ..encoding.rect import Rect, changed_rect, crop_rect, paste_rect
 from ..exceptions import DriveModeSubstitutedError, DriveModeTemperatureError, InvalidResponseError
 from ..models.config import DisplayConfig
 from ..models.enums import RefreshMode
@@ -117,6 +117,41 @@ def plan_rect(mode: DisplayMode, display: DisplayConfig, frames: bytes, prior: b
     if old_plane:
         data = crop_rect(prior, rect, width=width, height=height, bits=bits, planes=planes) + data
     return RectWrite(rect, data)
+
+
+def region_rect(region: tuple[int, int, int, int], display: DisplayConfig) -> Rect:
+    """``region`` as a ``Rect`` of ``display``'s frame pixels.
+
+    Raises:
+        ValueError: The region is empty or not inside the panel.
+    """
+    rect = Rect(*region)
+    x, y, w, h = rect
+    width, height = display.pixel_width, display.pixel_height
+    if not (0 <= x < x + w <= width and 0 <= y < y + h <= height):
+        raise ValueError(f"region {region} is not inside the {width}x{height} panel")
+    return rect
+
+
+def paste_region(mode: DisplayMode, display: DisplayConfig, frames: bytes, prior: bytes, region: Rect) -> bytes:
+    """The frame the panel shows once only ``region`` of ``frames`` is drawn over ``prior``.
+
+    Raises:
+        ValueError: The frame layout is not linear, or ``mode``'s scheme has no pixel geometry.
+    """
+    scheme = mode_scheme(mode, display)
+    bits = SCHEME_BITS.get(scheme)
+    if bits is None or not dataclasses.replace(display.frame_layout, plane_invert=0).is_default:
+        raise ValueError(f"a region needs a linear frame layout and a scheme of known geometry for '{mode.name}'")
+    return paste_rect(
+        prior,
+        frames,
+        region,
+        width=display.pixel_width,
+        height=display.pixel_height,
+        bits=bits,
+        planes=SCHEME_PLANES.get(scheme, 1),
+    )
 
 
 def load_state_mode(modes: Iterable[DisplayMode], mode: DisplayMode, display_scheme: int) -> DisplayMode | None:

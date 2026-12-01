@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from opendisplay.encoding.rect import Rect, changed_rect, crop_rect
+from opendisplay.encoding.rect import Rect, changed_rect, crop_rect, paste_rect
 
 
 def _mono(width: int, height: int, *, black: list[tuple[int, int]] = ()) -> bytes:  # type: ignore[assignment]
@@ -81,3 +81,35 @@ def test_crop_takes_the_rectangle_of_each_plane() -> None:
 def test_frame_of_the_wrong_size_is_refused() -> None:
     with pytest.raises(ValueError, match="bytes"):
         changed_rect(bytes(3), bytes(3), width=32, height=4, bits=1, planes=1, align=8)
+
+
+def test_paste_takes_the_frame_inside_the_rectangle_to_the_pixel() -> None:
+    everywhere = [(x, y) for x in range(32) for y in range(4)]
+    old, new = _mono(32, 4), _mono(32, 4, black=everywhere)
+
+    pasted = paste_rect(old, new, Rect(3, 1, 10, 2), width=32, height=4, bits=1, planes=1)
+
+    inside = [(x, y) for x in range(3, 13) for y in (1, 2)]
+    assert pasted == _mono(32, 4, black=inside)
+
+
+def test_paste_keeps_nibbles_outside_the_rectangle() -> None:
+    old, new = bytes([0x11] * 8), bytes([0xEE] * 8)  # 16 pixels at 4 bits, one row
+
+    pasted = paste_rect(old, new, Rect(3, 0, 4, 1), width=16, height=1, bits=4, planes=1)
+
+    assert pasted == bytes([0x11, 0x1E, 0xEE, 0xE1, 0x11, 0x11, 0x11, 0x11])
+
+
+def test_paste_covers_every_plane() -> None:
+    old, new = bytes(4), bytes([0xFF] * 4)  # two planes of one row of 16 pixels
+
+    pasted = paste_rect(old, new, Rect(4, 0, 8, 1), width=16, height=1, bits=1, planes=2)
+
+    assert pasted == bytes([0x0F, 0xF0, 0x0F, 0xF0])
+
+
+@pytest.mark.parametrize("rect", [Rect(0, 0, 0, 1), Rect(0, 0, 33, 1), Rect(-1, 0, 4, 1), Rect(0, 3, 8, 2)])
+def test_paste_refuses_a_rectangle_outside_the_panel(rect: Rect) -> None:
+    with pytest.raises(ValueError, match="panel"):
+        paste_rect(_mono(32, 4), _mono(32, 4), rect, width=32, height=4, bits=1, planes=1)
