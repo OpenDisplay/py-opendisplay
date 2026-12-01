@@ -23,20 +23,56 @@ MAX_PASSES: Final = 8  # CalibrationEntry.codes holds 2 bits for each of up to 8
 SCHEME_BWRY16: Final = 10  # the multi-pass scheme: 2 bpp per pass, colours from the 0xB0 palette
 
 
+# Bradford cone response matrix and the CIE 1931 2 degree whites (XYZ, Y = 1).
+_BRADFORD: Final = np.array(
+    [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]], dtype=np.float64
+)
+_D50: Final = np.array([0.96422, 1.0, 0.82521], dtype=np.float64)
+_D65: Final = np.array([0.95047, 1.0, 1.08883], dtype=np.float64)
+_LAB_EPSILON: Final = 216 / 24389
+_LAB_KAPPA: Final = 24389 / 27
+
+
+def _bradford_d50_to_d65() -> np.ndarray:
+    lms_src, lms_dst = _BRADFORD @ _D50, _BRADFORD @ _D65
+    return np.linalg.inv(_BRADFORD) @ np.diag(lms_dst / lms_src) @ _BRADFORD
+
+
+_D50_TO_D65: Final = _bradford_d50_to_d65()
+
+
+def d50_lab_to_d65(lab: np.ndarray) -> np.ndarray:
+    """Adapt CIELAB values (rows of L*, a*, b*) from the D50 white to the D65 white (Bradford).
+
+    The D50 white maps to the D65 white, so media-relative values stay media-relative: paper
+    white L* 100, a* 0, b* 0 stays exactly that.
+    """
+    lab = np.asarray(lab, dtype=np.float64).reshape(-1, 3)
+    fy = (lab[:, 0] + 16) / 116
+    f = np.stack([fy + lab[:, 1] / 500, fy, fy - lab[:, 2] / 200], axis=1)
+    xyz = np.where(f**3 > _LAB_EPSILON, f**3, (116 * f - 16) / _LAB_KAPPA) * _D50
+    t = (xyz @ _D50_TO_D65.T) / _D65
+    g = np.where(t > _LAB_EPSILON, np.cbrt(t), (_LAB_KAPPA * t + 16) / 116)
+    return np.stack([116 * g[:, 1] - 16, 500 * (g[:, 0] - g[:, 1]), 200 * (g[:, 1] - g[:, 2])], axis=1)
+
+
 def mode_palette(calibration: DisplayCalibration) -> Palette:
     """The palette a mode renders, from its 0xB0 entries, in entry order.
 
-    The entries are absolute CIELAB (measured or nominal); the lightest is taken as the paper
-    white. ``measured`` follows the packet's "measured on this unit" flag.
+    The entries are CIELAB under D50 with the 2 degree observer, media-relative: relative to the
+    paper white of the mode's stock refresh, which need not be an entry (structs 2.13). They are
+    adapted to D65, the white epaper-dithering works under, and used as they are: a state lighter
+    than paper white stays lighter, and nothing is renormalised to the lightest entry.
+    ``measured`` follows the packet's "measured on this unit" flag.
 
     Raises:
         ImageEncodingError: The calibration has no entries.
     """
     if not calibration.entries:
         raise ImageEncodingError(f"The calibration of drive mode {calibration.mode_index} has no colours")
-    entries = [PaletteEntry(appearance=(e.lab_l, e.lab_a, e.lab_b)) for e in calibration.entries]
-    white = max(range(len(entries)), key=lambda i: calibration.entries[i].lab_l)
-    return Palette.from_absolute_lab(entries, white_index=white, measured=calibration.measured)
+    d65 = d50_lab_to_d65(np.array([(e.lab_l, e.lab_a, e.lab_b) for e in calibration.entries]))
+    entries = [PaletteEntry(appearance=(float(row[0]), float(row[1]), float(row[2]))) for row in d65]
+    return Palette(entries, measured=calibration.measured)
 
 
 def encode_multipass(
