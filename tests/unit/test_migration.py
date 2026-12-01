@@ -25,6 +25,8 @@ ALPHA_CONFIG = parse_config_response(
 # ESP32 identities: flags 0x29, max_config 600 / max_seq_steps 896; and max_seq_steps 3.
 IDENT_MAX_CONFIG_600 = parse_read_ident(bytes.fromhex("0046040100295802800303"))
 IDENT_MAX_STEPS_3 = parse_read_ident(bytes.fromhex("004604010029a00f030003"))
+# BG22 identity: max_config 3120, max_seq_steps 128, no WINDOW/FILL escape (firmware before 3.3.0).
+IDENT_BG22_NO_WINDOW = parse_read_ident(bytes.fromhex("004604030029300c800000"))
 GLASS_PANEL = 0x001E  # glass on the default class
 EQUIVALENT_PANEL = 0x0045  # EP397_800x480, "equivalent", not seen on glass
 
@@ -119,16 +121,16 @@ def test_equivalent_panel_asks_for_confirmation() -> None:
         assert plan.needs_confirmation is expected
 
 
-def test_it8951_board_gets_one_controller_packet() -> None:  # Review Focus 4
+def test_it8951_board_gets_its_controller_packet_and_modes() -> None:  # Review Focus 4
     config = _esp32(panel_ic_type=3000)
     plan = plan_migration(config, build_profile(FW3, config, None), DB)
 
     assert (plan.needed, plan.blocked) == (True, False)
     assert plan.reason == "add the IT8951 display controller packet (0xB3)"
-    assert [p.packet_type for p in plan.add] == [0xB3]
+    assert [p.packet_type for p in plan.add] == [0xB3] + [0xAE] * 13 + [0xB0] * 8  # its modes, palettes
     assert plan.needs_confirmation is False
     migrated = apply_migration(config, plan)
-    assert [p.packet_type for p in migrated.length_prefixed_packets] == [0xB3]
+    assert [p.packet_type for p in migrated.length_prefixed_packets] == [p.packet_type for p in plan.add]
 
 
 def test_it8951_board_that_has_its_controller_packet_needs_nothing() -> None:
@@ -174,18 +176,28 @@ def test_panel_override_replaces_existing_drive_packets() -> None:
     assert apply_migration(migrated, plan).displays[0].panel_ic_type == GLASS_PANEL
 
 
-def test_drive_packets_that_do_not_run_on_the_target_are_replaced() -> None:
-    # 0x0002's default-class packets use WINDOW, which BG22 does not implement.
+def test_bg22_keeps_window_packets_from_fw_3_3() -> None:
+    # Firmware 3.3.0 builds BG22 with WINDOW/FILL, so the default-class packets run there.
     default = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
     system = dataclasses.replace(_config().system, ic_type=ICType.EFR32BG22)
     config = _esp32(system=system, length_prefixed_packets=list(default))
+
     plan = plan_migration(config, build_profile(FW3, config, None), DB)
 
-    assert (plan.needed, plan.blocked, plan.target_class) == (True, False, TargetClass.BG22)
-    assert plan.reason.startswith("stored drive packets do not run on this target (")
+    assert (plan.needed, plan.blocked, plan.target_class) == (False, False, TargetClass.BG22)
+
+
+def test_bg22_without_window_cannot_take_window_packets() -> None:
+    # An older BG22 reports no WINDOW/FILL escape (READ_IDENT escapes 0): the stored packets do not
+    # run there and the database has none that do, so the plan blocks and says why.
+    default = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
+    system = dataclasses.replace(_config().system, ic_type=ICType.EFR32BG22)
+    config = _esp32(system=system, length_prefixed_packets=list(default))
+
+    plan = plan_migration(config, build_profile(FW3, config, IDENT_BG22_NO_WINDOW), DB)
+
+    assert (plan.needed, plan.blocked) == (True, True)
     assert "WINDOW/FILL" in plan.reason
-    assert plan.remove == default
-    assert plan.add == DB.entry_for(EQUIVALENT_PANEL, TargetClass.BG22).packets  # type: ignore[union-attr]
 
 
 def test_device_flag_forces_a_migration_of_present_drive_data() -> None:

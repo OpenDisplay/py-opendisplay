@@ -54,10 +54,10 @@ def test_known_panel_has_drive_packets_that_start_with_the_panel_packet() -> Non
     assert entry.target_class is TargetClass.DEFAULT
 
 
-def test_the_bg22_view_has_its_own_packets() -> None:
-    default = DB.entry_for(0x0002, TargetClass.BG22)
-    assert default is not None and default.usable
-    assert default.packets != DB.entry_for(0x0002, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
+def test_bg22_runs_window_modes() -> None:
+    # Firmware 3.3.0 builds BG22 with WINDOW/FILL (od-v3.js TARGET_CLASS_LIMITS agrees).
+    bg22 = DB.entry_for(0x0002, TargetClass.BG22)
+    assert bg22 is not None and bg22.usable
 
 
 @pytest.mark.parametrize("target_class", list(TargetClass))
@@ -91,7 +91,8 @@ def test_native_controller_board() -> None:  # Review Focus 4
         "Seeed reTerminal E1003",
         "IT8951",
     )
-    assert [p.packet_type for p in native.packets] == [0xB3]
+    types = [p.packet_type for p in native.packets]
+    assert types[0] == 0xB3 and set(types[1:]) == {0xAE, 0xB0}  # the controller, its modes and palettes
     assert DB.native_controller_for(0x0002) is None
 
 

@@ -65,7 +65,7 @@ class _Limits:
 # trust the data it checks.
 _LIMITS: Final = {
     TargetClass.DEFAULT: _Limits(max_steps=128, window=True, sleep_max=20),
-    TargetClass.BG22: _Limits(max_steps=128, window=False, sleep_max=20),
+    TargetClass.BG22: _Limits(max_steps=128, window=True, sleep_max=20),  # WINDOW/FILL from fw 3.3.0
     TargetClass.NRF52811: _Limits(max_steps=128, window=False, sleep_max=20),
 }
 _CLASS_LABEL: Final = {
