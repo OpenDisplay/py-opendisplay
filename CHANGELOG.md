@@ -1,5 +1,31 @@
 # Changelog
 
+## [8.7.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.6.0...v8.7.0) (2026-12-01)
+
+
+### Features
+
+* deep sleep with a wake cycle (CMD_DEEP_SLEEP extended form, protocol 2.7) ([81da9d9](https://github.com/OpenDisplay/py-opendisplay/commit/81da9d99c8d700668d1be0857ca4f3296b5c6da3))
+* **drive:** draw only the changed rectangle in AREA and FAST modes ([b3cb323](https://github.com/OpenDisplay/py-opendisplay/commit/b3cb323cccce01c9654f0ee345af4c43db1e6490))
+* **drive:** encode a single-pass mode at its own scheme and palette ([53d62ff](https://github.com/OpenDisplay/py-opendisplay/commit/53d62ffde3b13d7a3feacfa38c86d98e64e74245))
+* **drive:** leave a built-in controller's load-state modes out of the mode list ([5fbd059](https://github.com/OpenDisplay/py-opendisplay/commit/5fbd059b50e6a085fcbbe8c6fcedbda53e5e7f1b))
+* **drive:** read the display_mode tail (structs 2.9) ([98b71d3](https://github.com/OpenDisplay/py-opendisplay/commit/98b71d368fc1fe131ea40f8851b8498ca6fff020)), closes [#272](https://github.com/OpenDisplay/py-opendisplay/issues/272)
+* **drive:** send only changed pixels in hold-code drive modes ([de0207f](https://github.com/OpenDisplay/py-opendisplay/commit/de0207fc66f2b85fcb7734d400bab03799e463fe))
+* **drive:** show(region=...) limits a drive-mode write to one area of the panel ([1a41006](https://github.com/OpenDisplay/py-opendisplay/commit/1a41006f98fc4e55a2fe518e696cfcbe7548035b))
+* **panels:** bundle the Firmware_Unified 3.3.0 drive presets ([b5a056d](https://github.com/OpenDisplay/py-opendisplay/commit/b5a056da122cca938e7d6722aa0fba5d6ef71c25))
+
+
+### Bug Fixes
+
+* **drive:** use a mode palette that carries the paper white tail (structs 2.13) ([03a4904](https://github.com/OpenDisplay/py-opendisplay/commit/03a4904b3e4a060049285717a37fd8e5fad7ffb9))
+* **panels:** a built-in controller keeps its own drive modes ([773fc68](https://github.com/OpenDisplay/py-opendisplay/commit/773fc68a663b4d0385223748bf756ec870c6320a))
+* read 0xB0 calibration Lab as D50 media-relative, without renormalising ([6430f89](https://github.com/OpenDisplay/py-opendisplay/commit/6430f897feede66a374f270b38deeda248b94846))
+
+
+### Documentation
+
+* E1003 rectangle modes are gc16 and du; a2 draws nothing on its panel ([6727617](https://github.com/OpenDisplay/py-opendisplay/commit/67276174369bf15bd720c04493bd152c4fd4065c))
+
 ## [8.6.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.5.1...v8.6.0) (2026-11-29)
 
 
