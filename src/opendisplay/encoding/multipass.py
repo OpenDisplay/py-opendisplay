@@ -16,9 +16,18 @@ import numpy as np
 from epaper_dithering import Palette, PaletteEntry
 
 from ..exceptions import ImageEncodingError
+from ..models.enums import ColorScheme
 from ..models.panel_drive import DisplayCalibration
 from .layout import IDENTITY, FrameLayout, lay_out_plane
 
+_CODES_3BIT: Final = 0x02  # 0xB0 cal_flags bit1 (structs 2.4)
+_CODES_4BIT: Final = 0x04  # 0xB0 cal_flags bit2 (structs 2.10)
+_ABS_WHITE: Final = 0x08  # 0xB0 cal_flags bit3 (structs 2.13): paper white's absolute Lab after the entries
+# The paper white tail is for previews, not quantising, so a palette carrying it is used as it is.
+_KNOWN_CAL_FLAGS: Final = 0x01 | _CODES_3BIT | _CODES_4BIT | _ABS_WHITE
+# Schemes whose single-pass frame code is the palette index, with the code width a 0xB0 names it in.
+# BWRY goes through the panel's code_map and BWGBRY skips code 4, so their palettes stay built in.
+_SINGLE_PASS_CODES: Final = {ColorScheme.MONO: (2, 2), ColorScheme.GRAYSCALE_16: (16, 4)}
 MAX_PASSES: Final = 8  # CalibrationEntry.codes holds 2 bits for each of up to 8 passes
 SCHEME_BWRY16: Final = 10  # the multi-pass scheme: 2 bpp per pass, colours from the 0xB0 palette
 
@@ -37,6 +46,28 @@ def mode_palette(calibration: DisplayCalibration) -> Palette:
     entries = [PaletteEntry(appearance=(e.lab_l, e.lab_a, e.lab_b)) for e in calibration.entries]
     white = max(range(len(entries)), key=lambda i: calibration.entries[i].lab_l)
     return Palette.from_absolute_lab(entries, white_index=white, measured=calibration.measured)
+
+
+def single_pass_palette(calibration: DisplayCalibration, scheme: ColorScheme | int) -> Palette | None:
+    """A single-pass mode's own palette (0xB0), when it can replace the built-in one for ``scheme``.
+
+    Only when its entries are exactly the frame's codes in order, at the code width the flags
+    name: MONO 0 and 1 as 2-bit codes, GRAYSCALE_16 0 to 15 as 4-bit codes (``CODES_4BIT``). Any
+    other palette, or flags this library does not know, gives ``None``: use the panel's table.
+    """
+    try:
+        expected = _SINGLE_PASS_CODES.get(ColorScheme.from_value(int(scheme)))
+    except ValueError:
+        return None
+    flags = calibration.flags
+    if expected is None or flags & ~_KNOWN_CAL_FLAGS or (flags & _CODES_3BIT and flags & _CODES_4BIT):
+        return None
+    count, bits = expected
+    flag_bits = 4 if flags & _CODES_4BIT else 3 if flags & _CODES_3BIT else 2
+    pass0 = [entry.codes & ((1 << flag_bits) - 1) for entry in calibration.entries]
+    if flag_bits != bits or pass0 != list(range(count)):
+        return None
+    return mode_palette(calibration)
 
 
 def encode_multipass(

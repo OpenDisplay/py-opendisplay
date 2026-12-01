@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Final
 
 import numpy as np
-from epaper_dithering import DbsParams, DitherMode, DitherOptions, dither_image
+from epaper_dithering import DbsParams, DitherMode, DitherOptions, Palette, dither_image
 from PIL import Image
 
 from ..display_palettes import PANELS_4GRAY, get_bwry_codes, get_gray4_codes, get_palette_for_display
@@ -21,13 +22,13 @@ from ..encoding import (
     normalize_source_image,
 )
 from ..encoding.layout import normalize_split_scheme, resolve_layout, scheme_geometry
-from ..encoding.multipass import SCHEME_BWRY16, encode_multipass, mode_palette
+from ..encoding.multipass import SCHEME_BWRY16, encode_multipass, mode_palette, single_pass_palette
 from ..exceptions import ImageEncodingError
 from ..models.capabilities import DeviceCapabilities
 from ..models.config import DisplayConfig, GlobalConfig
 from ..models.enums import ColorScheme, FitMode, Rotation
 from ..models.firmware import FirmwareVersion
-from ..models.panel_drive import COLOR_SCHEME_INHERIT, DisplayMode
+from ..models.panel_drive import COLOR_SCHEME_INHERIT, DisplayCalibration, DisplayMode
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -205,6 +206,7 @@ def prepare_image(
     fit: FitMode = FitMode.CONTAIN,
     rotate: Rotation = Rotation.ROTATE_0,
     dbs: DbsParams | bool | None = None,
+    palette: Palette | None = None,
 ) -> tuple[bytes, bytes | None, Image.Image]:
     """Prepare image for display without requiring a BLE connection.
 
@@ -236,6 +238,9 @@ def prepare_image(
             = off (default), ``True`` = on with the panel's pixel density taken
             from its physical size, or explicit ``DbsParams``. Slow: seconds on
             a full panel.
+        palette: The palette to dither to, entry i encoded as the scheme's colour i. ``None``
+            (default) = the panel's measured palette or the scheme's ideal one, by
+            ``use_measured_palettes``.
 
     Returns:
         Tuple of (uncompressed_data, compressed_data or None, processed_image). The data is laid
@@ -269,7 +274,8 @@ def prepare_image(
             panel_ic_type,
         )
 
-    palette = get_palette_for_display(panel_ic_type, color_scheme, use_measured_palettes)
+    if palette is None:
+        palette = get_palette_for_display(panel_ic_type, color_scheme, use_measured_palettes)
     display_cfg = config.displays[0] if config is not None and config.displays else None
     dithered = dither_image(
         image,
@@ -338,6 +344,47 @@ def preview_image(
     return _rotate_source_image(processed.convert("RGB"), Rotation((360 - effective) % 360))
 
 
+def _prepare_single_pass(  # pylint: disable=too-many-arguments
+    image: Image.Image,
+    config: GlobalConfig,
+    mode: DisplayMode,
+    calibration: DisplayCalibration | None,
+    *,
+    use_measured_palettes: bool,
+    dither_mode: DitherMode,
+    serpentine: bool,
+    exposure: float,
+    saturation: float,
+    fit: FitMode,
+    rotate: Rotation,
+) -> tuple[bytes, Image.Image]:
+    """A single-pass mode's frame: packed at the mode's scheme, dithered to its 0xB0 when that fits."""
+    scheme = config.displays[0].color_scheme if mode.color_scheme == COLOR_SCHEME_INHERIT else mode.color_scheme
+    try:
+        color_scheme = ColorScheme.from_value(scheme)
+    except ValueError as err:
+        raise ImageEncodingError(f"Drive mode '{mode.name}' renders scheme {scheme}, which cannot be encoded") from err
+    capabilities = dataclasses.replace(_capabilities_from_config(config), color_scheme=color_scheme)
+    palette = None
+    if use_measured_palettes and calibration is not None:
+        palette = single_pass_palette(calibration, color_scheme)
+    data, _, preview = prepare_image(
+        image,
+        config=config,
+        capabilities=capabilities,
+        use_measured_palettes=use_measured_palettes,
+        dither_mode=dither_mode,
+        compress=False,
+        serpentine=serpentine,
+        exposure=exposure,
+        saturation=saturation,
+        fit=fit,
+        rotate=rotate,
+        palette=palette,
+    )
+    return data, preview
+
+
 def prepare_multipass(  # pylint: disable=too-many-arguments
     image: Image.Image,
     config: GlobalConfig,
@@ -354,7 +401,10 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
     """Encode an image for a named drive mode: rotate -> fit -> dither -> one frame per pass. No I/O.
 
     A multi-pass mode is dithered against its calibration palette (0xB0) and encoded pass by pass
-    (``encoding.multipass``). A single-pass mode is its scheme's normal frame (``prepare_image``).
+    (``encoding.multipass``). A single-pass mode is the normal frame (``prepare_image``) of its own
+    scheme, or of the display's when it inherits, so a 1-bit display can also run 16-gray modes.
+    With ``use_measured_palettes`` it dithers to the mode's own 0xB0 palette when that palette's
+    entries are exactly the frame's codes in order (``encoding.multipass.single_pass_palette``).
 
     Returns:
         The uncompressed frames, concatenated, and the dithered preview. Each pass frame is laid
@@ -363,33 +413,13 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
     Raises:
         FrameLayoutError: A frame layout the frames cannot take.
         ImageEncodingError: A multi-pass mode without a 0xB0 calibration packet or with a scheme
-            other than BWRY16, or a single-pass mode whose scheme is not the display's.
+            other than BWRY16, or a single-pass mode whose scheme is not a known one.
     """
     if mode.passes > 1 and mode.color_scheme != SCHEME_BWRY16:
         raise ImageEncodingError(
             f"Drive mode '{mode.name}' has {mode.passes} passes with scheme {mode.color_scheme}; "
             f"only scheme {SCHEME_BWRY16} (BWRY16) multi-pass frames can be encoded"
         )
-    display_scheme = config.displays[0].color_scheme if config.displays else None
-    if mode.passes <= 1 and mode.color_scheme not in (COLOR_SCHEME_INHERIT, display_scheme):
-        raise ImageEncodingError(
-            f"Drive mode '{mode.name}' renders scheme {mode.color_scheme}, not the display's scheme "
-            f"{display_scheme}; such a single-pass mode cannot be encoded yet"
-        )
-    if mode.passes <= 1:
-        data, _, preview = prepare_image(
-            image,
-            config=config,
-            use_measured_palettes=use_measured_palettes,
-            dither_mode=dither_mode,
-            compress=False,
-            serpentine=serpentine,
-            exposure=exposure,
-            saturation=saturation,
-            fit=fit,
-            rotate=rotate,
-        )
-        return data, preview
     calibration = next(
         (
             c
@@ -398,6 +428,20 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
         ),
         None,
     )
+    if mode.passes <= 1:
+        return _prepare_single_pass(
+            image,
+            config,
+            mode,
+            calibration,
+            use_measured_palettes=use_measured_palettes,
+            dither_mode=dither_mode,
+            serpentine=serpentine,
+            exposure=exposure,
+            saturation=saturation,
+            fit=fit,
+            rotate=rotate,
+        )
     if calibration is None:
         raise ImageEncodingError(
             f"Drive mode '{mode.name}' has {mode.passes} passes but the config has no 0xB0 calibration "

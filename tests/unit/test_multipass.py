@@ -215,12 +215,12 @@ def test_a_multi_pass_mode_with_a_scheme_other_than_bwry16_raises() -> None:  # 
         prepare_multipass(_photo(), ALPHA, dataclasses.replace(COLOUR16, color_scheme=3))
 
 
-def test_a_single_pass_mode_with_another_scheme_than_the_display_raises() -> None:  # review M2
+def test_a_single_pass_mode_with_an_unknown_scheme_raises() -> None:  # review M2
     import dataclasses
 
     with pytest.raises(ImageEncodingError, match="scheme"):
-        prepare_multipass(_photo(), ALPHA, dataclasses.replace(FULL, color_scheme=5))
-    # Inheriting (0xFF) or naming the display's own scheme (BWRY, 3) is fine.
+        prepare_multipass(_photo(), ALPHA, dataclasses.replace(FULL, color_scheme=99))
+    # Inheriting (0xFF), the display's own scheme (BWRY, 3) or another known one (test_mode_scheme) is fine.
     prepare_multipass(_photo(), ALPHA, dataclasses.replace(FULL, color_scheme=3))
 
 

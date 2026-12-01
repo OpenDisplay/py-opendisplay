@@ -80,6 +80,12 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
 Without `mode`, `show()` is `upload_image()` with the same options. If the device runs a different
 mode than the one asked for, `DriveModeSubstitutedError` is raised and nothing is uploaded.
 
+A single-pass mode is encoded at its own colour scheme, or the display's when it inherits one. The
+reTerminal E1003's display is 1-bit, and its `gray16` and `gl16` modes still get 16-gray frames.
+When the mode carries its own palette (packet 0xB0) whose entries are exactly the frame's codes
+in order (1-bit black and white, or 16-gray levels 0 to 15), the image is dithered to that
+palette. `use_measured_palettes=False` uses the built-in one instead.
+
 `dev.display.drive_mode(name)` returns the mode as the config declares it. Its `ext` is the mode's
 tail (protocol structs 2.9), or `None` when it has none. The tail says whether the mode is
 experimental (`ext.experimental`) and whether it can draw on a rectangle (`ext.takes_rect`, from

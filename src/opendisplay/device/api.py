@@ -38,7 +38,7 @@ from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
 from ..sec2.keystore import KeyStore
 from ..sec2.wire import SecState
-from .drive_write import RectWrite, drive_frame_key, drive_write, load_state_mode, plan_rect
+from .drive_write import RectWrite, drive_frame_key, drive_write, load_state_mode, mode_scheme, plan_rect
 from .facade import OpenDisplayDevice
 from .imaging import prepare_multipass
 from .security import SecurityView
@@ -303,7 +303,8 @@ class DisplayView:
             and ident is not None
             and ident.proto_minor >= _DRIVE_ETAG_MIN_PROTO_MINOR
         )
-        key = drive_frame_key(display)
+        scheme = mode_scheme(mode, display)
+        key = drive_frame_key(display, scheme)
         prior = (
             state.last_image if keeps_frame and state is not None and state.etag and state.frame_key == key else None
         )
@@ -315,7 +316,7 @@ class DisplayView:
             and mode.ext is not None
             and bool(mode.ext.hold_mask)
             and not display.plane_invert  # an inverted plane would need inverted hold codes
-            and SCHEME_PLANES.get(display.color_scheme, 1) == 1
+            and SCHEME_PLANES.get(scheme, 1) == 1
         )
         new_etag = _generate_etag() if keeps_frame else None
         if state is not None:
