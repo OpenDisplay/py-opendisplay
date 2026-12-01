@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Final
 
 from ..models.buzzer_activate import BuzzerActivateConfig
 from ..models.led_flash import LedFlashConfig
@@ -191,34 +192,72 @@ def build_enter_dfu_command() -> bytes:
     return CommandCode.ENTER_DFU.to_bytes(2, byteorder="big")
 
 
-def build_deep_sleep_command(duration_seconds: int | None = None) -> bytes:
+# CMD_DEEP_SLEEP extended form (protocol 2.7, opendisplay_protocol.h).
+DEEP_SLEEP_EXT_VERSION: Final = 0x01
+DEEP_SLEEP_FLAG_PERSIST: Final = 0x01
+DEEP_SLEEP_MIN_SECONDS: Final = 60
+DEEP_SLEEP_MAX_SECONDS: Final = 604800  # 7 days
+DEEP_SLEEP_PERSIST_MAX_SECONDS: Final = 65535  # the width of the stored deep_sleep_time_seconds
+_SHORT_MAX_SECONDS: Final = 0xFFFF
+
+
+def deep_sleep_is_extended(duration_seconds: int | None, cycle_seconds: int | None, persist: bool) -> bool:
+    """Whether these arguments need the extended form (a cycle, PERSIST, or a first sleep past 65535 s)."""
+    return (
+        cycle_seconds is not None or persist or (duration_seconds is not None and duration_seconds > _SHORT_MAX_SECONDS)
+    )
+
+
+def _check_range(name: str, seconds: int, maximum: int = DEEP_SLEEP_MAX_SECONDS) -> None:
+    if not DEEP_SLEEP_MIN_SECONDS <= seconds <= maximum:
+        raise ValueError(f"{name} must be {DEEP_SLEEP_MIN_SECONDS} to {maximum} seconds, got {seconds}")
+
+
+def build_deep_sleep_command(
+    duration_seconds: int | None = None, cycle_seconds: int | None = None, persist: bool = False
+) -> bytes:
     """Build command to put the device into deep sleep (command 0x0053).
 
-    Supported on ESP32 (enters timer-wake deep sleep, or releases the D-FF power
-    latch when one is configured) and Silabs Flex (arms EM4 button/NFC wake and
-    sleeps once the BLE connection closes). nRF targets do not implement deep
-    sleep and only log the command.
+    Short forms (no ``cycle_seconds``, no ``persist``, ``duration_seconds`` up to 65535):
+    ``[0x00][0x53]`` sleeps for the configured cycle, ``[0x00][0x53][seconds:2 BE]`` for
+    ``duration_seconds`` this once (the firmware enforces a 60 s floor). They are fire-and-forget.
 
-    The response behavior varies by target and is best-effort — callers should
-    tolerate the connection dropping during or right after the command:
-    - ESP32 with a power latch: replies 0x0053, then powers off after ~100 ms.
-    - ESP32 without a power latch: enters deep sleep immediately with no ACK;
-      the BLE connection drops.
-    - Silabs Flex: replies 0x0053, then closes the link and enters EM4.
-    - nRF: no response (deep sleep not supported).
+    Extended form (protocol 2.7, ESP32 firmware 3.3.0 and later):
+    ``[0x00][0x53][first:2 BE][0x01][flags][cycle:4 LE][first32:4 LE]``. The device sleeps
+    ``duration_seconds`` (or one cycle when it is ``None``), then wakes every ``cycle_seconds``
+    (``None`` keeps the cycle in force). ``persist`` writes the cycle into the stored config.
+    ``first`` is ``min(duration, 65535)``, so firmware that ignores the tail still sleeps about
+    the right length. The device ACKs it before sleeping (see ``parse_deep_sleep_answer``).
 
     Args:
-        duration_seconds: Optional one-shot wake-timer duration. The firmware
-            enforces a 60 second floor; this is not validated client-side.
+        duration_seconds: The first (or only) sleep. Extended form: 60 s to 7 days.
+        cycle_seconds: Seconds between every later wake, 60 s to 7 days; with ``persist`` at
+            most 65535 (the stored field's width).
+        persist: Write ``cycle_seconds`` into the stored ``deep_sleep_time_seconds``.
 
-    Returns:
-        Command bytes: 0x0053 (2 bytes, big-endian), followed by
-        ``duration_seconds`` (2 bytes, big-endian) when given.
+    Raises:
+        ValueError: An extended-form argument out of range, or ``persist`` without a cycle.
     """
     cmd = CommandCode.DEEP_SLEEP.to_bytes(2, byteorder="big")
+    if not deep_sleep_is_extended(duration_seconds, cycle_seconds, persist):
+        if duration_seconds is not None:
+            cmd += struct.pack(">H", duration_seconds)
+        return cmd
+    if persist and cycle_seconds is None:
+        raise ValueError("persist needs cycle_seconds: the cycle to store")
     if duration_seconds is not None:
-        cmd += struct.pack(">H", duration_seconds)
-    return cmd
+        _check_range("duration_seconds", duration_seconds)
+    if cycle_seconds is not None:
+        _check_range(
+            "cycle_seconds", cycle_seconds, DEEP_SLEEP_PERSIST_MAX_SECONDS if persist else DEEP_SLEEP_MAX_SECONDS
+        )
+    first32 = duration_seconds or 0
+    flags = DEEP_SLEEP_FLAG_PERSIST if persist else 0
+    return (
+        cmd
+        + struct.pack(">H", min(first32, _SHORT_MAX_SECONDS))
+        + struct.pack("<BBII", DEEP_SLEEP_EXT_VERSION, flags, cycle_seconds or 0, first32)
+    )
 
 
 def build_power_off_command() -> bytes:

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -43,11 +44,13 @@ from .discovery import discover_devices_with_adv
 from .exceptions import (
     BLEConnectionError,
     BLETimeoutError,
+    DeepSleepCycleNotSupportedError,
     IdentNotSupportedError,
     OpenDisplayError,
 )
 from .models.advertisement import AdvertisementData
 from .models.config import GlobalConfig
+from .models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from .models.enums import (
     CapacityEstimator,
     ColorScheme,
@@ -622,32 +625,90 @@ async def _reboot(device_kwargs: dict[str, Any]) -> None:
 
 
 def _add_sleep_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p = subparsers.add_parser("sleep", help="Put the device into deep sleep (command 0x0052)")
+    p = subparsers.add_parser(
+        "sleep",
+        help="Put the device into deep sleep (command 0x0053)",
+        description=(
+            "Put the device into deep sleep (command 0x0053). Without options it sleeps its "
+            "configured cycle. --first sets the first sleep, --every the cycle after it (ESP32 "
+            "firmware 3.3.0 and later), and --save stores that cycle in the device's config."
+        ),
+    )
     _add_device_options(p)
+    p.add_argument(
+        "--first",
+        metavar="SECONDS|HH:MM",
+        help="the first sleep: seconds, or until the next time of day HH:MM (local time)",
+    )
+    p.add_argument(
+        "--every", type=int, metavar="SECONDS", help="wake every SECONDS after the first wake (60 to 604800)"
+    )
+    p.add_argument("--save", action="store_true", help="store the --every cycle in the device's config (at most 65535)")
     p.set_defaults(func=_cmd_sleep)
 
 
+def _parse_first_sleep(value: str, *, now: datetime | None = None) -> int:
+    """``--first``: plain seconds, or the seconds until the next local time of day ``HH:MM``.
+
+    Raises:
+        ValueError: Neither form.
+    """
+    if value.isdigit():
+        return int(value)
+    hours, sep, minutes = value.partition(":")
+    if not (sep and hours.isdigit() and minutes.isdigit() and int(hours) < 24 and int(minutes) < 60):
+        raise ValueError(f"--first must be seconds or HH:MM, got {value!r}")
+    now = now or datetime.now()
+    target = now.replace(hour=int(hours), minute=int(minutes), second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return int((target - now).total_seconds())
+
+
 def _cmd_sleep(args: argparse.Namespace) -> None:
+    if args.save and args.every is None:
+        _error("--save needs --every: the cycle to store")
+    try:
+        first = _parse_first_sleep(args.first) if args.first is not None else None
+    except ValueError as exc:
+        _error(str(exc))
     key = _parse_hex_key(args.key)
-    _run(_sleep(_device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store)))
+    _run(
+        _sleep(
+            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
+            first=first,
+            every=args.every,
+            save=args.save,
+        )
+    )
 
 
-async def _sleep(device_kwargs: dict[str, Any]) -> None:
+async def _sleep(device_kwargs: dict[str, Any], *, first: int | None, every: int | None, save: bool) -> None:
     slept = False
+    answer: DeepSleepCycle | None = None
     with _spinner() as progress:
         progress.add_task("Connecting...", total=None)
         try:
             async with _open_device(device_kwargs) as dev:
-                device = dev.legacy
-                await device.deep_sleep()
+                answer = await dev.legacy.deep_sleep(duration_seconds=first, cycle_seconds=every, persist=save)
                 slept = True
         except (BLEConnectionError, BLETimeoutError):
             if not slept:
                 _error("BLE connection failed before deep sleep command could be sent.")
             # else: expected drop after the device sleeps
+        except (ValueError, DeepSleepCycleNotSupportedError) as exc:
+            _error(str(exc))
         except OpenDisplayError as exc:
             _handle_ble_error(exc)
-    _console.print("Deep sleep command sent. Device will sleep until its next wake.")
+    if answer is None:
+        _console.print("Deep sleep command sent. Device will sleep until its next wake.")
+        return
+    kept = {
+        DeepSleepCycleStatus.RTC: "held until a reset or a config write",
+        DeepSleepCycleStatus.PERSISTED: "saved to its config",
+        DeepSleepCycleStatus.UNCHANGED: "already saved in its config",
+    }[answer.status]
+    _console.print(f"Device is asleep; it then wakes every {answer.cycle_seconds} s ({kept}).")
 
 
 # ── export-config ─────────────────────────────────────────────────────────────

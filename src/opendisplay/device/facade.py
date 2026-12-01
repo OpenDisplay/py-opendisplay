@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -31,6 +32,7 @@ from ..models.advertisement import AdvertisementData, parse_advertisement
 from ..models.buzzer_activate import BuzzerActivateConfig
 from ..models.capabilities import DeviceCapabilities
 from ..models.config import GlobalConfig
+from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.enums import BoardManufacturer, ColorScheme, FitMode, NfcRecordType, RefreshMode, Rotation
 from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
@@ -58,6 +60,7 @@ from ..protocol import (
     serialize_config,
     validate_ack_response,
 )
+from ..protocol.commands import deep_sleep_is_extended
 from ..protocol.responses import (
     is_ident_unsupported_frame,
     parse_read_ident,
@@ -72,6 +75,7 @@ from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
 from .imaging import _capabilities_from_config, _warn_firmware_upload_limitations, prepare_image
 from .nfc import write_nfc_record
+from .sleep import deep_sleep_cycle, deep_sleep_short, require_deep_sleep_cycle
 from .upload import Uploader, UploadTarget
 
 if TYPE_CHECKING:
@@ -819,72 +823,55 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         _LOGGER.info("Reboot command sent to %s - device will reset (connection will drop)", self.mac_address)
 
     @_serialized
-    async def deep_sleep(self, duration_seconds: int | None = None) -> None:
-        """Put the device into deep sleep (command 0x0053).
+    async def deep_sleep(
+        self,
+        duration_seconds: int | None = None,
+        cycle_seconds: int | None = None,
+        persist: bool = False,
+    ) -> DeepSleepCycle | None:
+        """Put the device into deep sleep (command 0x0053), optionally setting its wake cycle.
 
-        Supported on ESP32 and Silabs Flex; nRF targets do not implement deep
-        sleep. The command is sent encrypted when an active session exists.
+        Without ``cycle_seconds`` or ``persist`` (and ``duration_seconds`` up to 65535) this is
+        the short form: the device sleeps ``duration_seconds`` this once, or its configured
+        cycle, and the link drops. A disconnect or a missing ACK is success, and ``None`` is
+        returned. Supported on ESP32 and Silabs; nRF targets have no deep sleep.
 
-        Protocol 2.1 split the old single 0x0052 opcode in two: this method
-        now sends 0x0053 (CMD_DEEP_SLEEP). The hard rail-cut that used to
-        share that opcode is :meth:`power_off` (0x0052).
-
-        The firmware's exact behavior depends on the target, and this method
-        tolerates all of them — in every supported case the BLE link drops during
-        or right after the command, so a disconnect (or a missing ACK) is treated
-        as success, mirroring reboot() and trigger_dfu_bootloader():
-
-        - ESP32 with a D-FF power latch: firmware ACKs 0x0053, then powers off
-          after ~100 ms (the link drops).
-        - ESP32 without a power latch: firmware enters deep sleep immediately,
-          tearing down BLE with no ACK (the write or read fails as the link drops).
-        - Silabs Flex: firmware ACKs 0x0053, then closes the connection and enters
-          EM4 (wake on button/NFC).
+        With ``cycle_seconds`` or ``persist`` (or a first sleep past 65535 s) this is the
+        extended form (protocol 2.7, ESP32 firmware 3.3.0 and later): sleep ``duration_seconds``
+        first (one cycle when ``None``), then wake every ``cycle_seconds``. Without ``persist``
+        the cycle lives in RTC memory until a reset, a config write or the next such call; with
+        it the cycle is written into the stored ``deep_sleep_time_seconds`` (and into the cached
+        config). The device ACKs before sleeping, and that ACK is returned.
 
         Args:
-            duration_seconds: Optional one-shot wake-timer duration. The
-                firmware enforces a 60 second floor; this is not validated
-                client-side.
+            duration_seconds: The first (or only) sleep, in seconds. Extended form: 60 s to 7 days.
+            cycle_seconds: Seconds between every later wake, 60 s to 7 days; with ``persist`` at
+                most 65535.
+            persist: Store ``cycle_seconds`` as the configured cycle. Costs one config write when
+                it changes, so store the usual cycle and send one-off gaps (night) without it.
+
+        Returns:
+            The cycle in force and where it is kept (extended form); ``None`` (short form).
 
         Raises:
-            ProtocolError: If the device explicitly reports that deep sleep is not
-                supported (protocol error frame 0xFF53).
+            ValueError: Extended-form arguments out of range; nothing was sent.
+            DeepSleepCycleNotSupportedError: The extended form on a device whose firmware lacks
+                it; nothing was sent.
+            DeepSleepRefusedError: The device refused; unless ``code`` is 0x00 it is still awake.
+            DeepSleepCycleUnconfirmedError: The extended form got no cycle answer (ignored, or
+                the ACK was lost as the link dropped); the cycle is not known to be in force.
         """
-        _LOGGER.debug("Sending deep sleep command (0x0053) to device %s", self.mac_address)
-
-        try:
-            await self._channel.write(build_deep_sleep_command(duration_seconds))
-        except OpenDisplayConnectionError as exc:
-            # An ESP32 without a power latch tears down BLE synchronously as it
-            # enters deep sleep, so the write-with-response confirmation can fail
-            # (e.g. a GATT/disconnect error over a Bluetooth proxy) even though the
-            # command was delivered. Treat that as the device having gone to sleep.
-            _LOGGER.debug(
-                "Deep sleep write did not confirm (expected — device sleeps before responding): %s",
-                exc,
-            )
-            _LOGGER.info("Deep sleep command sent to %s — device is sleeping (connection dropped)", self.mac_address)
-            return
-
-        # Targets that ACK before sleeping (ESP32 power-latch, Silabs Flex) reply
-        # with 0x0053 and then drop the link; a device that does not support the
-        # command replies with the 0xFF53 error frame (protocol: 0xFF [command_low]).
-        # A disconnect or timeout here means the device slept without acking.
-        try:
-            response = await self._channel.read(self.TIMEOUT_ACK)
-        except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
-            _LOGGER.debug(
-                "No deep sleep ACK (expected — device dropped the link or sleeps silently): %s",
-                exc,
-            )
-            _LOGGER.info("Deep sleep command sent to %s — device is sleeping", self.mac_address)
-            return
-
-        if len(response) >= 2 and unpack_command_code(response) == 0xFF53:
-            raise ProtocolError("Device reported deep sleep is not supported (command 0x0053)")
-
-        validate_ack_response(response, CommandCode.DEEP_SLEEP)
-        _LOGGER.info("Deep sleep command acknowledged by %s — device is sleeping", self.mac_address)
+        if not deep_sleep_is_extended(duration_seconds, cycle_seconds, persist):
+            await deep_sleep_short(self._channel, duration_seconds, ack_timeout=self.TIMEOUT_ACK)
+            _LOGGER.info("Deep sleep command sent to %s; it is sleeping", self.mac_address)
+            return None
+        command = build_deep_sleep_command(duration_seconds, cycle_seconds, persist)  # ValueError before I/O
+        require_deep_sleep_cycle(self._config, self._fw_version or await self.read_firmware_version())
+        answer = await deep_sleep_cycle(self._channel, command, ack_timeout=self.TIMEOUT_ACK)
+        if answer.status is not DeepSleepCycleStatus.RTC and self._config is not None:
+            self._config.power = dataclasses.replace(self._config.power, deep_sleep_time_seconds=answer.cycle_seconds)
+        _LOGGER.info("%s sleeps, then wakes every %d s (%s)", self.mac_address, answer.cycle_seconds, answer.status)
+        return answer
 
     @_serialized
     async def power_off(self) -> None:

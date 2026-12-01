@@ -1,0 +1,26 @@
+{
+  "_comment": "CMD_DEEP_SLEEP (0x0053) wire vectors, protocol 2.7 extended form (opendisplay_protocol.h, Firmware_Unified 3.3.0). Requests are build_deep_sleep_command() arguments and the frame they build; answers are device frames and how they read.",
+  "requests": [
+    {"name": "bare", "args": {}, "hex": "0053"},
+    {"name": "one_shot", "args": {"duration_seconds": 90}, "hex": "0053005a"},
+    {"name": "one_shot_max_short", "args": {"duration_seconds": 65535}, "hex": "0053ffff"},
+    {"name": "cycle_only", "args": {"cycle_seconds": 3600}, "hex": "005300000100100e000000000000"},
+    {"name": "first_then_cycle_persisted", "args": {"duration_seconds": 7200, "cycle_seconds": 3600, "persist": true}, "hex": "00531c200101100e0000201c0000"},
+    {"name": "persist_cycle_now", "args": {"cycle_seconds": 1800, "persist": true}, "hex": "0053000001010807000000000000"},
+    {"name": "long_first_sleep", "args": {"duration_seconds": 86400}, "hex": "0053ffff01000000000080510100"},
+    {"name": "week_cycle", "args": {"duration_seconds": 600, "cycle_seconds": 604800}, "hex": "005302580100803a090058020000"}
+  ],
+  "refused": [
+    {"name": "persist_without_cycle", "args": {"persist": true}},
+    {"name": "cycle_under_a_minute", "args": {"cycle_seconds": 59}},
+    {"name": "cycle_over_a_week", "args": {"cycle_seconds": 604801}},
+    {"name": "persisted_cycle_wider_than_stored_field", "args": {"cycle_seconds": 65536, "persist": true}},
+    {"name": "extended_first_under_a_minute", "args": {"duration_seconds": 30, "cycle_seconds": 3600}},
+    {"name": "first_over_a_week", "args": {"duration_seconds": 604801}}
+  ],
+  "answers": [
+    {"name": "held_in_rtc", "hex": "005300100e0000", "status": "rtc", "cycle_seconds": 3600},
+    {"name": "persisted", "hex": "00530108070000", "status": "persisted", "cycle_seconds": 1800},
+    {"name": "already_stored", "hex": "005302100e0000", "status": "unchanged", "cycle_seconds": 3600}
+  ]
+}

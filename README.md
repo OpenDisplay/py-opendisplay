@@ -162,6 +162,9 @@ opendisplay upload --device AA:BB:CC:DD:EE:FF photo.jpg --fit cover --refresh-mo
 # Reboot the device
 opendisplay reboot --device AA:BB:CC:DD:EE:FF
 
+# Deep sleep until 07:00, then wake every 30 minutes; --save stores the cycle in its config
+opendisplay sleep --device AA:BB:CC:DD:EE:FF --first 07:00 --every 1800
+
 # Export / write device configuration
 opendisplay export-config --device AA:BB:CC:DD:EE:FF config.json
 opendisplay write-config --device AA:BB:CC:DD:EE:FF config.json
@@ -759,6 +762,34 @@ async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF") as device:
 ```
 
 **Note:** The device performs an immediate system reset and does not send an ACK response. The BLE connection will be terminated when the device resets. Wait a few seconds before attempting to reconnect.
+
+### Deep sleep and a wake cycle
+
+`deep_sleep()` puts a battery-powered device to sleep. Without arguments it sleeps its configured
+cycle (`power.deep_sleep_time_seconds`); `duration_seconds` sets this one sleep. The link drops, and
+that is success.
+
+On ESP32 firmware 3.3.0 and later it can also set the cycle: sleep `duration_seconds` first (one
+cycle when left out), then wake every `cycle_seconds` (60 s to 7 days). The device answers before it
+sleeps, with the cycle now in force:
+
+```python
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    night = await dev.legacy.deep_sleep(duration_seconds=8 * 3600, cycle_seconds=1800)
+    # DeepSleepCycle(status=DeepSleepCycleStatus.RTC, cycle_seconds=1800)
+```
+
+- Without `persist` the cycle lives in RTC memory until a reset, a config write or the next such
+  call. `persist=True` stores it as `deep_sleep_time_seconds` (at most 65535 s) and updates the
+  cached config. Each stored change is a config write, so store the usual cycle and send one-off gaps
+  such as the night without `persist`.
+- Other devices raise `DeepSleepCycleNotSupportedError` before anything is sent: a Silabs BG22
+  sleeps in EM4 with no timer wake, so a cycle there would last until someone pressed a button.
+- `DeepSleepRefusedError` means the device refused, for example because deep sleep is disabled in
+  its config or it runs on mains power. Unless `code` is 0x00 it is still awake and nothing changed.
+- `DeepSleepCycleUnconfirmedError` means no cycle answer came back: the firmware ignored the cycle
+  and slept once, or the answer was lost as the link dropped. Read the config or watch the next
+  wake to find out.
 
 ### LED Activation (Firmware 1.0+)
 

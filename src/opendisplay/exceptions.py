@@ -322,6 +322,48 @@ class NfcNotSupportedError(ProtocolError):
         super().__init__(message)
 
 
+class DeepSleepRefusedError(ProtocolError):
+    """The device refused CMD_DEEP_SLEEP (0x0053).
+
+    Attributes:
+        code: The OD_ERR_DEEP_SLEEP_* code.
+        still_awake: True for every code but 0x00 (no deep sleep on this target): the device
+            stays awake and reachable, and nothing changed.
+    """
+
+    _REASONS = {
+        0x00: "deep sleep is not supported on this device",
+        0x01: "deep sleep is disabled in its config (deep_sleep_time_seconds is 0)",
+        0x02: "it is mains-powered (power_mode is not battery)",
+        0x03: "the sleep arguments are out of range",
+        0x04: "it could not save the cycle to its config",
+    }
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+        self.still_awake = code != 0x00
+        reason = self._REASONS.get(code, f"error 0x{code:02x}")
+        awake = "; it is still awake" if self.still_awake else ""
+        super().__init__(f"The device refused deep sleep: {reason}{awake}")
+
+
+class DeepSleepCycleNotSupportedError(OpenDisplayError):
+    """The device's firmware has no deep-sleep cycle (the extended CMD_DEEP_SLEEP); nothing was sent.
+
+    Only ESP32 firmware from 3.3.0 on has it. A Silabs BG22 sleeps in EM4 with no timer wake, so
+    a cycle there would sleep until someone pressed a button; nRF targets have no deep sleep.
+    """
+
+
+class DeepSleepCycleUnconfirmedError(ProtocolError):
+    """An extended CMD_DEEP_SLEEP (0x0053) got no cycle answer.
+
+    A 2-byte ACK means the firmware did not understand the extended form and slept the short
+    one-shot; no answer at all can also be an ACK lost as the link dropped. Either way the cycle
+    is not known to be in force: read the config (after ``persist``) or watch the next wake.
+    """
+
+
 class ImageEncodingError(OpenDisplayError):
     """Failed to encode image."""
 

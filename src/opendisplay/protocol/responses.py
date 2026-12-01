@@ -13,6 +13,7 @@ from ..exceptions import (
     ConfigKeyMismatchError,
     ConfigSecretNeedsClaimError,
     ConfigWriteBusyError,
+    DeepSleepRefusedError,
     DriveEtagMismatchError,
     DriveModeTemperatureError,
     DriveSequenceUnsupportedError,
@@ -23,6 +24,7 @@ from ..exceptions import (
     ProtocolError,
     Sec2RequiredError,
 )
+from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.firmware import FirmwareVersion
 from ..models.ident import DeviceIdent, FirmwareTarget, IdentDisplay
 from .commands import RESPONSE_HIGH_BIT_FLAG, CommandCode
@@ -528,6 +530,34 @@ def _ident_board(after_tail: bytes) -> tuple[str | None, bytes]:
     if length > _IDENT_BOARD_MAX or len(name) < length or not _IDENT_BOARD_NAME.fullmatch(name):
         return None, after_tail
     return name.decode("ascii"), after_tail[1 + length :]
+
+
+_DEEP_SLEEP_STATUS = {
+    0x00: DeepSleepCycleStatus.RTC,
+    0x01: DeepSleepCycleStatus.PERSISTED,
+    0x02: DeepSleepCycleStatus.UNCHANGED,
+}
+
+
+def parse_deep_sleep_answer(data: bytes) -> DeepSleepCycle | None:
+    """Parse the device's answer to CMD_DEEP_SLEEP (0x0053).
+
+    Returns:
+        The cycle in force for the extended form's ACK ``[0x00][0x53][status][cycle:4 LE]``;
+        ``None`` for the short ACK ``[0x00][0x53]``, which is all a device that ignored the
+        extended form's tail sends.
+
+    Raises:
+        DeepSleepRefusedError: ``[0xFF][0x53][code]``.
+        InvalidResponseError: Anything else.
+    """
+    if len(data) >= 3 and data[0] == 0xFF and data[1] == 0x53:
+        raise DeepSleepRefusedError(data[2])
+    if len(data) == 2 and data == b"\x00\x53":
+        return None
+    if len(data) >= 7 and data[:2] == b"\x00\x53" and data[2] in _DEEP_SLEEP_STATUS:
+        return DeepSleepCycle(_DEEP_SLEEP_STATUS[data[2]], int.from_bytes(data[3:7], "little"))
+    raise InvalidResponseError(f"Unexpected answer to deep sleep: {data.hex() or '<empty>'}")
 
 
 def parse_read_ident(data: bytes) -> DeviceIdent:
