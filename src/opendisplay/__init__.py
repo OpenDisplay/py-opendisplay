@@ -33,6 +33,9 @@ from .exceptions import (
     ConfigParseError,
     ConfigSecretNeedsClaimError,
     ConfigWriteBusyError,
+    DeepSleepCycleNotSupportedError,
+    DeepSleepCycleUnconfirmedError,
+    DeepSleepRefusedError,
     DriveModeSubstitutedError,
     DriveModeTemperatureError,
     DriveSequenceUnsupportedError,
@@ -96,6 +99,7 @@ from .models.config import (
     TouchController,
     WifiConfig,
 )
+from .models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from .models.enums import (
     ActiveLevel,
     BoardManufacturer,
@@ -188,6 +192,9 @@ __all__ = [
     "IntegrityCheckError",
     "ConfigClearError",
     "ConfigWriteBusyError",
+    "DeepSleepCycleNotSupportedError",
+    "DeepSleepCycleUnconfirmedError",
+    "DeepSleepRefusedError",
     "DriveModeSubstitutedError",
     "DriveModeTemperatureError",
     "DriveSequenceUnsupportedError",
@@ -258,6 +265,8 @@ __all__ = [
     "DisplayPanel",
     # Models - Other
     "DeviceCapabilities",
+    "DeepSleepCycle",
+    "DeepSleepCycleStatus",
     "AdvertisementData",
     "AdvertisementTracker",
     "ButtonEventData",
