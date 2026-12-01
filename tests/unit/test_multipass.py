@@ -82,15 +82,38 @@ def test_more_passes_than_the_codes_hold_raises() -> None:
         encode_multipass(INDICES, CALIBRATION, passes=9)
 
 
-def test_mode_palette_keeps_the_entry_order_and_takes_white_by_lightness() -> None:
+def test_mode_palette_keeps_the_media_relative_entries_in_order() -> None:
+    """Structs 2.13: the entries are relative to the stock refresh's paper white; never renormalised."""
     palette = mode_palette(CALIBRATION)
 
-    assert len(palette.entries) == 4
     lightness = [entry.appearance[0] for entry in palette.entries]
-    assert lightness.index(max(lightness)) == 1  # the white entry, normalised to L* 100
-    assert lightness[1] == pytest.approx(100.0)
-    assert lightness[0] < lightness[3] < lightness[2]  # entry order kept
+    assert len(lightness) == 4
+    assert lightness[0] < lightness[3] < lightness[2] < lightness[1]  # entry order kept
+    assert lightness[1] == pytest.approx(95.0, abs=0.05)  # paper white below 100 is not stretched
     assert palette.measured is False
+
+
+def test_a_state_lighter_than_paper_white_stays_lighter() -> None:
+    k, w, lit = (10.0, 0.0, 0.0), (100.0, 0.0, 0.0), (101.5, 0.0, 0.0)
+    calibration = DisplayCalibration(0, 1, 0, (_entry(0, 0, 0, k), _entry(1, 1, 1, w), _entry(1, 2, 1, lit)))
+
+    lightness = [entry.appearance[0] for entry in mode_palette(calibration).entries]
+
+    assert lightness == pytest.approx([10.0, 100.0, 101.5], abs=1e-6)
+
+
+def test_mode_palette_adapts_d50_to_d65_with_bradford() -> None:
+    """sRGB red: Lab (54.29, 80.81, 69.89) under D50 (Bradford) is (53.24, 80.09, 67.20) under D65."""
+    red = _entry(3, 0, 1, (54.2917, 80.8125, 69.8851))
+    calibration = DisplayCalibration(0, 1, 0, (CALIBRATION.entries[0], red))
+
+    assert mode_palette(calibration).entries[1].appearance == pytest.approx((53.2408, 80.0925, 67.2032), abs=0.05)
+
+
+def test_a_measured_calibration_gives_a_measured_palette() -> None:
+    calibration = DisplayCalibration(0, 1, 0x01, CALIBRATION.entries)
+
+    assert mode_palette(calibration).measured is True
 
 
 def test_mode_palette_dithers_each_swatch_to_its_entry() -> None:

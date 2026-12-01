@@ -35,8 +35,11 @@ SCHEME_BWRY16: Final = 10  # the multi-pass scheme: 2 bpp per pass, colours from
 def mode_palette(calibration: DisplayCalibration) -> Palette:
     """The palette a mode renders, from its 0xB0 entries, in entry order.
 
-    The entries are absolute CIELAB (measured or nominal); the lightest is taken as the paper
-    white. ``measured`` follows the packet's "measured on this unit" flag.
+    The entries are CIELAB under D50 with the 2 degree observer, media-relative: relative to the
+    paper white of the mode's stock refresh, which need not be an entry (structs 2.13). They are
+    adapted to D65 by epaper-dithering (``Palette.from_relative_lab``) and used as they are: a state lighter
+    than paper white stays lighter, and nothing is renormalised to the lightest entry.
+    ``measured`` follows the packet's "measured on this unit" flag.
 
     Raises:
         ImageEncodingError: The calibration has no entries.
@@ -44,8 +47,7 @@ def mode_palette(calibration: DisplayCalibration) -> Palette:
     if not calibration.entries:
         raise ImageEncodingError(f"The calibration of drive mode {calibration.mode_index} has no colours")
     entries = [PaletteEntry(appearance=(e.lab_l, e.lab_a, e.lab_b)) for e in calibration.entries]
-    white = max(range(len(entries)), key=lambda i: calibration.entries[i].lab_l)
-    return Palette.from_absolute_lab(entries, white_index=white, measured=calibration.measured)
+    return Palette.from_relative_lab(entries, white_point="D50", measured=calibration.measured)
 
 
 def single_pass_palette(calibration: DisplayCalibration, scheme: ColorScheme | int) -> Palette | None:
