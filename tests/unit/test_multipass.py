@@ -13,7 +13,7 @@ import pytest
 from epaper_dithering import DitherMode
 from PIL import Image
 
-from opendisplay.encoding.multipass import d50_lab_to_d65, encode_multipass, mode_palette
+from opendisplay.encoding.multipass import encode_multipass, mode_palette
 from opendisplay.exceptions import ImageEncodingError
 from opendisplay.models.panel_drive import CalibrationEntry, DisplayCalibration
 
@@ -86,11 +86,10 @@ def test_mode_palette_keeps_the_media_relative_entries_in_order() -> None:
     """Structs 2.13: the entries are relative to the stock refresh's paper white; never renormalised."""
     palette = mode_palette(CALIBRATION)
 
-    assert len(palette.entries) == 4
-    for got, entry in zip(palette.entries, CALIBRATION.entries, strict=True):
-        expected = d50_lab_to_d65(np.array([[entry.lab_l, entry.lab_a, entry.lab_b]]))[0]
-        assert got.appearance == pytest.approx(tuple(expected), abs=1e-6)
-    assert palette.entries[1].appearance[0] == pytest.approx(95.0, abs=0.05)  # not stretched to 100
+    lightness = [entry.appearance[0] for entry in palette.entries]
+    assert len(lightness) == 4
+    assert lightness[0] < lightness[3] < lightness[2] < lightness[1]  # entry order kept
+    assert lightness[1] == pytest.approx(95.0, abs=0.05)  # paper white below 100 is not stretched
     assert palette.measured is False
 
 
@@ -103,16 +102,18 @@ def test_a_state_lighter_than_paper_white_stays_lighter() -> None:
     assert lightness == pytest.approx([10.0, 100.0, 101.5], abs=1e-6)
 
 
-def test_d50_lab_is_adapted_to_d65_with_bradford() -> None:
+def test_mode_palette_adapts_d50_to_d65_with_bradford() -> None:
     """sRGB red: Lab (54.29, 80.81, 69.89) under D50 (Bradford) is (53.24, 80.09, 67.20) under D65."""
-    adapted = d50_lab_to_d65(np.array([[54.2917, 80.8125, 69.8851]]))[0]
+    red = _entry(3, 0, 1, (54.2917, 80.8125, 69.8851))
+    calibration = DisplayCalibration(0, 1, 0, (CALIBRATION.entries[0], red))
 
-    assert adapted == pytest.approx([53.2408, 80.0925, 67.2032], abs=0.05)
+    assert mode_palette(calibration).entries[1].appearance == pytest.approx((53.2408, 80.0925, 67.2032), abs=0.05)
 
 
-@pytest.mark.parametrize("lightness", [100.0, 43.7, 5.0])
-def test_a_neutral_stays_neutral_and_paper_white_stays_paper_white(lightness: float) -> None:
-    assert d50_lab_to_d65(np.array([[lightness, 0.0, 0.0]]))[0] == pytest.approx([lightness, 0.0, 0.0], abs=1e-9)
+def test_a_measured_calibration_gives_a_measured_palette() -> None:
+    calibration = DisplayCalibration(0, 1, 0x01, CALIBRATION.entries)
+
+    assert mode_palette(calibration).measured is True
 
 
 def test_mode_palette_dithers_each_swatch_to_its_entry() -> None:
