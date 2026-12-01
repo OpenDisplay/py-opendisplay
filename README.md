@@ -103,7 +103,7 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
 
 - A mode that draws on a rectangle (`ext.takes_rect`: the tail declares AREA or FAST) sends
   only the smallest rectangle around what changed, widened to the mode's `rect_align`. The
-  reTerminal E1003's built-in controller modes (`gc16`, `du`, `a2`, ...) are such modes.
+  reTerminal E1003's built-in controller modes (`gc16`, `du`, ...) are such modes.
 - A mode with hold codes (`ext.hold_mask`) sends the pixels that did not change as hold codes,
   so only the changed pixels are driven.
 - Both compare against the frame the previous single-pass mode write left in `state`; without
