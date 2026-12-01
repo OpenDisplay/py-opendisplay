@@ -165,6 +165,31 @@ def test_config_driven_device_reports_its_modes_and_code_map() -> None:
     assert (p.width, p.height) == (184, 360)
 
 
+def _native_mode(index: int, name: str, scheme: int, slot: int) -> LengthPrefixedPacket:
+    """An E1003 built-in controller mode (0xAE, no sequence): lut_slot[0] is its waveform."""
+    body = bytearray.fromhex(
+        "0004647500000000000000000000000100000001ffffffffffffff00000000000000000000010400ff00ff00"
+    )  # the E1003 preset's du
+    body[1] = index
+    body[2:14] = name.encode().ljust(12, b"\x00")
+    body[14] = scheme
+    body[19] = slot
+    return LengthPrefixedPacket(number=10 + index, packet_type=0xAE, body=bytes(body))
+
+
+def test_load_state_modes_are_not_offered_by_name() -> None:
+    # They take a frame as what the glass shows and draw nothing: show() sends them itself
+    # when the controller asks, so a caller never names one.
+    packets = [
+        LengthPrefixedPacket(number=5, packet_type=0xB3, body=b"\x00\x01"),
+        _native_mode(4, "du", 0, 1),
+        _native_mode(11, "load", 6, 0xFE),
+        _native_mode(12, "loadbw", 0, 0xFE),
+    ]
+
+    assert build_profile(FW3, _config(length_prefixed_packets=packets), None).drive_mode_names == ("du",)
+
+
 def test_drive_modes_follow_mode_index_not_packet_order() -> None:
     lp = ALPHA_CONFIG.length_prefixed_packets
     modes = [pkt for pkt in lp if pkt.packet_type == 0xAE]

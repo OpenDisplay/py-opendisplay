@@ -1,11 +1,11 @@
 {
   "repository": "OpenDisplay/Firmware_Unified",
-  "release": "3.2.0",
-  "commit": "094d42598b72ca4376901e7f72117fa6b142de1e",
+  "release": "3.3.0",
+  "commit": "2cc535f4c71f16de019447b3ebe37cf0be725075",
   "files": {
     "drive_presets.json.gz": {
       "source": "drive_presets.json",
-      "sha256": "0ffa40f52a5e65fb1942bf15644fbac12161a5f446e700817b63a2f401bdba9d"
+      "sha256": "563e3987fa138e2b1f81ec25ed6f05fdea8fe2781d3e45ac3c3cdb4f0c117c1a"
     },
     "drive_presets_nrf52811.json.gz": {
       "source": "drive_presets_nrf52811.json",
