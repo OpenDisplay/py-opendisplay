@@ -11,7 +11,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from epaper_dithering import DitherMode
 
@@ -38,7 +38,16 @@ from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
 from ..sec2.keystore import KeyStore
 from ..sec2.wire import SecState
-from .drive_write import RectWrite, drive_frame_key, drive_write, load_state_mode, mode_scheme, plan_rect
+from .drive_write import (
+    RectWrite,
+    drive_frame_key,
+    drive_write,
+    load_state_mode,
+    mode_scheme,
+    paste_region,
+    plan_rect,
+    region_rect,
+)
 from .facade import OpenDisplayDevice
 from .imaging import prepare_multipass
 from .security import SecurityView
@@ -207,6 +216,7 @@ class DisplayView:
         compress: bool = True,
         use_measured_palettes: bool = True,
         state: PartialState | None = None,
+        region: Literal["auto"] | tuple[int, int, int, int] | None = "auto",
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> int | None:
         """Draw ``image``, in a config-declared drive mode when ``mode`` names one.
@@ -228,17 +238,29 @@ class DisplayView:
         of the glass asks for it: the frame is sent in the config's load-state mode, then the
         rectangle.
 
+        ``region`` (with ``mode`` only) picks what of the panel the write may change. ``"auto"``
+        is the rectangle around what changed, as above. ``(x, y, w, h)``, in frame pixels (the
+        panel's own orientation, after any rotation), changes only that area: the rest of the
+        image is ignored and the panel keeps the frame in ``state`` there. The write itself is
+        the rectangle around what changed inside the area, widened to the mode's
+        ``rect_align``, or the whole frame where no rectangle can be sent. Without a frame in
+        ``state`` (none drawn yet, a multi-pass mode, older firmware) the whole image is
+        drawn. ``None`` never sends a rectangle.
+
         Returns:
             The panel temperature the device reported for a mode upload (``None`` when unknown),
             or ``None`` without ``mode``.
 
         Raises:
-            ValueError: See ``drive_mode``; raised before any I/O.
+            ValueError: See ``drive_mode``; ``region`` without ``mode``, outside the panel, or
+                on a display whose frame layout is not linear. Raised before any I/O.
             PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
                 before any I/O.
             DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
         """
         legacy = self._device.legacy
+        if mode is None and region != "auto":
+            raise ValueError("region applies to a drive mode write; name the mode")
         if mode is None:
             await legacy.upload_image(
                 image,
@@ -256,7 +278,8 @@ class DisplayView:
             return None
         drive_mode = self.drive_mode(mode)
         config = self._device.config.cached
-        assert config is not None
+        assert config is not None and config.displays
+        area = region_rect(region, config.displays[0]) if isinstance(region, tuple) else None
 
         def encode() -> bytes:
             frames, _ = prepare_multipass(
@@ -275,7 +298,14 @@ class DisplayView:
 
         frames = await asyncio.to_thread(encode)
         return await self._write_mode(
-            drive_mode, frames, state, refresh=refresh_mode, compress=compress, progress_callback=progress_callback
+            drive_mode,
+            frames,
+            state,
+            refresh=refresh_mode,
+            compress=compress,
+            progress_callback=progress_callback,
+            region=area,
+            rects=region is not None,
         )
 
     async def _write_mode(  # pylint: disable=too-many-arguments,too-many-locals
@@ -287,8 +317,13 @@ class DisplayView:
         refresh: RefreshMode,
         compress: bool,
         progress_callback: Callable[[int, int], None] | None,
+        region: Rect | None = None,
+        rects: bool = True,
     ) -> int | None:
-        """Send encoded ``frames`` in ``mode``: a rectangle or only the changed pixels when ``state`` allows."""
+        """Send encoded ``frames`` in ``mode``: a rectangle or only the changed pixels when ``state`` allows.
+
+        ``region`` limits the change to that area of the panel; ``rects=False`` never sends a rectangle.
+        """
         legacy = self._device.legacy
         config = self._device.config.cached
         assert config is not None and config.displays
@@ -309,7 +344,9 @@ class DisplayView:
             state.last_image if keeps_frame and state is not None and state.etag and state.frame_key == key else None
         )
         claim = state.etag if prior is not None and state is not None else None
-        rect = await asyncio.to_thread(plan_rect, mode, display, frames, prior) if prior is not None else None
+        if region is not None and prior is not None:
+            frames = paste_region(mode, display, frames, prior, region)
+        rect = await asyncio.to_thread(plan_rect, mode, display, frames, prior) if prior is not None and rects else None
         held = (
             rect is None
             and prior is not None

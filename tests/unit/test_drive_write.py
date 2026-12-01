@@ -18,7 +18,7 @@ import opendisplay
 from opendisplay import OpenDisplayDevice
 from opendisplay.device.drive_write import drive_frame_key
 from opendisplay.device.imaging import prepare_multipass
-from opendisplay.encoding.rect import Rect
+from opendisplay.encoding.rect import Rect, crop_rect, paste_rect
 from opendisplay.exceptions import (
     DriveEtagMismatchError,
     DriveModeSubstitutedError,
@@ -587,20 +587,18 @@ BOX = Rect(40, 80, 80, 120)  # _plain's box, x and w on 8-pixel steps
 
 
 def _crop(frame: bytes) -> bytes:
-    from opendisplay.encoding.rect import crop_rect
-
     return crop_rect(frame, BOX, width=184, height=360, bits=2, planes=1)
 
 
-async def _rect_device(fake_transport, mode: str):  # noqa: ANN001, ANN202
+async def _rect_device(fake_transport, mode: str, config: GlobalConfig = RECT):  # noqa: ANN001, ANN202
     """Connected, with a white frame drawn in ``full`` and recorded in the returned state."""
-    dev, fake = await _connected_v5(fake_transport, RECT)
-    white = _frames(_plain(), "full", RECT)
+    dev, fake = await _connected_v5(fake_transport, config)
+    white = _frames(_plain(), "full", config)
     state = opendisplay.PartialState()
     _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(white))
     await dev.display.show(_plain(), mode="full", state=state, dither_mode=opendisplay.DitherMode.NONE)
     fake.written.clear()
-    return dev, fake, state, white, _frames(_plain(box=(0, 0, 0)), mode, RECT)
+    return dev, fake, state, white, _frames(_plain(box=(0, 0, 0)), mode, config)
 
 
 def _rect_start(mode: int, etag: int, rect: Rect = BOX) -> bytes:
@@ -685,3 +683,87 @@ async def test_a_stale_prior_refused_again_on_the_load_write_sends_the_whole_fra
     assert fake.written[1] == build_drive_write_start(6, 0, old_etag=prior)
     assert fake.written[2] == bytes.fromhex("00850500000000")
     assert b"".join(frame[2:] for frame in fake.written[3:-1]) == boxed
+
+
+# ── show(region=...) ─────────────────────────────────────────────────────────
+def _two_boxes() -> Image.Image:
+    """_plain's box, and a second one well outside it."""
+    image = _plain(box=(0, 0, 0))
+    image.paste((0, 0, 0), (136, 0, 184, 40))
+    return image
+
+
+async def test_a_region_changes_only_that_area_of_the_panel(fake_transport) -> None:
+    dev, fake, state, _, boxed = await _rect_device(fake_transport, "area")
+    prior = state.etag
+    _script_transfer(dev, fake, bytes.fromhex("0085030119"), len(_crop(boxed)))
+
+    await dev.display.show(
+        _two_boxes(), mode="area", state=state, region=tuple(BOX), dither_mode=opendisplay.DitherMode.NONE
+    )
+
+    assert fake.written[0] == _rect_start(3, prior)
+    assert _sent(fake) == _crop(boxed)
+    assert state.last_image == boxed  # the second box was never drawn
+
+
+async def test_a_region_inside_the_change_cuts_it_to_the_pixel(fake_transport) -> None:
+    dev, fake, state, white, boxed = await _rect_device(fake_transport, "area")
+    prior = state.etag
+    region = Rect(40, 80, 37, 10)  # not on 8-pixel steps: the write is widened, the change is not
+    shown = paste_rect(white, boxed, region, width=184, height=360, bits=2, planes=1)
+    sent = Rect(40, 80, 40, 10)
+    crop = crop_rect(shown, sent, width=184, height=360, bits=2, planes=1)
+    _script_transfer(dev, fake, bytes.fromhex("0085030119"), len(crop))
+
+    await dev.display.show(
+        _two_boxes(), mode="area", state=state, region=tuple(region), dither_mode=opendisplay.DitherMode.NONE
+    )
+
+    assert fake.written[0] == _rect_start(3, prior, sent)
+    assert _sent(fake) == crop
+    assert state.last_image == shown
+
+
+async def test_no_region_sends_the_whole_frame(fake_transport) -> None:
+    dev, fake, state, _, boxed = await _rect_device(fake_transport, "area")
+    _script_transfer(dev, fake, bytes.fromhex("0085030119"), len(boxed))
+
+    await dev.display.show(
+        _plain(box=(0, 0, 0)), mode="area", state=state, region=None, dither_mode=opendisplay.DitherMode.NONE
+    )
+
+    assert fake.written[0] == bytes.fromhex("00850300000000")
+    assert _sent(fake) == boxed
+    assert state.last_image == boxed
+
+
+@pytest.mark.parametrize("region", [(0, 0, 0, 10), (180, 0, 8, 10), (-1, 0, 8, 8), (0, 0, 184, 361)])
+async def test_a_region_outside_the_panel_is_refused_before_any_io(fake_transport, region) -> None:  # noqa: ANN001
+    dev, fake, state, _, _ = await _rect_device(fake_transport, "area")
+
+    with pytest.raises(ValueError, match="panel"):
+        await dev.display.show(_plain(), mode="area", state=state, region=region)
+
+    assert fake.written == []
+
+
+async def test_a_region_without_a_mode_is_refused(fake_transport) -> None:
+    dev, fake, state, _, _ = await _rect_device(fake_transport, "area")
+
+    with pytest.raises(ValueError, match="mode"):
+        await dev.display.show(_plain(), state=state, region=(0, 0, 8, 8))
+
+    assert fake.written == []
+
+
+async def test_a_region_on_a_display_whose_frame_is_not_linear_is_refused_before_any_io(fake_transport) -> None:
+    mirrored = dataclasses.replace(RECT, displays=[dataclasses.replace(RECT.displays[0], frame_scan=2)])
+    dev, fake, state, white, _ = await _rect_device(fake_transport, "area", mirrored)
+    etag = state.etag
+
+    with pytest.raises(ValueError, match="linear"):
+        await dev.display.show(_plain(box=(0, 0, 0)), mode="area", state=state, region=tuple(BOX))
+
+    assert fake.written == []
+    assert state.last_image == white and state.etag == etag  # the panel still shows it

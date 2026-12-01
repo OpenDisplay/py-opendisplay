@@ -110,6 +110,15 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
 - A mode that draws on a rectangle (`ext.takes_rect`: the tail declares AREA or FAST) sends
   only the smallest rectangle around what changed, widened to the mode's `rect_align`. The
   reTerminal E1003's built-in controller modes (`gc16`, `du`, ...) are such modes.
+- `region=(x, y, w, h)` changes only that area of the panel, in frame pixels (the panel's own
+  orientation). The rest of the image is ignored and the panel keeps the frame in `state`
+  there, so `state` still matches the glass afterwards. `region=None` never sends a rectangle;
+  the default `"auto"` is the rectangle around what changed. A region needs a linear frame
+  layout and raises `ValueError` before any I/O otherwise.
+
+  ```python
+  await dev.display.show(clock, mode="du", state=state, region=(0, 0, 200, 64))
+  ```
 - A mode with hold codes (`ext.hold_mask`) sends the pixels that did not change as hold codes,
   so only the changed pixels are driven.
 - Both compare against the frame the previous single-pass mode write left in `state`; without
