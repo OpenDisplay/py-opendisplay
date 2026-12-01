@@ -55,10 +55,15 @@ def end_timeout(passes: int) -> float:
     return max(_MIN_ACK_S, passes * _PASS_REFRESH_S)
 
 
-def drive_frame_key(display: DisplayConfig) -> str:
+def mode_scheme(mode: DisplayMode, display: DisplayConfig) -> int:
+    """The scheme ``mode``'s frames are packed at: its own, or the display's when it inherits (0xFF)."""
+    return display.color_scheme if mode.color_scheme == COLOR_SCHEME_INHERIT else mode.color_scheme
+
+
+def drive_frame_key(display: DisplayConfig, scheme: int) -> str:
     """The encoding of a single-pass drive-mode frame on ``display`` (``PartialState.frame_key``).
 
-    Every single-pass mode packs its frame as the display's scheme, so two such frames compare
+    A single-pass mode packs its frame at ``scheme`` (``mode_scheme``), so two such frames compare
     code for code exactly when scheme, size and frame layout are the same.
     """
     layout = display.frame_layout
@@ -71,7 +76,7 @@ def drive_frame_key(display: DisplayConfig) -> str:
         layout.pixel_pack,
         layout.row_order,
     )
-    return f"drive:{display.color_scheme}:{display.pixel_width}x{display.pixel_height}:" + ".".join(map(str, fields))
+    return f"drive:{scheme}:{display.pixel_width}x{display.pixel_height}:" + ".".join(map(str, fields))
 
 
 class RectWrite(NamedTuple):
@@ -94,8 +99,9 @@ def plan_rect(mode: DisplayMode, display: DisplayConfig, frames: bytes, prior: b
         return None
     if not dataclasses.replace(display.frame_layout, plane_invert=0).is_default:
         return None
-    bits = SCHEME_BITS.get(display.color_scheme)
-    planes = SCHEME_PLANES.get(display.color_scheme, 1)
+    scheme = mode_scheme(mode, display)
+    bits = SCHEME_BITS.get(scheme)
+    planes = SCHEME_PLANES.get(scheme, 1)
     old_plane = DriveModeFlags.FAST in ext.flags and bool(mode.sequence)
     if bits is None or (old_plane and planes != 1):
         return None

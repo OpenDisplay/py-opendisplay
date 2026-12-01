@@ -475,7 +475,13 @@ async def test_a_refused_claim_sends_the_whole_frame_without_one(fake_transport)
     dev, fake = await _connected_v5(fake_transport)
     boxed = _frames(_plain(box=(0, 0, 0)), "partial_bw")
     state = opendisplay.PartialState()
-    state.commit(0x11223344, _frames(_plain(), "full"), 184, 360, frame_key=drive_frame_key(HOLD.displays[0]))
+    state.commit(
+        0x11223344,
+        _frames(_plain(), "full"),
+        184,
+        360,
+        frame_key=drive_frame_key(HOLD.displays[0], HOLD.displays[0].color_scheme),
+    )
     fake._responses.append(bytes([0xFF, 0x85, 0x09, 0x02]))  # noqa: SLF001
     _script_transfer(dev, fake, bytes.fromhex("0085020119"), len(boxed))
 
