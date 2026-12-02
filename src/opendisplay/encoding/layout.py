@@ -141,6 +141,8 @@ def resolve_layout(  # pylint: disable=too-many-branches
     if row_order == RowOrder.INTERLEAVE:
         if bits != 2:
             raise FrameLayoutError(f"row_order INTERLEAVE is for 2-bit codes, not {bits}-bit")
+        if layout.pixel_pack == PixelPack.NIBBLE:
+            raise FrameLayoutError("row_order INTERLEAVE cannot be combined with pixel_pack NIBBLE")
         if height % 2:
             raise FrameLayoutError(f"row_order INTERLEAVE needs an even height, not {height}")
         if scan & FrameScan.COLUMN_MAJOR:
@@ -151,34 +153,49 @@ def resolve_layout(  # pylint: disable=too-many-branches
             raise FrameLayoutError("part_width and part_stride must be 0 when frame_split is NONE")
         parts, part_width, part_stride = 1, width, 0
     else:
-        if planes != 1:
-            raise FrameLayoutError(f"frame_split HALVES is for one-plane schemes; this scheme sends {planes} planes")
         parts = 2
-        part_width = layout.part_width or width // 2
-        part_stride = layout.part_stride or part_width
-        if part_width <= 0:
-            raise FrameLayoutError(f"part_width resolves to {part_width} on a {width}-column panel")
-        if part_width * cell_bits % 8:
-            raise FrameLayoutError(
-                f"part_width {part_width} at {cell_bits} bits per pixel does not end on a byte boundary"
-            )
-        if part_stride * bits % 8:
-            raise FrameLayoutError(
-                f"part_stride {part_stride} at {bits} bits per pixel does not start on a byte boundary"
-            )
-    if row_order == RowOrder.INTERLEAVE:
-        stream_rows, stream_cells = height // 2, 2 * part_width
-    else:
-        stream_rows, stream_cells = height, part_width
-    row_bytes = -(-stream_cells * cell_bits // 8)
+        part_width, part_stride = _halves(layout, bits, cell_bits, width, planes)
+    # Rules that keep every row of every part on whole bytes, so the frame is the size the
+    # firmware computes (opendisplay_protocol.h § 11.5; od_color_frame_layout refuses the rest).
+    if row_order == RowOrder.INTERLEAVE and part_width * 2 % 8:
+        raise FrameLayoutError(f"row_order INTERLEAVE needs a part_width that is a multiple of 4, not {part_width}")
+    if scan & FrameScan.COLUMN_MAJOR and part_width * cell_bits % 8:
+        raise FrameLayoutError(
+            f"frame_scan COLUMN_MAJOR needs a part_width that ends on a byte at {cell_bits} bits per pixel, "
+            f"not {part_width}"
+        )
+    # § 11.5 FRAME SIZE: COLUMN_MAJOR and the row orders change the order, not the size.
+    row_bytes = -(-part_width * cell_bits // 8)
     return FrameGeometry(
         parts=parts,
         part_width=part_width,
         part_stride=part_stride,
         cell_bits=cell_bits,
         height=height,
-        bytes_per_part=row_bytes * stream_rows,
+        bytes_per_part=row_bytes * height,
     )
+
+
+def _halves(layout: FrameLayout, bits: int, cell_bits: int, width: int, planes: int) -> tuple[int, int]:
+    """``part_width`` and ``part_stride`` of a ``FrameSplit.HALVES`` layout, checked.
+
+    The stride is checked at the scheme's ``bits``, not ``cell_bits``: it indexes the drawn row,
+    whose codes are the scheme's width even with NIBBLE, and the firmware checks it that way. That
+    is stricter than § 11.5's ``part_stride x cell_bits % 8`` and implies it.
+    """
+    if planes != 1:
+        raise FrameLayoutError(f"frame_split HALVES is for one-plane schemes; this scheme sends {planes} planes")
+    part_width = layout.part_width or width // 2
+    part_stride = layout.part_stride or part_width
+    if part_width <= 0:
+        raise FrameLayoutError(f"part_width resolves to {part_width} on a {width}-column panel")
+    if part_stride >= width:
+        raise FrameLayoutError(f"part_stride {part_stride} puts part 1 past the edge of a panel {width} columns wide")
+    if part_width * cell_bits % 8:
+        raise FrameLayoutError(f"part_width {part_width} at {cell_bits} bits per pixel does not end on a byte boundary")
+    if part_stride * bits % 8:
+        raise FrameLayoutError(f"part_stride {part_stride} at {bits} bits per pixel does not start on a byte boundary")
+    return part_width, part_stride
 
 
 def _fold_order(height: int) -> np.ndarray:
