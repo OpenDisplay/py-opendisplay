@@ -278,6 +278,14 @@ class ConfigClearError(ProtocolError):
         super().__init__(message)
 
 
+class NotPermittedError(OpenDisplayError):
+    """The display's firmware does not allow this (opendisplay_protocol.h § 11.7); nothing was sent.
+
+    A third-party display takes plain config packets only, and no presets, drive data or
+    OpenDisplay firmware; a read-only OpenDisplay config takes no presets either.
+    """
+
+
 class ConfigReadOnlyError(ProtocolError):
     """The display's config cannot be written: ``[FF][41|42][02][00]`` (protocol 2.9, OD_ERR_CONFIG_READ_ONLY).
 

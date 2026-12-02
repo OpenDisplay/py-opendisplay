@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Final
 
-from .config import DisplayConfig, GlobalConfig
+from .config import FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY, DisplayConfig, GlobalConfig
 from .enums import ColorScheme, ICType
 from .firmware import FirmwareVersion
 from .ident import DeviceIdent, FirmwareTarget
 from .panel_drive import COLOR_SCHEME_INHERIT, NATIVE_LOAD_STATE
+from .permissions import OPEN, Permissions, flags_apply, permissions_for
 
 DEFAULT_MAX_CONFIG: Final = 4096  # config size limit assumed when the identity does not state one
 PARTIAL_MODE_NAME: Final = "partial"  # reserved mode name that enables partial updates on 3.0
@@ -98,6 +99,14 @@ class DeviceProfile:  # pylint: disable=too-many-instance-attributes
             per ``mode_index`` wins. A built-in controller's load-state modes are left out: no
             caller names one, ``show()`` sends one itself when the controller asks.
         code_map: Logical colour index to panel code, from display 0's first 0xB1 packet.
+        third_party: The display runs third-party firmware (READ_IDENT ``fw_target`` 0x80): its
+            vendor is the config's ``manufacturer_id`` and its version 0x0043, which says nothing
+            about the protocol (opendisplay_protocol.h § 11.7).
+        config_read_only: The stored config's ``firmware_flags`` say it cannot be written.
+        copied_third_party_flag: OpenDisplay firmware whose config carries a THIRD_PARTY flag, copied
+            from a third-party display. It is ignored, and a config write clears it.
+        permissions: What may be offered for this display (§ 11.7): config writes, presets,
+            firmware updates, factory reset.
     """
 
     generation: Generation
@@ -117,6 +126,10 @@ class DeviceProfile:  # pylint: disable=too-many-instance-attributes
     supports_compression: bool
     drive_modes: tuple[ProfileMode, ...]
     code_map: tuple[int, int, int, int] | None
+    third_party: bool = False
+    config_read_only: bool = False
+    copied_third_party_flag: bool = False
+    permissions: Permissions = OPEN
 
     @property
     def drive_mode_names(self) -> tuple[str, ...]:
@@ -238,6 +251,8 @@ def build_profile(
     drive_modes = _drive_modes(config, display)
     target = _target(config, ident)
     needs_migration = _needs_migration(generation, config, ident)
+    third_party = ident is not None and ident.third_party
+    flags = config.manufacturer.firmware_flags if config is not None and flags_apply(firmware, ident) else 0
     return DeviceProfile(
         generation=generation,
         firmware=firmware,
@@ -258,4 +273,8 @@ def build_profile(
         ),
         drive_modes=drive_modes,
         code_map=code_map,
+        third_party=third_party,
+        config_read_only=bool(flags & FW_FLAG_CONFIG_READ_ONLY),
+        copied_third_party_flag=not third_party and bool(flags & FW_FLAG_THIRD_PARTY),
+        permissions=permissions_for(firmware, config, ident),
     )

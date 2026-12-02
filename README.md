@@ -515,6 +515,39 @@ async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
 `import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
 JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
 
+### Third-party displays and read-only configs
+
+The OpenDisplay standard (protocol 2.9 § 11.7) lets other vendors' firmware implement the
+protocol. Such a display answers READ_IDENT with `fw_target` 0x80; its vendor is the config's
+`manufacturer_id` and its version is what 0x0043 reports, which says nothing about OpenDisplay
+firmware, so the library derives no behaviour from it. Byte 16 of packet 0x02,
+`ManufacturerData.firmware_flags`, carries THIRD_PARTY (bit 0) and CONFIG_READ_ONLY (bit 1).
+
+`dev.profile` says who runs the display (`third_party`, `config_read_only`) and what may be
+offered for it (`permissions`):
+
+| display                         | config write              | presets / drive | firmware update | factory reset |
+|---------------------------------|---------------------------|-----------------|-----------------|---------------|
+| third-party, read-only          | no                        | no              | no              | no            |
+| third-party                     | plain packets, a warning  | no              | no              | no            |
+| OpenDisplay firmware, read-only | no                        | no              | yes             | yes (unlocks) |
+| OpenDisplay firmware            | yes                       | yes             | yes             | yes           |
+
+`dev.config.write()` refuses a read-only config with `ConfigReadOnlyError` and, on a third-party
+display, a config with presets or drive packets with `NotPermittedError`, before anything is sent.
+`dev.config.plan_migration()` raises `NotPermittedError` where presets are not offered, and
+`firmware.update()` refuses a third-party display with `UpdateRefusedError`. Home Assistant and
+other clients read `profile.permissions` to hide what does not apply, such as the update entity.
+
+`fw_target` decides, not byte 16: on OpenDisplay firmware a THIRD_PARTY bit is a config copied from
+a third-party display (`profile.copied_third_party_flag`, shown by `opendisplay info`), and a
+config write clears it, since OpenDisplay firmware from protocol 2.9 refuses such a config. A
+third-party display reports its flags itself, so byte 16 is written back as read. Setting
+CONFIG_READ_ONLY on OpenDisplay firmware locks the config until a factory reset (five quick power
+cycles) or a reflash; the write warns about it. Firmware 2.x does not know byte 16 and ignores it.
+JSON exports carry `firmware_flags`; JSON from the Config Builder, which has no such field, reads it
+as 0.
+
 ### Moving to firmware 3.0
 
 Firmware 3.0 drives the panel from data in the device's config. A device updated from 2.x needs that

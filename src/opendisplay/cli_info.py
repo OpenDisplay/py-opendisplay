@@ -339,9 +339,26 @@ def _yes_no(value: Any) -> str:
     return "yes" if value else "no"
 
 
+def _firmware_flags(ctx: _InfoContext) -> list[str] | None:
+    """Third-party firmware and a read-only config (opendisplay_protocol.h § 11.7); None when neither."""
+    if ctx.config is None:
+        return None
+    profile = build_profile(ctx.fw, ctx.config, ctx.ident)
+    notes = []
+    if profile.third_party:
+        notes.append(f"third-party (vendor: {ctx.config.manufacturer.manufacturer_name or 'unregistered'})")
+    if profile.copied_third_party_flag:
+        notes.append("THIRD_PARTY flag copied from another display (ignored; a config write clears it)")
+    if profile.config_read_only:
+        notes.append("config read-only")
+    return notes or None
+
+
 def _fw_target_label(ctx: _InfoContext) -> str | None:
     if ctx.ident is None:
         return None
+    if ctx.ident.third_party:
+        return "third-party (0x80)"
     target = ctx.ident.fw_target
     return target.name if isinstance(target, FirmwareTarget) else f"unknown (0x{target:02x})"
 
@@ -452,6 +469,7 @@ _INFO_SECTIONS: tuple[_Section, ...] = (
             _Field("Board", "board_type", _board_label),
             _Field("", "manufacturer", lambda c: _config_attr(c, "manufacturer", "manufacturer_name")),
             _Field("", "board_revision", lambda c: _config_attr(c, "manufacturer", "board_revision")),
+            _Field("Firmware", "firmware_flags", _firmware_flags, ", ".join),
         ),
     ),
     _Section(

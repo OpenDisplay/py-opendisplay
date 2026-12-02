@@ -22,7 +22,8 @@ def test_manufacturer_data_roundtrip_preserves_simple_config() -> None:
         manufacturer_id=0x2446,
         board_type=1,
         board_revision=2,
-        reserved=b"\xaa" * 6,
+        reserved=b"\xaa" * 5,
+        firmware_flags=0x03,
         simple_config_driver_index=5,
         simple_config_display_index=6,
         simple_config_power_index=7,
@@ -33,7 +34,8 @@ def test_manufacturer_data_roundtrip_preserves_simple_config() -> None:
     assert parsed.simple_config_display_index == 6
     assert parsed.simple_config_power_index == 7
     assert parsed.simple_config_configured_at == 123456
-    assert parsed.reserved == b"\xaa" * 6
+    assert parsed.reserved == b"\xaa" * 5
+    assert parsed.firmware_flags == 0x03  # byte 16 survives a read-modify-write (structs 2.15)
 
 
 # ── M5: public SIZE constants match the firmware structs ──────────────────────

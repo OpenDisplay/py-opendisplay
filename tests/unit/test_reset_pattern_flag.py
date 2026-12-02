@@ -56,6 +56,7 @@ def _view(state: SecState | None, written: list[GlobalConfig]) -> ConfigView:
         security=SimpleNamespace(status=status),
         legacy=SimpleNamespace(write_config=write_config),
         refresh=refresh,
+        profile=SimpleNamespace(firmware={"major": 3, "minor": 3, "patch": 0, "sha": ""}, ident=None),
     )
     return ConfigView(device)
 

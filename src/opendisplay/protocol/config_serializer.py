@@ -127,7 +127,8 @@ def serialize_manufacturer_data(config: ManufacturerData) -> bytes:
     - simple_config_display_index: uint16
     - simple_config_power_index: uint16
     - simple_config_configured_at: uint48 (6 bytes LE)
-    - reserved: 6 bytes
+    - firmware_flags: uint8 (byte 16, structs 2.15)
+    - reserved: 5 bytes
 
     Args:
         config: ManufacturerData instance
@@ -148,9 +149,8 @@ def serialize_manufacturer_data(config: ManufacturerData) -> bytes:
     # 48-bit little-endian timestamp
     data += config.simple_config_configured_at.to_bytes(6, byteorder="little")
 
-    # Pad with reserved bytes to 22 total
-    reserved = config.reserved if config.reserved else b"\x00" * 6
-    return data + reserved[:6].ljust(6, b"\x00")
+    # firmware_flags, then the reserved bytes, to 22 total
+    return data + bytes([config.firmware_flags & 0xFF]) + config.reserved[:5].ljust(5, b"\x00")
 
 
 def serialize_power_option(config: PowerOption) -> bytes:

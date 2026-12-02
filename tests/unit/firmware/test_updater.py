@@ -14,6 +14,7 @@ from opendisplay.exceptions import BLEConnectionError, OTAError
 from opendisplay.firmware import UpdateOutcome, UpdateRefusedError, smp, update, updater
 from opendisplay.models.enums import ICType
 from opendisplay.models.ident import FirmwareTarget
+from opendisplay.models.permissions import OPEN
 from opendisplay.sec2.wire import SecState
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
@@ -79,7 +80,7 @@ class _Device:
     ) -> None:
         self.calls: list[str] = []
         self.legacy = _Legacy(self.calls)
-        self.profile = SimpleNamespace(target=target, firmware=_fw(version))
+        self.profile = SimpleNamespace(target=target, firmware=_fw(version), permissions=OPEN)
         self.security = SimpleNamespace(status=SimpleNamespace(state=state, claim_mode=claim_mode))
         self.config = _Config(self.calls, SimpleNamespace(system=SimpleNamespace(ic_type=ic_type), displays=[]))
         self._versions_after = list(versions_after or [])
@@ -91,7 +92,9 @@ class _Device:
         if self._reconnect_fails:
             raise BLEConnectionError("not found")
         if self._versions_after:
-            self.profile = SimpleNamespace(target=self.profile.target, firmware=_fw(self._versions_after.pop(0)))
+            self.profile = SimpleNamespace(
+                target=self.profile.target, firmware=_fw(self._versions_after.pop(0)), permissions=OPEN
+            )
         self.connected = True
         return self
 
