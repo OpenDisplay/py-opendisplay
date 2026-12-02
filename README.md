@@ -533,7 +533,20 @@ folded from both ends, column-major, mirrored, LSB-first or one pixel per nibble
 `frame_scan`, `part_width`, `part_stride`, `plane_invert`, `pixel_pack` and `row_order`. The
 device forwards uploaded bytes unchanged, so the library lays every frame out in that order
 before sending it (`opendisplay.encoding.layout`). All zero is the plain row-major frame every
-other panel uses. An undefined value is refused with `FrameLayoutError` before dithering.
+other panel uses. An undefined value, or a combination the OpenDisplay standard does not allow
+(protocol 2.9 § 11.5), is refused with `FrameLayoutError` before dithering, because the display
+would refuse it at START anyway:
+
+- `pixel_pack` NIBBLE only for 2-bit schemes;
+- `row_order` INTERLEAVE only with 2-bit codes, an even height, no COLUMN_MAJOR, no NIBBLE, and a
+  part width that is a multiple of 4;
+- `frame_split` HALVES only for one-plane schemes, with byte-aligned parts and a `part_stride`
+  smaller than the panel width;
+- `frame_scan` COLUMN_MAJOR only when a part's row ends on a byte;
+- `plane_invert` bit 1 only for two-plane schemes; `part_width` and `part_stride` 0 without HALVES.
+
+The packer is checked byte for byte against Firmware_Unified's own layout code on odd panel
+widths (`tests/fixtures/frame_layout_firmware`).
 
 Colour scheme 8 (`BWGBRY_SPLIT`, the dual-controller Spectra 6 panels such as the EE02 and the
 reTerminal E1004) is BWGBRY with `frame_split` HALVES, the same frame. Firmware 2.x and

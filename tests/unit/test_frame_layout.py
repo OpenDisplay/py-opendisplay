@@ -217,6 +217,9 @@ def test_column_major_with_fold() -> None:
         ({"pixel_pack": 1}, ColorScheme.BWGBRY, "NIBBLE is for 2-bit"),
         ({"part_width": 8}, ColorScheme.MONO, "frame_split is NONE"),
         ({"plane_invert": 2}, ColorScheme.MONO, "plane 1"),
+        ({"row_order": 2, "pixel_pack": 1}, ColorScheme.BWRY, "INTERLEAVE cannot be combined with pixel_pack NIBBLE"),
+        ({"frame_split": 1, "part_width": 8, "part_stride": 792}, ColorScheme.MONO, "part_stride 792 .* 792 columns"),
+        ({"frame_split": 1, "part_stride": 800}, ColorScheme.BWRY, "part_stride 800 .* 792 columns"),
     ],
 )
 def test_refused_layouts(fields: dict[str, Any], scheme: ColorScheme, match: str) -> None:
@@ -227,6 +230,36 @@ def test_refused_layouts(fields: dict[str, Any], scheme: ColorScheme, match: str
 def test_interleave_needs_an_even_height() -> None:
     with pytest.raises(FrameLayoutError, match="even height"):
         resolve_layout(FrameLayout(row_order=2), 2, 8, 3)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 5, 6, 7, 10, 122])
+def test_interleave_needs_a_part_width_of_whole_bytes_per_row(width: int) -> None:
+    # § 11.5: part_width x 2 % 8 == 0. Firmware sizes each row of a pair on its own; packing the
+    # pair as one stream would size the frame differently whenever the width is not a multiple of 4.
+    with pytest.raises(FrameLayoutError, match=f"INTERLEAVE needs a part_width that is a multiple of 4, not {width}"):
+        resolve_layout(FrameLayout(row_order=RowOrder.INTERLEAVE), 2, width, 2)
+
+
+@pytest.mark.parametrize(("bits", "width"), [(1, 13), (1, 4), (2, 3), (2, 250), (4, 5)])
+def test_column_major_needs_whole_bytes_per_row(bits: int, width: int) -> None:
+    # § 11.5: part_width x cell_bits % 8 == 0; the firmware refuses rather than padding the column.
+    with pytest.raises(FrameLayoutError, match=f"COLUMN_MAJOR needs .* not {width}"):
+        resolve_layout(FrameLayout(frame_scan=FrameScan.COLUMN_MAJOR), bits, width, 4)
+
+
+def test_column_major_with_nibble_counts_the_cell_bits() -> None:
+    # 2-bit codes in 4-bit cells: 6 columns make 3 bytes, though 6 x 2 bits would not.
+    geometry = resolve_layout(FrameLayout(frame_scan=FrameScan.COLUMN_MAJOR, pixel_pack=1), 2, 6, 4)
+    assert geometry.bytes_per_part == 12
+
+
+def test_halves_stride_alignment_counts_the_scheme_bits() -> None:
+    # The stride indexes the drawn row, whose codes are the scheme's width even with NIBBLE, so the
+    # firmware (od_color_frame_layout) checks it at the scheme's bits: a stride of 6 at 2 bits is
+    # refused, though 6 x 4 cell bits would end on a byte.
+    layout = FrameLayout(frame_split=1, pixel_pack=1, part_width=6, part_stride=6)
+    with pytest.raises(FrameLayoutError, match="part_stride 6 at 2 bits"):
+        resolve_layout(layout, 2, 12, 2)
 
 
 def test_scheme_8_is_measured_as_bwgbry_halves() -> None:
