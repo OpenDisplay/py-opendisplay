@@ -357,6 +357,7 @@ class DisplayPanel:
     _HEAD: ClassVar[struct.Struct] = struct.Struct("<BBBHH4sBB")
     _FLAG_BUSY_USABLE: ClassVar[int] = 0x01
     _FLAG_LUT_SUPPORTED: ClassVar[int] = 0x02
+    _FLAG_GRAY4_MAP: ClassVar[int] = 0x04  # OD_PANEL_FLAG_GRAY4_MAP (structs 2.15)
 
     @property
     def busy_usable(self) -> bool:
@@ -367,6 +368,14 @@ class DisplayPanel:
     def lut_supported(self) -> bool:
         """Whether the panel honours a custom waveform."""
         return bool(self.flags & self._FLAG_LUT_SUPPORTED)
+
+    @property
+    def gray4_map(self) -> bool:
+        """Whether ``code_map`` also maps GRAY4 levels (0 black .. 3 white) to codes (structs 2.15).
+
+        Clear on every 0xB1 written before 2.15, which holds the BWRY default 00 01 02 03 there.
+        """
+        return bool(self.flags & self._FLAG_GRAY4_MAP)
 
     @classmethod
     def from_body(cls, body: bytes) -> Self:

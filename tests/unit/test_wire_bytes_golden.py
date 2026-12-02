@@ -46,8 +46,10 @@ GOLDEN_6X = [
     ("BWRY", None, DitherMode.BURKES, "77c40254e9a2"),
     ("BWRY", 55, DitherMode.NONE, "77c40254e9a2"),
     ("BWRY", 55, DitherMode.BURKES, "77c40254e9a2"),
-    ("BWRY", 29, DitherMode.NONE, "a56766623b51"),
-    ("BWRY", 29, DitherMode.BURKES, "a56766623b51"),
+    # 0x001D (29) no longer swaps yellow and red: identity, as every BWRY panel without a code_map
+    # (§ 11.6; on 6.x it was a56766623b51, the swap glass later showed to be wrong).
+    ("BWRY", 29, DitherMode.NONE, "77c40254e9a2"),
+    ("BWRY", 29, DitherMode.BURKES, "77c40254e9a2"),
     ("BWGBRY", None, DitherMode.NONE, "45220dfe49d5"),
     ("BWGBRY", None, DitherMode.BURKES, "45220dfe49d5"),
     ("BWGBRY", 35, DitherMode.NONE, "45220dfe49d5"),
