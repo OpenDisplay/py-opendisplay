@@ -20,9 +20,10 @@ from .config import DisplayConfig, GlobalConfig
 from .enums import ColorScheme, FrameSplit
 from .firmware import FirmwareVersion
 from .frame_layout import FrameLayout
+from .ident import DeviceIdent
 from .panel_drive import PACKET_TYPE_DISPLAY_MODE, LengthPrefixedPacket
 
-__all__ = ["FRAME_LAYOUT_FIRMWARE", "config_for_firmware", "knows_frame_layout"]
+__all__ = ["FRAME_LAYOUT_FIRMWARE", "config_for_firmware", "honours_frame_layout", "knows_frame_layout"]
 
 FRAME_LAYOUT_FIRMWARE: Final = (3, 2)  # Firmware_Unified 3.2.0 reads the 0x20 frame layout
 _HALVES: Final = FrameLayout(frame_split=FrameSplit.HALVES)
@@ -32,6 +33,20 @@ _MODE_SCHEME_OFFSET: Final = 14  # display_mode body: instance, index, name[12],
 def knows_frame_layout(firmware: FirmwareVersion) -> bool:
     """The firmware reads the 0x20 frame layout and refuses colour scheme 8 (3.2 on)."""
     return (firmware["major"], firmware["minor"]) >= FRAME_LAYOUT_FIRMWARE
+
+
+def honours_frame_layout(firmware: FirmwareVersion | None, ident: DeviceIdent | None) -> bool:
+    """Whether the display applies a frame layout that reorders pixels (opendisplay_protocol.h § 11.3).
+
+    It does when it reports the standard (READ_IDENT ``proto_minor`` >= 9), or runs OpenDisplay
+    firmware (``fw_target`` 0x01-0x06) whose 0x0043 reports 3.2 or later. Anything else, a display
+    that did not answer READ_IDENT included, does not, and a client refuses to send it such a frame.
+    """
+    if ident is None:
+        return False
+    if ident.conforms:
+        return True
+    return ident.opendisplay_firmware and firmware is not None and knows_frame_layout(firmware)
 
 
 def _with_layout(display: DisplayConfig, scheme: int, layout: FrameLayout) -> DisplayConfig:
@@ -69,14 +84,19 @@ def _mode_for(packet: LengthPrefixedPacket, schemes: dict[int, tuple[int, int]])
     return dataclasses.replace(packet, body=patched)
 
 
-def config_for_firmware(config: GlobalConfig, firmware: FirmwareVersion) -> GlobalConfig:
+def config_for_firmware(
+    config: GlobalConfig, firmware: FirmwareVersion, ident: DeviceIdent | None = None
+) -> GlobalConfig:
     """``config`` in the form ``firmware`` takes; ``config`` itself when nothing changes.
 
     On 3.2 and later scheme 8 becomes scheme 4 + HALVES; before 3.2, scheme 4 + HALVES becomes
     scheme 8. The display's drive modes that name the old scheme follow it. Any other display,
     layout or packet is left as it is.
+
+    A third-party display (``ident.third_party``) is never given scheme 8, which the standard
+    retires, whatever its 0x0043 version says: that version is its own (§ 11.2(4)).
     """
-    aware = knows_frame_layout(firmware)
+    aware = (ident is not None and ident.third_party) or knows_frame_layout(firmware)
     displays = [_display_for(d, aware) for d in config.displays]
     if all(new is old for new, old in zip(displays, config.displays, strict=True)):
         return config

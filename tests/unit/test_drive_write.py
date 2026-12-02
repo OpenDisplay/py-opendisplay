@@ -44,8 +44,8 @@ ACK_DATA, ACK_END, REFRESHED = b"\x00\x71", b"\x00\x72", b"\x00\x73"
 SEC_UNCLAIMED = bytes.fromhex("005402000000000000441bf6c96440100e0100")
 
 
-def _version(major: int = 3) -> bytes:
-    return b"\x00\x43" + bytes([major, 0, 40]) + b"0" * 40 + b"\x02"
+def _version(major: int = 3, minor: int = 0) -> bytes:
+    return b"\x00\x43" + bytes([major, minor, 40]) + b"0" * 40 + b"\x02"
 
 
 def _config_reply(config: GlobalConfig) -> bytes:
@@ -403,7 +403,8 @@ HOLD = _with_hold_mode()
 
 
 async def _connected_v5(fake_transport, config: GlobalConfig = HOLD):  # noqa: ANN001, ANN202
-    fake = fake_transport([_version(), IDENT_V5, SEC_UNCLAIMED, _config_reply(config)])
+    # Firmware 3.2: drive-write etags (protocol minor 5) and the frame layout came with it.
+    fake = fake_transport([_version(3, 2), IDENT_V5, SEC_UNCLAIMED, _config_reply(config)])
     dev = opendisplay.connect(transport=fake)
     await dev.__aenter__()
     fake.written.clear()

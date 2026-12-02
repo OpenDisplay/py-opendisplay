@@ -20,6 +20,7 @@ from ..encoding import (
 )
 from ..exceptions import (
     AuthenticationError,
+    FrameLayoutError,
     IntegrityCheckError,
     InvalidResponseError,
     OpenDisplayTimeoutError,
@@ -36,7 +37,9 @@ from ..models.enums import (
     RefreshMode,
 )
 from ..models.firmware import FirmwareVersion
-from ..models.firmware_form import config_for_firmware
+from ..models.firmware_form import config_for_firmware, honours_frame_layout
+from ..models.frame_layout import FrameLayout
+from ..models.ident import DeviceIdent
 from ..partial import (
     PARTIAL_FLAG_COMPRESSED,
     PartialRegion,
@@ -120,6 +123,10 @@ class UploadTarget:
     """The device address, for log lines."""
     firmware: FirmwareVersion | None = None
     """``None`` when the firmware version was not read."""
+    ident: DeviceIdent | None = None
+    """The READ_IDENT answer; ``None`` when it was not asked or not answered."""
+    frame_layout: FrameLayout | None = None
+    """The layout frames are packed in (display 0's); ``None`` when the capabilities are not known."""
 
 
 class UploadTimeouts(Protocol):  # pylint: disable=too-few-public-methods
@@ -277,12 +284,45 @@ class Uploader:
         target = self._target()
         if target.firmware is None or target.config is None:
             return
-        if config_for_firmware(target.config, target.firmware) is not target.config:
+        if config_for_firmware(target.config, target.firmware, target.ident) is not target.config:
             raise ProtocolError(
                 "The display's config is stored in a form this firmware cannot draw (colour scheme 8 and "
                 "firmware 3.2 or later, or scheme 4 with frame_split HALVES before 3.2). Write the config "
                 "again, for example with `opendisplay migrate`, and the library stores the right form."
             )
+
+    def refuse_layout_not_honoured(self) -> None:
+        """Refuse a frame laid out in an order the display does not apply (opendisplay_protocol.h § 11.3).
+
+        A layout that reorders pixels is honoured by a display that reports the standard, or by
+        OpenDisplay firmware 3.2 and later (``honours_frame_layout``). Other firmware takes the
+        bytes as a linear frame and draws them scrambled, so nothing is sent. The caller reads the
+        firmware version and READ_IDENT first; a display that did not answer READ_IDENT is refused.
+
+        Raises:
+            FrameLayoutError: Saying so, before anything is sent.
+        """
+        target = self._target()
+        if target.frame_layout is None or not target.frame_layout.reorders:
+            return
+        if honours_frame_layout(target.firmware, target.ident):
+            return
+        if target.ident is None:
+            why = "the display did not identify itself (READ_IDENT), so it cannot be shown to apply it"
+        elif target.ident.third_party:
+            # 0x80 means "implements the standard on other firmware", so it should report 9 or more;
+            # one that does not gives no evidence that it applies the layout.
+            why = (
+                f"the display identifies as third-party firmware but reports proto_minor "
+                f"{target.ident.proto_minor}, not the OpenDisplay standard's 9"
+            )
+        else:
+            version = "unknown" if target.firmware is None else f"{target.firmware['major']}.{target.firmware['minor']}"
+            why = f"OpenDisplay firmware applies it from 3.2, and this display runs {version}"
+        raise FrameLayoutError(
+            f"The display's frame layout reorders pixels, and {why}; refusing to send a frame it would draw "
+            "scrambled. Update the firmware, or write a config whose 0x20 frame layout is linear."
+        )
 
     async def upload_prepared(
         self,
@@ -303,8 +343,11 @@ class Uploader:
         Raises:
             ProtocolError: The stored config is in a form this firmware cannot draw
                 (``refuse_config_in_other_form``).
+            FrameLayoutError: The layout reorders pixels and the display does not apply it
+                (``refuse_layout_not_honoured``).
         """
         self.refuse_config_in_other_form()
+        self.refuse_layout_not_honoured()
         if state is None:
             await self.dispatch_upload(image_data, refresh_mode, compress, compressed_data, progress_callback)
             _LOGGER.info("Image upload complete")

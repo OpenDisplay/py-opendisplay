@@ -1,6 +1,7 @@
 """BLE protocol implementation."""
 
 from .commands import (
+    CHARACTERISTIC_UUID,
     CHUNK_SIZE,
     DEFAULT_MAX_FRAME,
     ENCRYPTED_CHUNK_SIZE,
@@ -83,6 +84,7 @@ __all__ = [
     "CommandCode",
     "build_authenticate_step1",
     "build_authenticate_step2",
+    "CHARACTERISTIC_UUID",
     "SERVICE_UUID",
     "MANUFACTURER_ID",
     "CHUNK_SIZE",

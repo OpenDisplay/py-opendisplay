@@ -27,6 +27,8 @@ from ..exceptions import (
     AuthenticationFailedError,
     AuthenticationRequiredError,
     AuthenticationSessionExistsError,
+    ClaimModeError,
+    FrameTooLongError,
     IntegrityCheckError,
     OpenDisplayTimeoutError,
     ProtocolError,
@@ -47,6 +49,7 @@ from ..protocol.responses import (
     unpack_command_code,
 )
 from ..sec2.errors import Sec2RecordError
+from ..sec2.wire import Refusal
 from ..transport import Transport
 
 _LOGGER = logging.getLogger(__name__)
@@ -316,9 +319,14 @@ class SecureChannel:
         raw, opened = await self._read_session_frame(timeout)
         if opened:
             return raw
-        # Firmware returns [cmd_high, cmd_low, 0xFE] (3 bytes) when a command
-        # requires authentication but no session is active.
-        if len(raw) == 3 and raw[2] == 0xFE:
+        # Three-byte refusals (opendisplay_protocol.h § 11.2(5), (12)), matched by exact length so a
+        # 4-byte [FF][cmd][err][00] NACK is never one: [00][cmd][FE] needs a session (2.x and 3.x),
+        # [FF][cmd][FD] is claim mode, [FF][cmd][FE] a frame over the display's limit.
+        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.CLAIM_MODE:
+            raise ClaimModeError(raw[1])
+        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.OVERSIZE:
+            raise FrameTooLongError(raw[1])
+        if len(raw) == 3 and raw[0] == 0x00 and raw[2] == 0xFE:
             raise AuthenticationRequiredError(
                 "Device requires an encryption key — pass encryption_key=bytes.fromhex('...') to OpenDisplayDevice"
             )

@@ -32,6 +32,7 @@ from ..exceptions import (
 from ..firmware import updater
 from ..firmware.releases import can_roll_back
 from ..models.enums import FitMode, RefreshMode, Rotation
+from ..models.ident import IDENT_MIN_MAJOR
 from ..models.profile import DeviceProfile, build_profile
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
@@ -75,7 +76,6 @@ ONLY_WIRED_RECOVERY_WARNING = (
 # command timeout (5 s), so it gives up after about 2.5 minutes at most.
 
 _DRIVE_ETAG_MIN_PROTO_MINOR = 5  # protocol 2.5: 0x0085 flag ETAG, checked before any panel I/O
-_IDENT_MIN_MAJOR = 3  # earlier firmware is silent on READ_IDENT and would cost every connect its timeout
 
 
 async def _read_config(legacy: OpenDisplayDevice) -> GlobalConfig:
@@ -517,7 +517,7 @@ class Device:
 
     async def _read_ident(self, firmware: FirmwareVersion) -> tuple[DeviceIdent | None, bool]:
         """The identity, and whether a device that should answer READ_IDENT did not."""
-        if firmware["major"] < _IDENT_MIN_MAJOR:
+        if firmware["major"] < IDENT_MIN_MAJOR:
             return None, False
         try:
             return await self.legacy.read_ident(), False

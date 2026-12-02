@@ -17,6 +17,9 @@ from ..protocol import (
 from ..protocol.responses import NFC_STATUS_CHUNK_ACK, NFC_STATUS_WRITE_OK, validate_nfc_response
 from .channel import SecureChannel
 
+# [FF][83]: how firmware that does not implement 0x0083 answers it (protocol 2.9 § 11.1 SHOULD 3).
+_UNKNOWN_OPCODE = b"\xff\x83"
+
 
 async def write_nfc_record(
     channel: SecureChannel,
@@ -53,7 +56,9 @@ async def write_nfc_record(
                 raise NfcNotSupportedError() from None
             raise
         finally:
-            first_read = False
+            was_first, first_read = first_read, False
+        if was_first and response == _UNKNOWN_OPCODE:  # protocol 2.9 firmware names the unknown opcode
+            raise NfcNotSupportedError("The device does not support NFC write (it does not know the command)")
         return response
 
     if len(payload) <= NFC_INLINE_MAX:

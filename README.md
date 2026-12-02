@@ -563,6 +563,14 @@ uploads until its config is written again; an upload then fails with a message t
 
 Partial updates fall back to a full frame on a layout that moves pixels.
 
+A layout that moves pixels is sent only to a display that applies it (OpenDisplay standard,
+protocol 2.9 § 11.3): one that reports the standard (READ_IDENT `proto_minor` 9 or later), or
+OpenDisplay firmware 3.2 or later. Firmware 3.0/3.1 ignores the layout and would draw the frame
+scrambled, so the upload is refused with `FrameLayoutError` before anything is sent, and before
+dithering. `opendisplay.connect()` already knows the firmware and identity; an
+`OpenDisplayDevice` used on its own reads them (0x0043, then READ_IDENT) before its first upload
+with such a layout, once. A linear layout, or `plane_invert` alone, costs no extra command.
+
 ### Firmware 3.0 security (claiming a display)
 
 Firmware 3.0 replaces the 2.x key with a key the display generates itself. A display without a key
@@ -584,7 +592,10 @@ such a config to a claimed display.
 In Python, pass a key store; `connect()` reads the display's security state before any handshake
 and picks the scheme itself (2.x, firmware 3.0 unclaimed, or firmware 3.0 claimed). A 3.0 build
 without the security module (nRF52811) connects open, and a 2.x BG22 with encryption on gets its
-2.x handshake before the firmware version read, which it otherwise refuses:
+2.x handshake before the firmware version read, which it otherwise refuses. A display that does not
+answer READ_IDENT is treated as open unless a key was passed, as the OpenDisplay standard says: a
+display that is not open still refuses the commands that follow, and those refusals raise
+`AuthenticationRequiredError` (needs a session) or `ClaimModeError` (setup in progress):
 
 ```python
 import opendisplay
@@ -762,6 +773,10 @@ except AuthenticationFailedError:
 ```
 
 Both exceptions are subclasses of `AuthenticationError`, which can be used as a catch-all when the distinction doesn't matter.
+
+Two other three-byte refusals are not about keys: `ClaimModeError` (`[FF][cmd][FD]`, the display is
+in claim mode: try again later, or claim it) and `FrameTooLongError` (`[FF][cmd][FE]`, a frame over
+the display's 244-byte limit, a library bug worth reporting). Both are `ProtocolError`s.
 
 ### Rebooting the Device
 
@@ -943,6 +958,10 @@ py-opendisplay uses `bleak-retry-connector` for robust BLE connections with:
 - Connection slot management for ESP32 Bluetooth proxies
 - GATT service caching for faster reconnections
 - Better error categorization
+
+The command characteristic (0x2446) is found by its UUID in service 0x2446, as the OpenDisplay
+standard requires, so a display whose firmware exposes more characteristics works too. A stale
+proxy cache that lacks it is cleared and the connection retried, as for a missing service.
 
 ### Displays that are redrawing
 

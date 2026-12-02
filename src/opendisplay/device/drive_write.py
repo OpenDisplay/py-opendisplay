@@ -218,8 +218,10 @@ async def drive_write(  # pylint: disable=too-many-arguments
         NeedsMigrationError: The device refused the START.
         InvalidResponseError: Another refusal, or the device expects another pass count.
         ProtocolError: The stored config is in a form this firmware cannot draw; nothing was sent.
+        FrameLayoutError: The layout reorders pixels and the display does not apply it.
     """
     uploader.refuse_config_in_other_form()
+    uploader.refuse_layout_not_honoured()
     compressed = stream is not None
     if stream is not None:
         room = (

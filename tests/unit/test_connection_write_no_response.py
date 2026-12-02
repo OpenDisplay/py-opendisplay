@@ -50,6 +50,7 @@ def _make_client_with_char(properties: list[str]) -> MagicMock:
     char.properties = properties
     service = MagicMock()
     service.characteristics = [char]
+    service.get_characteristic.return_value = char
     client = MagicMock()
     client.is_connected = True
     client.services.get_service.return_value = service
@@ -75,3 +76,42 @@ async def test_setup_notifications_without_wnr_property() -> None:
     await conn._setup_notifications()
 
     assert conn._write_no_response_supported is False
+
+
+def _client_with_characteristics(*chars: MagicMock) -> MagicMock:
+    service = MagicMock()
+    service.characteristics = list(chars)
+    service.get_characteristic.side_effect = lambda uuid: next((c for c in chars if c.uuid == str(uuid).lower()), None)
+    client = MagicMock()
+    client.is_connected = True
+    client.services.get_service.return_value = service
+    client.start_notify = AsyncMock()
+    return client
+
+
+@pytest.mark.asyncio
+async def test_setup_notifications_finds_the_characteristic_by_uuid() -> None:
+    # § 11.2(2): find characteristic 0x2446 by UUID, not by its position in the service.
+    other = MagicMock(uuid="0000fff1-0000-1000-8000-00805f9b34fb", properties=["read"])
+    command = MagicMock(uuid="00002446-0000-1000-8000-00805f9b34fb", properties=["write", "notify"])
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF")
+    conn._client = _client_with_characteristics(other, command)
+
+    await conn._setup_notifications()
+
+    assert conn._notification_characteristic is command
+    conn._client.start_notify.assert_awaited_once()
+    assert conn._client.start_notify.call_args.args[0] is command
+
+
+@pytest.mark.asyncio
+async def test_setup_notifications_without_the_characteristic_is_a_stale_cache_error() -> None:
+    from opendisplay.exceptions import BLEConnectionError
+
+    other = MagicMock(uuid="0000fff1-0000-1000-8000-00805f9b34fb", properties=["read"])
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF")
+    conn._client = _client_with_characteristics(other)
+
+    with pytest.raises(BLEConnectionError, match="00002446") as info:
+        await conn._setup_notifications()
+    assert conn._is_stale_cache_error(info.value)  # a proxy cache missing it is cleared and retried
