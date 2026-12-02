@@ -317,6 +317,13 @@ To add a measured palette for your panel, see [docs/palettes.md](docs/palettes.m
 In both, the pure inks are named, so a colour that asks for an ink (such as `#000000` text) comes
 out as that ink, solid.
 
+Which 2-bit code each ink is sent as follows the OpenDisplay standard (protocol 2.9 § 11.6). BWRY
+uses the display's 0xB1 `code_map` when the config has one, otherwise the palette order itself
+(black 0, white 1, yellow 2, red 3) on every panel. Earlier versions swapped yellow and red on panel
+0x001D (GDEY029F51, 2.9" BWRY), taken from bb_epaper's tables; on the glass that swap is wrong.
+GRAY4 uses the `code_map` only when the 0xB1 sets `panel_flags` bit 2 (GRAY4_MAP); otherwise
+`(3, 2, 1, 0)` for panels 0x0028 and 0x0048 and `(3, 1, 2, 0)` for every other panel, as before.
+
 ### Disabling Measured Palettes
 
 To use the idealised palette even where a measured one exists (useful for testing or comparison):

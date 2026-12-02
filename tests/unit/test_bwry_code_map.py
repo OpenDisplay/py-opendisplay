@@ -88,13 +88,20 @@ def test_a_swapped_code_map_exchanges_the_red_and_yellow_codes() -> None:
     assert plain_codes[2] != plain_codes[3]
 
 
-def test_the_code_map_wins_over_the_built_in_table() -> None:
-    # 0x001D is swapped in the built-in table; a device whose 0xB1 says identity is sent identity.
-    identity = _capabilities_from_config(_bwry(panel_ic_type=0x001D, packets=[_panel((0, 1, 2, 3))]))
-    built_in = _capabilities_from_config(_bwry(panel_ic_type=0x001D))
+@pytest.mark.parametrize("panel_ic_type", [0x001C, 0x001D, 0x001E])
+def test_without_a_code_map_every_panel_takes_identity(panel_ic_type: int) -> None:
+    """§ 11.6: BWRY is code_map, else identity. bb_epaper's swapped table for the EP29YR panels is
+    wrong on glass: 0x001E on a Solum M3, firmware 2.3.0 (#161); 0x001D on a Seeed EE04,
+    Firmware_Unified 3.0.0 (its preset's code_map is 0 1 2 3)."""
+    capabilities = _capabilities_from_config(_bwry(panel_ic_type=panel_ic_type))
 
-    assert _encode(identity, 0x001D) == _encode(dataclasses.replace(identity, bwry_codes=None), 0x001C)
-    assert _encode(built_in, 0x001D) != _encode(identity, 0x001D)
+    assert _codes(_encode(capabilities, panel_ic_type)[0]) == [0, 1, 2, 3]  # black, white, yellow, red
+
+
+def test_the_code_map_wins() -> None:
+    swapped = _capabilities_from_config(_bwry(panel_ic_type=0x001D, packets=[_panel((0, 1, 3, 2))]))
+
+    assert _codes(_encode(swapped, 0x001D)[0]) == [0, 1, 3, 2]
 
 
 @pytest.mark.parametrize("code_map", [(0, 1, 1, 3), (0, 1, 2, 4)])

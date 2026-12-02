@@ -33,7 +33,8 @@ PANELS_4GRAY: frozenset[int] = frozenset(
     }
 )
 
-# Per-panel 4-gray code tables, mirroring bb_epaper's pColorLookup (bb_ep.inl).
+# Per-panel 4-gray code tables, mirroring bb_epaper's pColorLookup (bb_ep.inl). They are the
+# standard's GRAY4 fallback (§ 11.6) when the 0xB1 does not set panel_flags bit 2 (GRAY4_MAP).
 # Maps dither level (0=black .. 3=white) -> the 2-bit code stored in the panel's
 # two controller planes; plane0 = code bit0, plane1 = code bit1 (bbepSetPixel4Gray).
 # Both endpoints map black->3 and white->0; only EP426 swaps the mid-grays (v2).
@@ -52,26 +53,10 @@ def get_gray4_codes(panel_ic_type: int | None) -> tuple[int, int, int, int]:
     return _GRAY4_CODES_BY_PANEL.get(panel_ic_type, _GRAY4_CODES_BASE)
 
 
-# Per-panel BWRY palette-index -> stored-nibble tables, mirroring bb_epaper's
-# 4-color swatch tables (bb_ep.inl). The dither palette orders indices as
-# black=0, white=1, yellow=2, red=3. Most YR panels use u8Colors_4clr_v2, whose
-# native codes match that order. Panel 0x001D uses u8Colors_4clr, where
-# native code 2=red and 3=yellow, so yellow/red must be swapped on the wire
-# (the firmware direct-write path streams the nibble raw). 0x001E is also listed
-# with u8Colors_4clr in bb_epaper, but on hardware (Solum M3 2.7") the identity
-# order is correct (#161).
-_BWRY_CODES_DEFAULT: tuple[int, int, int, int] = (0, 1, 2, 3)  # u8Colors_4clr_v2
-_BWRY_CODES_SWAPPED: tuple[int, int, int, int] = (0, 1, 3, 2)  # u8Colors_4clr
-_BWRY_CODES_BY_PANEL: dict[int, tuple[int, int, int, int]] = {
-    0x001D: _BWRY_CODES_SWAPPED,  # EP29YR_128x296
-}
-
-
-def get_bwry_codes(panel_ic_type: int | None) -> tuple[int, int, int, int]:
-    """Return the BWRY palette-index->stored-nibble table for a panel."""
-    if panel_ic_type is None:
-        return _BWRY_CODES_DEFAULT
-    return _BWRY_CODES_BY_PANEL.get(panel_ic_type, _BWRY_CODES_DEFAULT)
+# BWRY has no per-panel table: the code is the 0xB1 code_map's, or the palette index itself
+# (opendisplay_protocol.h § 11.6). bb_epaper lists 0x001D/0x001E with u8Colors_4clr (yellow and red
+# swapped), but that table is wrong for the glass: 0x001E on a Solum M3, firmware 2.3.0 (#161), and
+# 0x001D on a Seeed EE04, Firmware_Unified 3.0.0 (its preset's code_map), both take identity.
 
 
 # Idealised palette per colour scheme.

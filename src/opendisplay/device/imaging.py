@@ -10,7 +10,7 @@ import numpy as np
 from epaper_dithering import DbsParams, DitherMode, DitherOptions, Palette, dither_image
 from PIL import Image
 
-from ..display_palettes import PANELS_4GRAY, get_bwry_codes, get_gray4_codes, get_palette_for_display
+from ..display_palettes import PANELS_4GRAY, get_gray4_codes, get_palette_for_display
 from ..encoding import (
     FIRMWARE_ZLIB_WINDOW_BITS,
     compress_image_data,
@@ -31,6 +31,8 @@ from ..models.firmware import FirmwareVersion
 from ..models.panel_drive import COLOR_SCHEME_INHERIT, DisplayCalibration, DisplayMode
 
 _LOGGER = logging.getLogger(__name__)
+
+_BWRY_IDENTITY: Final = (0, 1, 2, 3)  # black, white, yellow, red: the dither palette's order
 
 
 _INDEX_TO_ROTATION: dict[int, Rotation] = {
@@ -86,22 +88,35 @@ def _capabilities_from_config(config: GlobalConfig) -> DeviceCapabilities:
         color_scheme=color_scheme,
         rotation=rotation.value if isinstance(rotation, Rotation) else 0,
         bwry_codes=panel.code_map if panel is not None else None,
+        gray4_codes=panel.code_map if panel is not None and panel.gray4_map else None,
         frame_layout=display.frame_layout,
     )
 
 
-def _bwry_codes(capabilities: DeviceCapabilities, panel_ic_type: int | None) -> tuple[int, int, int, int]:
-    """The device's code_map when it has one (od-v3.js ``wireMapFromCodeMap``), else the built-in table.
+def _checked(codes: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    if sorted(codes) != [0, 1, 2, 3]:
+        raise ImageEncodingError(f"The device's code_map {codes} is not a permutation of 0..3; refusing to guess")
+    return codes
+
+
+def _bwry_codes(capabilities: DeviceCapabilities) -> tuple[int, int, int, int]:
+    """The device's code_map when it has one (od-v3.js ``wireMapFromCodeMap``), else identity (§ 11.6).
 
     Raises:
         ImageEncodingError: The code_map is not a permutation of 0..3.
     """
-    codes = capabilities.bwry_codes
-    if codes is None:
-        return get_bwry_codes(panel_ic_type)
-    if sorted(codes) != [0, 1, 2, 3]:
-        raise ImageEncodingError(f"The device's code_map {codes} is not a permutation of 0..3; refusing to guess")
-    return codes
+    return _BWRY_IDENTITY if capabilities.bwry_codes is None else _checked(capabilities.bwry_codes)
+
+
+def _gray4_codes(capabilities: DeviceCapabilities, panel_ic_type: int | None) -> tuple[int, int, int, int]:
+    """The code_map when the 0xB1 sets GRAY4_MAP, else the built-in per-panel table (§ 11.6).
+
+    Raises:
+        ImageEncodingError: The code_map is not a permutation of 0..3.
+    """
+    if capabilities.gray4_codes is None:
+        return get_gray4_codes(panel_ic_type)
+    return _checked(capabilities.gray4_codes)
 
 
 # pixels-per-byte for each direct-write color scheme. GRAYSCALE_4 is omitted:
@@ -299,12 +314,9 @@ def prepare_image(
         image_data = plane1 + plane2
     elif color_scheme == ColorScheme.GRAYSCALE_4:
         # Two pre-split 1-bit planes concatenated; firmware streams the halves to PLANE_0/PLANE_1.
-        image_data = b"".join(encode_gray4_bitplanes(dithered, get_gray4_codes(panel_ic_type), layout))
+        image_data = b"".join(encode_gray4_bitplanes(dithered, _gray4_codes(capabilities, panel_ic_type), layout))
     elif color_scheme == ColorScheme.BWRY:
-        # Some YR panels (0x001D) use a native 4-color code order with
-        # yellow/red swapped relative to the dither palette; apply the per-panel
-        # code table so the firmware's raw-nibble direct write shows the right color.
-        image_data = encode_2bpp(dithered, codes=_bwry_codes(capabilities, panel_ic_type), layout=layout)
+        image_data = encode_2bpp(dithered, codes=_bwry_codes(capabilities), layout=layout)
     else:
         image_data = encode_image(dithered, color_scheme, layout)
 
@@ -451,7 +463,7 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
     layout = capabilities.frame_layout
     resolve_layout(layout, 2, capabilities.width, capabilities.height)
     # Columns past the panel's edge get the BWRY white of the panel's code_map.
-    white = _bwry_codes(capabilities, config.displays[0].panel_ic_type)[1]
+    white = _bwry_codes(capabilities)[1]
     image = _fit_for_display(image, capabilities, rotate, fit)
     dithered = dither_image(
         image,
