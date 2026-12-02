@@ -96,14 +96,27 @@ async def test_connect_to_a_3_0_device_reads_its_identity(fake_transport) -> Non
 
 
 async def test_3_0_device_that_does_not_answer_the_identity_is_still_v3(fake_transport) -> None:  # Review Focus 1
-    fake = fake_transport(
-        [_version(3, 0), OpenDisplayTimeoutError("silent"), SEC_UNCLAIMED, _config_reply(ESP32_CONFIG)]
-    )
+    fake = fake_transport([_version(3, 0), OpenDisplayTimeoutError("silent"), _config_reply(ESP32_CONFIG)])
 
     async with opendisplay.connect(transport=fake) as dev:
         assert dev.profile.generation is Generation.V3
         assert (dev.profile.ident, dev.profile.ident_missing) == (None, True)
         assert dev.profile.configured is True
+
+    # § 11.2(4): no identity and no key means an open display; SEC_STATUS is not asked.
+    assert _opcodes(fake.written) == [READ_FW_VERSION, READ_IDENT, READ_CONFIG]
+
+
+async def test_a_key_still_asks_sec_status_when_the_identity_is_missing(fake_transport) -> None:
+    """A claimed display whose identity answer was lost still gets its session when a key is given."""
+    fake = fake_transport(
+        [_version(3, 0), OpenDisplayTimeoutError("silent"), SEC_UNCLAIMED, _config_reply(ESP32_CONFIG)]
+    )
+
+    async with opendisplay.connect(transport=fake, encryption_key=bytes(16)) as dev:
+        assert dev.profile.ident_missing is True
+
+    assert _opcodes(fake.written) == [READ_FW_VERSION, READ_IDENT, b"\x00\x54", READ_CONFIG]
 
 
 async def test_stored_config_without_displays_connects_unconfigured_and_keeps_its_other_packets(
@@ -411,9 +424,7 @@ async def test_default_still_interrogates(fake_transport) -> None:
 
 
 async def test_3_0_device_with_a_malformed_identity_reply_still_connects(fake_transport, caplog) -> None:
-    fake = fake_transport(
-        [_version(3, 0), bytes.fromhex("00460401"), SEC_UNCLAIMED, _config_reply(ESP32_CONFIG)]
-    )  # cut short
+    fake = fake_transport([_version(3, 0), bytes.fromhex("00460401"), _config_reply(ESP32_CONFIG)])  # cut short
 
     async with opendisplay.connect(transport=fake) as dev:
         assert dev.profile.generation is Generation.V3

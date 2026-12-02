@@ -147,6 +147,16 @@ async def test_pipe_start_other_nack_still_falls_back_to_direct_write() -> None:
     assert _opcodes(conn)[:2] == [0x80, 0x70]
 
 
+async def test_pipe_start_unknown_opcode_answer_falls_back_to_direct_write() -> None:
+    """[FF][80], the answer to an opcode the firmware does not implement (protocol 2.9), means no PIPE."""
+    dev, conn = make_device([b"\xff\x80", ACK_START, ACK_DATA, ACK_END, ACK_REFRESH], transmission_modes=ZIP_AND_PIPE)
+
+    await dev.upload_prepared_image((b"\x00" * 8, None, Image.new("P", (8, 8), 0)), compress=False)
+
+    assert _opcodes(conn)[:2] == [0x80, 0x70]
+    assert dev._uploader.pipe_probed and not dev._uploader.pipe_supported  # not probed again
+
+
 async def test_pipe_partial_start_needs_migration() -> None:
     dev, conn = make_device([start_nack(0x08)], transmission_modes=ZIP_AND_PIPE)
 

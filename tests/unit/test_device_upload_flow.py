@@ -22,6 +22,8 @@ from opendisplay import OpenDisplayDevice
 from opendisplay.device.channel import LegacySession
 from opendisplay.exceptions import (
     AuthenticationRequiredError,
+    ClaimModeError,
+    FrameTooLongError,
     ImageEncodingError,
     IntegrityCheckError,
 )
@@ -791,3 +793,33 @@ async def test_upload_image_forwards_dbs(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(_Stop):
         await device.upload_image(Image.new("RGB", (4, 4)), dbs=True)
     assert captured["dbs"] is True
+
+
+# ─── § 11.2 refusal frames, matched by exact length 3 ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_read_claim_mode_refusal() -> None:
+    """[FF][cmd][FD]: the display is in claim mode (setup in progress), not an unknown command."""
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(_FakeConnection([b"\xff\x70\xfd"]))
+    with pytest.raises(ClaimModeError, match="claim mode"):
+        await device._channel.read(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_read_frame_too_long_is_not_authentication() -> None:
+    """[FF][cmd][FE]: the frame was over 244 bytes, a client bug; it does not ask for a key."""
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(_FakeConnection([b"\xff\x71\xfe"]))
+    with pytest.raises(FrameTooLongError, match="0x0071"):
+        await device._channel.read(timeout=5.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame", [b"\xff\x70\xfd\x00", b"\xff\x70\xfe\x00", b"\x00\x43\xfe\x00"])
+async def test_refusals_need_exactly_three_bytes(frame: bytes) -> None:
+    """A 4-byte [FF][cmd][err][00] NACK whose error byte happens to be FD or FE is passed on as it is."""
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(_FakeConnection([frame]))
+    assert await device._channel.read(timeout=5.0) == frame

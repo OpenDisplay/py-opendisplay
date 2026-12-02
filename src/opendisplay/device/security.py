@@ -129,10 +129,21 @@ class SecurityView:
         """Pick and open the security scheme for this connection (called on entry).
 
         ``ident`` is the READ_IDENT answer on firmware 3.0, ``None`` when the device sent none.
+
+        Without an answer and without a key, the display is treated as open and SEC_STATUS is not
+        sent (opendisplay_protocol.h § 11.2(4)): security is signalled by IDENT flags, the
+        advertisement and refusal frames, which still stop a command on a display that is not open
+        (``AuthenticationRequiredError``, ``ClaimModeError``). A key asks for SEC_STATUS anyway, so a
+        claimed display whose answer was lost still gets its session. A third-party display
+        (``fw_target`` 0x80) is never given the 2.x handshake: its 0x0043 version is its own.
         """
-        if firmware_major < _SEC2_MIN_MAJOR:
+        third_party = ident is not None and ident.third_party
+        if firmware_major < _SEC2_MIN_MAJOR and not third_party:
             if not self._legacy_session_open:
                 await self.open_legacy_session()
+            return
+        if ident is None and self._credential is None:
+            _LOGGER.debug("No identity and no key: treating the display as open, not asking SEC_STATUS")
             return
         if ident is not None and ident.sec2 is False:
             if self._credential is not None:

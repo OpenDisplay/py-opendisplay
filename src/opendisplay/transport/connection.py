@@ -12,7 +12,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from .. import redraw
 from ..exceptions import BLEConnectionError, BLETimeoutError
-from ..protocol import SERVICE_UUID
+from ..protocol import CHARACTERISTIC_UUID, SERVICE_UUID
 from ..protocol.responses import describe_command_code
 
 if TYPE_CHECKING:
@@ -320,12 +320,14 @@ class BLEConnection:
         if not service:
             raise BLEConnectionError(f"Service {SERVICE_UUID} not found")
 
-        # Get first characteristic (should be the only one)
-        characteristics = service.characteristics
-        if not characteristics:
-            raise BLEConnectionError("No characteristics found")
+        # The command characteristic is 0x2446, found by UUID (opendisplay_protocol.h § 11.2(2)):
+        # another firmware may put more characteristics in the service, in any order. The error
+        # names the UUID, so a proxy's stale GATT cache missing it is cleared and retried.
+        characteristic = service.get_characteristic(CHARACTERISTIC_UUID)
+        if characteristic is None:
+            raise BLEConnectionError(f"Characteristic {CHARACTERISTIC_UUID} not found in service {SERVICE_UUID}")
 
-        self._notification_characteristic = characteristics[0]
+        self._notification_characteristic = characteristic
 
         # Record whether the characteristic advertises Write Without Response so
         # writes can opt into it (0x71 data chunks) and gracefully fall back to

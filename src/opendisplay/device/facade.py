@@ -23,6 +23,7 @@ from ..exceptions import (
     ConfigClearError,
     IdentNotSupportedError,
     ImageEncodingError,
+    InvalidResponseError,
     OpenDisplayConnectionError,
     OpenDisplayTimeoutError,
     ProtocolError,
@@ -36,7 +37,7 @@ from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.enums import BoardManufacturer, ColorScheme, FitMode, NfcRecordType, RefreshMode, Rotation
 from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
-from ..models.ident import DeviceIdent
+from ..models.ident import IDENT_MIN_MAJOR, DeviceIdent
 from ..models.led_flash import LedFlashConfig
 from ..partial import (
     PartialState,
@@ -49,7 +50,6 @@ from ..protocol import (
     build_deep_sleep_command,
     build_enter_dfu_command,
     build_led_activate_command,
-    build_power_off_command,
     build_read_fw_version_command,
     build_read_ident_command,
     build_read_msd_command,
@@ -75,7 +75,7 @@ from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
 from .imaging import _capabilities_from_config, _warn_firmware_upload_limitations, prepare_image
 from .nfc import write_nfc_record
-from .sleep import deep_sleep_cycle, deep_sleep_short, require_deep_sleep_cycle
+from .sleep import deep_sleep_cycle, deep_sleep_short, power_off, require_deep_sleep_cycle
 from .upload import Uploader, UploadTarget
 
 if TYPE_CHECKING:
@@ -253,6 +253,9 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         self._config = config
         self._capabilities = capabilities
         self._fw_version: FirmwareVersion | None = None
+        # The READ_IDENT answer, once asked on this object; None when not answered.
+        self._ident: DeviceIdent | None = None
+        self._ident_asked = False
 
         # Encryption session state (populated by authenticate())
         self._encryption_key = encryption_key
@@ -456,7 +459,32 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             color_scheme=self._capabilities.color_scheme if self._capabilities else None,
             name=self.mac_address,
             firmware=self._fw_version,
+            ident=self._ident,
+            frame_layout=self._capabilities.frame_layout if self._capabilities else None,
         )
+
+    @property
+    def _third_party(self) -> bool:
+        """The display identified as third-party firmware (READ_IDENT ``fw_target`` 0x80)."""
+        return self._ident is not None and self._ident.third_party
+
+    async def _learn_frame_layout_support(self) -> None:
+        """Read what deciding on a reordering frame layout needs, when it is not known yet.
+
+        Only for a layout that reorders pixels (§ 11.3: "to decide, it MUST read 0x0043"): the
+        firmware version, then READ_IDENT where firmware has it (0x0043 major 3 and later, as on
+        connect). Both are read at most once per object. A linear layout costs nothing.
+        """
+        layout = self._capabilities.frame_layout if self._capabilities else None
+        if layout is None or not layout.reorders:
+            return
+        firmware = self._fw_version or await self.read_firmware_version()
+        if not self._ident_asked and firmware["major"] >= IDENT_MIN_MAJOR:
+            try:
+                await self.read_ident()
+            except (IdentNotSupportedError, InvalidResponseError) as err:
+                _LOGGER.debug("No identity from %s: %s", self.mac_address, err)
+        self._uploader.refuse_layout_not_honoured()
 
     def _session_timeout_seconds(self) -> int:
         """The device's session timeout from its config, or 0 when unknown or disabled."""
@@ -735,6 +763,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
                 Its ``timed_out`` is True for silence, which a slow link can also cause.
             InvalidResponseError: If the reply is malformed
         """
+        self._ident_asked = True
         await self._conn.write_command(build_read_ident_command())
         try:
             with redraw.no_wait():  # older firmware answers with silence
@@ -743,7 +772,8 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             raise IdentNotSupportedError(timed_out=True) from err
         if is_ident_unsupported_frame(response):
             raise IdentNotSupportedError()
-        return parse_read_ident(response)
+        self._ident = parse_read_ident(response)
+        return self._ident
 
     @_serialized
     async def read_sec_status(self) -> SecStatus:
@@ -866,7 +896,9 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             _LOGGER.info("Deep sleep command sent to %s; it is sleeping", self.mac_address)
             return None
         command = build_deep_sleep_command(duration_seconds, cycle_seconds, persist)  # ValueError before I/O
-        require_deep_sleep_cycle(self._config, self._fw_version or await self.read_firmware_version())
+        require_deep_sleep_cycle(
+            self._config, self._fw_version or await self.read_firmware_version(), third_party=self._third_party
+        )
         answer = await deep_sleep_cycle(self._channel, command, ack_timeout=self.TIMEOUT_ACK)
         if answer.status is not DeepSleepCycleStatus.RTC and self._config is not None:
             self._config.power = dataclasses.replace(self._config.power, deep_sleep_time_seconds=answer.cycle_seconds)
@@ -891,32 +923,8 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
                 power latch (protocol error frame 0xFF52).
         """
         _LOGGER.debug("Sending power off command (0x0052) to device %s", self.mac_address)
-
-        try:
-            await self._channel.write(build_power_off_command())
-        except OpenDisplayConnectionError as exc:
-            _LOGGER.debug(
-                "Power off write did not confirm (expected — device powers off before responding): %s",
-                exc,
-            )
-            _LOGGER.info("Power off command sent to %s — device is powering off (connection dropped)", self.mac_address)
-            return
-
-        try:
-            response = await self._channel.read(self.TIMEOUT_ACK)
-        except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
-            _LOGGER.debug(
-                "No power off ACK (expected — device dropped the link): %s",
-                exc,
-            )
-            _LOGGER.info("Power off command sent to %s — device is powering off", self.mac_address)
-            return
-
-        if len(response) >= 2 and unpack_command_code(response) == 0xFF52:
-            raise ProtocolError("Device reported it has no power latch (command 0x0052)")
-
-        validate_ack_response(response, CommandCode.POWER_OFF)
-        _LOGGER.info("Power off command acknowledged by %s — device is powering off", self.mac_address)
+        await power_off(self._channel, ack_timeout=self.TIMEOUT_ACK)
+        _LOGGER.info("Power off command sent to %s; it is powering off", self.mac_address)
 
     @_serialized
     async def trigger_dfu_bootloader(self) -> None:
@@ -1198,7 +1206,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             raise ValueError("Config must have at least one display")
 
         if self._fw_version is not None:  # colour scheme 8 or 4 + HALVES, as this firmware takes it
-            config = config_for_firmware(config, self._fw_version)
+            config = config_for_firmware(config, self._fw_version, self._ident)
         config_data = serialize_config(config)
 
         _LOGGER.info(
@@ -1315,7 +1323,9 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
     ) -> tuple[bytes, bytes | None, Image.Image]:
         """Prepare image for upload. Internal wrapper for the module-level prepare_image()."""
         capabilities = self._ensure_capabilities()
-        _warn_firmware_upload_limitations(capabilities.color_scheme, capabilities.width, self._fw_version)
+        # A third-party display's 0x0043 is its own version: the 2.x upload bugs say nothing about it.
+        firmware = None if self._third_party else self._fw_version
+        _warn_firmware_upload_limitations(capabilities.color_scheme, capabilities.width, firmware)
         return prepare_image(
             image,
             config=self._config,
@@ -1391,6 +1401,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         """
         if not self._capabilities:
             raise RuntimeError("Device capabilities unknown - interrogate first or provide config/capabilities")
+        await self._learn_frame_layout_support()  # before the (slow) dither
 
         _LOGGER.info(
             "Uploading image to %s (%dx%d, %s)",
@@ -1458,6 +1469,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             ProtocolError: If upload fails
         """
         image_data, compressed_data, processed_image = prepared_data
+        await self._learn_frame_layout_support()
         await self._uploader.upload_prepared(
             image_data, compressed_data, processed_image, refresh_mode, compress, progress_callback, state
         )

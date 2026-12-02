@@ -24,14 +24,23 @@ IDENT_FLAG_CLAIMED = 0x10
 IDENT_FLAG_CLAIM_MODE = 0x20
 IDENT_FLAG_LEGACY_SECRETS_OPEN = 0x40
 
+#: READ_IDENT is asked from 0x0043 major 3 on. Every display the standard covers reports that
+#: (OpenDisplay firmware 3.x; third-party firmware MUST, § 11.1(13)); 2.x firmware is silent on the
+#: command and would cost every connect its timeout.
+IDENT_MIN_MAJOR = 3
+
+#: READ_IDENT proto_minor from which a display meets the OpenDisplay standard (protocol 2.9 § 11).
+STANDARD_PROTO_MINOR = 9
+
 IDENT_ESC_WINDOW = 0x01
 IDENT_ESC_FILL = 0x02
 
 
 class FirmwareTarget(IntEnum):
-    """Which firmware family answers (``OD_IDENT_TARGET_*``), one value per MCU family.
+    """Which firmware answers (``OD_IDENT_TARGET_*``): one value per MCU family of OpenDisplay firmware.
 
-    2.x nRF52840 builds answered 0x01; 0x05 exists since 3.0. 0x06 is provisional in the firmware.
+    2.x nRF52840 builds answered 0x01; 0x05 exists since 3.0. ``THIRD_PARTY`` (protocol 2.9) is a
+    display that implements the OpenDisplay standard on firmware that is not OpenDisplay's.
     """
 
     ESP32 = 0x01
@@ -40,6 +49,7 @@ class FirmwareTarget(IntEnum):
     NRF52811 = 0x04
     NRF52840 = 0x05
     TELINK = 0x06
+    THIRD_PARTY = 0x80
 
 
 @dataclass(frozen=True)
@@ -72,6 +82,25 @@ class DeviceIdent:
     escapes: int | None = None
     board: str | None = None  # the release manifest's boards[].board; None if not reported
     extra: bytes = b""
+
+    @property
+    def third_party(self) -> bool:
+        """The display does not run OpenDisplay firmware (``fw_target`` 0x80).
+
+        Its 0x0043 version is its own, so nothing about the protocol is derived from it
+        (opendisplay_protocol.h § 11.2(4)).
+        """
+        return self.fw_target == FirmwareTarget.THIRD_PARTY
+
+    @property
+    def opendisplay_firmware(self) -> bool:
+        """The display runs OpenDisplay firmware (``fw_target`` 0x01-0x06)."""
+        return FirmwareTarget.ESP32 <= self.fw_target <= FirmwareTarget.TELINK
+
+    @property
+    def conforms(self) -> bool:
+        """The display reports that it meets the OpenDisplay standard (``proto_minor`` >= 9)."""
+        return self.proto_minor >= STANDARD_PROTO_MINOR
 
     @property
     def has_tail(self) -> bool:

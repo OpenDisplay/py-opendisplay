@@ -146,6 +146,32 @@ class IntegrityCheckError(ProtocolError):
     pass
 
 
+class ClaimModeError(ProtocolError):
+    """The display is in claim mode and refused the command: ``[FF][cmd][FD]``.
+
+    Setup is in progress (a first flash, or the claim gesture): the display takes no upload until
+    it is claimed or claim mode times out (up to 10 minutes). Try again later, or claim it.
+    """
+
+    def __init__(self, command: int) -> None:
+        super().__init__(
+            f"The display is in claim mode (setup in progress) and refused command 0x{command:04x}; "
+            "try again later, or claim it"
+        )
+        self.command = command
+
+
+class FrameTooLongError(ProtocolError):
+    """The display refused a frame over its size limit: ``[FF][cmd][FE]`` (a client bug).
+
+    A display takes frames up to 244 bytes over BLE (opendisplay_protocol.h § 11.1(2)).
+    """
+
+    def __init__(self, command: int) -> None:
+        super().__init__(f"The display refused command 0x{command:04x}: the frame was longer than it takes")
+        self.command = command
+
+
 class Sec2RequiredError(AuthenticationError):
     """A firmware 3.0 device refused the 2.x handshake: it speaks SEC2 (auth status 0x05).
 

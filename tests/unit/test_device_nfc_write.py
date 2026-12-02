@@ -161,6 +161,16 @@ async def test_write_nfc_read_timeout_on_first_read_raises_not_supported() -> No
 
 
 @pytest.mark.asyncio
+async def test_write_nfc_unknown_opcode_answer_raises_not_supported() -> None:
+    """Firmware that answers an unknown opcode with [FF][83] (protocol 2.9 § 11.1 SHOULD 3) lacks NFC."""
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(_FakeConnection(response=b"\xff\x83"))
+
+    with pytest.raises(NfcNotSupportedError, match="does not support NFC"):
+        await device.write_nfc(NfcRecordType.TEXT, b"hello")
+
+
+@pytest.mark.asyncio
 async def test_write_nfc_read_timeout_on_later_read_propagates() -> None:
     """A BLE read timeout on a later read (not the first) should propagate as BLETimeoutError."""
     device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")

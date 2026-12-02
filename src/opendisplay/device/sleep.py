@@ -1,4 +1,4 @@
-"""CMD_DEEP_SLEEP (0x0053): the fire-and-forget short form, and the extended form with a cycle.
+"""CMD_DEEP_SLEEP (0x0053): the fire-and-forget short form, and the extended form with a cycle; CMD_POWER_OFF (0x0052).
 
 The extended form (protocol 2.7) is ESP32 firmware from 3.3.0 on (Firmware_Unified 3036d93). That
 release implements it but reports protocol minor 5, so the firmware version decides, not
@@ -16,12 +16,13 @@ from ..exceptions import (
     DeepSleepRefusedError,
     OpenDisplayConnectionError,
     OpenDisplayTimeoutError,
+    ProtocolError,
 )
 from ..models.config import GlobalConfig
 from ..models.deep_sleep import DeepSleepCycle
 from ..models.enums import ICType
 from ..models.firmware import FirmwareVersion
-from ..protocol import CommandCode, build_deep_sleep_command, validate_ack_response
+from ..protocol import CommandCode, build_deep_sleep_command, build_power_off_command, validate_ack_response
 from ..protocol.responses import parse_deep_sleep_answer, unpack_command_code
 from .channel import SecureChannel
 
@@ -31,8 +32,18 @@ _CYCLE_IC_TYPES: Final = frozenset({ICType.ESP32_S3, ICType.ESP32_C3, ICType.ESP
 _CYCLE_FIRMWARE: Final = (3, 3)
 
 
-def require_deep_sleep_cycle(config: GlobalConfig | None, firmware: FirmwareVersion) -> None:
-    """Raise unless this device takes the extended CMD_DEEP_SLEEP (an ESP32 on firmware 3.3.0 on)."""
+def require_deep_sleep_cycle(
+    config: GlobalConfig | None, firmware: FirmwareVersion, *, third_party: bool = False
+) -> None:
+    """Raise unless this device takes the extended CMD_DEEP_SLEEP (an ESP32 on firmware 3.3.0 on).
+
+    A third-party display (READ_IDENT ``fw_target`` 0x80) is refused: its 0x0043 version is its
+    own, so it says nothing about the extended form, and the standard defines no other signal.
+    """
+    if third_party:
+        raise DeepSleepCycleNotSupportedError(
+            "A deep-sleep cycle needs OpenDisplay firmware 3.3.0 or later; this display runs third-party firmware"
+        )
     if config is None or config.system.ic_type not in _CYCLE_IC_TYPES:
         raise DeepSleepCycleNotSupportedError(
             "A deep-sleep cycle needs an ESP32 device: others have no timed wake from deep sleep"
@@ -70,6 +81,27 @@ async def deep_sleep_short(channel: SecureChannel, duration_seconds: int | None,
     if len(response) >= 2 and unpack_command_code(response) == 0xFF53:
         raise DeepSleepRefusedError(response[2] if len(response) >= 3 else 0x00)
     validate_ack_response(response, CommandCode.DEEP_SLEEP)
+
+
+async def power_off(channel: SecureChannel, *, ack_timeout: float) -> None:
+    """Cut power through the board's D-FF latch: the device ACKs and drops the link, or drops it first.
+
+    Raises:
+        ProtocolError: The device has no power latch (0xFF52).
+    """
+    try:
+        await channel.write(build_power_off_command())
+    except OpenDisplayConnectionError as exc:
+        _LOGGER.debug("Power off write did not confirm (expected: the device powers off first): %s", exc)
+        return
+    try:
+        response = await channel.read(ack_timeout)
+    except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
+        _LOGGER.debug("No power off ACK (expected: the device dropped the link): %s", exc)
+        return
+    if len(response) >= 2 and unpack_command_code(response) == 0xFF52:
+        raise ProtocolError("Device reported it has no power latch (command 0x0052)")
+    validate_ack_response(response, CommandCode.POWER_OFF)
 
 
 async def deep_sleep_cycle(channel: SecureChannel, command: bytes, *, ack_timeout: float) -> DeepSleepCycle:
