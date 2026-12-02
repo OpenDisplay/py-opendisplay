@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections.abc import Callable
@@ -24,6 +25,7 @@ from ..exceptions import (
     IntegrityCheckError,
     InvalidResponseError,
     OpenDisplayTimeoutError,
+    PanelBusyError,
     ProtocolError,
     RefreshTimeoutError,
 )
@@ -93,6 +95,9 @@ from ..protocol.responses import (
 from .channel import SecureChannel
 
 _LOGGER = logging.getLogger(__name__)
+
+#: Wait before the one retry of a START the panel refused as busy (§ 11.2(12): at least 5 s).
+PANEL_BUSY_RETRY_S = 5.0
 
 
 class _PipePartialEtagMismatch(Exception):
@@ -172,7 +177,9 @@ class Uploader:
     TIMEOUT_DIRECT_WRITE_DATA_ACK = 90.0
     TIMEOUT_UNCOMPRESSED_END_ACK = 90.0  # Uncompressed END: some firmware variants refresh before replying (~60s max)
     TIMEOUT_COMPRESSED_END_ACK = 90.0  # Compressed END: decompression + full SPI write to IC (~60s on Spectra/ACeP)
-    TIMEOUT_REFRESH = 90.0  # Display refresh (firmware spec: up to 60s)
+    # 0x73 / 0x74 after END: at least 130 s (opendisplay_protocol.h § 11.2(3)). A display answers
+    # within 120 s of the END, and the old ESP32 refresh loop can run about 126 s.
+    TIMEOUT_REFRESH = 130.0
 
     # PIPE_WRITE per-path progress timeouts (Part 1 §1.4): a compressed chunk lands
     # fast; an uncompressed chunk can block bbepWriteData on SPI for the Spectra/ACeP
@@ -670,6 +677,27 @@ class Uploader:
         state.commit(new_etag, region.new_palette, region.width, region.height)
         return "success"
 
+    async def _write_start(self, start_cmd: bytes) -> bytes:
+        """Write a DIRECT_WRITE START and return the answer; a busy panel gets one more try.
+
+        ``[FF][70][09][00]`` (panel busy) is retried once after ``PANEL_BUSY_RETRY_S``
+        (opendisplay_protocol.h § 11.2(12)); a second one raises ``PanelBusyError``.
+
+        Raises:
+            NeedsMigrationError, PanelBusyError: A START refusal that names its reason.
+        """
+        await self._channel.write(start_cmd)
+        response = await self._channel.read(self._timeouts.TIMEOUT_FIRST_CHUNK)
+        try:
+            self._raise_for_start_refusal(response)
+        except PanelBusyError:
+            _LOGGER.info("The panel is busy; sending START once more in %.0f s", PANEL_BUSY_RETRY_S)
+            await asyncio.sleep(PANEL_BUSY_RETRY_S)
+            await self._channel.write(start_cmd)
+            response = await self._channel.read(self._timeouts.TIMEOUT_FIRST_CHUNK)
+            self._raise_for_start_refusal(response)
+        return response
+
     async def execute_upload(
         self,
         image_data: bytes,
@@ -730,11 +758,8 @@ class Uploader:
             start_cmd = build_direct_write_start_uncompressed()
             remaining_compressed = None
 
-        await self._channel.write(start_cmd)
-
         # 2. Wait for START ACK — firmware initializes display hardware here, which can be slow
-        response = await self._channel.read(self._timeouts.TIMEOUT_FIRST_CHUNK)
-        self._raise_for_start_refusal(response)
+        response = await self._write_start(start_cmd)
         try:
             validate_ack_response(response, CommandCode.DIRECT_WRITE_START)
         except InvalidResponseError:
@@ -758,9 +783,7 @@ class Uploader:
                 )
             use_compression = False
             start_cmd = build_direct_write_start_uncompressed()
-            await self._channel.write(start_cmd)
-            response = await self._channel.read(self._timeouts.TIMEOUT_FIRST_CHUNK)
-            self._raise_for_start_refusal(response)
+            response = await self._write_start(start_cmd)
             validate_ack_response(response, CommandCode.DIRECT_WRITE_START)
 
         # 3. Send data chunks: whatever the compressed START could not carry, or
