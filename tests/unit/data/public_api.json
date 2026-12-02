@@ -138,6 +138,7 @@
     "NfcRecordType",
     "NfcWriteError",
     "NoStoredConfigError",
+    "NotPermittedError",
     "OTAError",
     "OTANotSupportedError",
     "OpenDisplayBoardType",

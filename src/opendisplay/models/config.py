@@ -54,6 +54,10 @@ from .panel_drive import (
     LengthPrefixedPacket,
 )
 
+# ManufacturerData.firmware_flags (0x02 byte 16, structs 2.15).
+FW_FLAG_THIRD_PARTY = 0x01  # OD_FW_FLAG_THIRD_PARTY: the display does not run OpenDisplay firmware
+FW_FLAG_CONFIG_READ_ONLY = 0x02  # OD_FW_FLAG_CONFIG_READ_ONLY: config writes are refused
+
 _LOGGER = logging.getLogger(__name__)
 
 _P = TypeVar("_P")
@@ -166,11 +170,26 @@ class ManufacturerData:
     manufacturer_id: int  # uint16
     board_type: int  # uint8
     board_revision: int  # uint8
-    reserved: bytes = b""  # 6 bytes; empty = all zero
+    reserved: bytes = b""  # bytes 17-21 (5); empty = all zero
     simple_config_driver_index: int = 0  # uint16 (1-based; 0 = not set)
     simple_config_display_index: int = 0  # uint16 (1-based; 0 = not set)
     simple_config_power_index: int = 0  # uint16 (1-based; 0 = not set)
     simple_config_configured_at: int = 0  # uint48 LE: Unix timestamp (seconds) when applied
+    # Byte 16 (structs 2.15): bit 0 THIRD_PARTY, bit 1 CONFIG_READ_ONLY (opendisplay_protocol.h § 11.7).
+    firmware_flags: int = 0
+
+    @property
+    def third_party_flag(self) -> bool:
+        """``firmware_flags`` bit 0, THIRD_PARTY.
+
+        READ_IDENT ``fw_target`` outranks it: on OpenDisplay firmware it is a copied config.
+        """
+        return bool(self.firmware_flags & FW_FLAG_THIRD_PARTY)
+
+    @property
+    def config_read_only(self) -> bool:
+        """``firmware_flags`` bit 1: config writes are refused (third-party firmware, or a locked config)."""
+        return bool(self.firmware_flags & FW_FLAG_CONFIG_READ_ONLY)
 
     @property
     def manufacturer_id_enum(self) -> BoardManufacturer | int:
@@ -231,7 +250,8 @@ class ManufacturerData:
             simple_config_display_index=int.from_bytes(data[6:8], "little"),
             simple_config_power_index=int.from_bytes(data[8:10], "little"),
             simple_config_configured_at=int.from_bytes(data[10:16], "little"),
-            reserved=data[16:22],
+            firmware_flags=data[16],
+            reserved=data[17:22],
         )
 
 

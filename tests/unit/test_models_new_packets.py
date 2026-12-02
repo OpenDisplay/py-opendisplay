@@ -375,7 +375,8 @@ class TestManufacturerSimpleConfig:
         assert mfr.simple_config_display_index == 6
         assert mfr.simple_config_power_index == 7
         assert mfr.simple_config_configured_at == 0x1234567890
-        assert len(mfr.reserved) == 6
+        assert mfr.firmware_flags == 0  # byte 16 (structs 2.15)
+        assert len(mfr.reserved) == 5  # bytes 17-21
 
     def test_serialize_round_trip(self):
         original = self._make_payload(driver=1, display=2, power=3, configured_at=1700000000)

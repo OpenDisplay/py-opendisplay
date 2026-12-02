@@ -27,12 +27,14 @@ from ..exceptions import (
     IdentNotSupportedError,
     InvalidResponseError,
     NoStoredConfigError,
+    NotPermittedError,
     OpenDisplayTimeoutError,
 )
 from ..firmware import updater
 from ..firmware.releases import can_roll_back
 from ..models.enums import FitMode, RefreshMode, Rotation
 from ..models.ident import IDENT_MIN_MAJOR
+from ..models.permissions import config_for_write
 from ..models.profile import DeviceProfile, build_profile
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
@@ -125,7 +127,17 @@ class ConfigView:
         return config
 
     def plan_migration(self, db: PanelDatabase | None = None) -> MigrationPlan:
-        """What the cached config needs before a firmware 3.0 device can draw (no I/O)."""
+        """What the cached config needs before a firmware 3.0 device can draw (no I/O).
+
+        Raises:
+            NotPermittedError: Presets are not offered for this display (third-party firmware, or a
+                read-only config; opendisplay_protocol.h § 11.7).
+        """
+        if not self._device.profile.permissions.presets:
+            raise NotPermittedError(
+                "Presets and drive data are not offered for this display: "
+                + ("it runs third-party firmware" if self._device.profile.third_party else "its config is read-only")
+            )
         return plan_migration(self.cached, self._device.profile, db or PanelDatabase.load())
 
     async def write(self, config: GlobalConfig) -> None:
@@ -135,10 +147,17 @@ class ConfigView:
         and answers nothing meanwhile. The write notes that redraw (``opendisplay.redraw``), so the
         read-back's replies are waited for, up to ``REDRAW_ALLOWANCE_S``.
 
+        The 0x02 ``firmware_flags`` byte follows the display (``config_for_write``): kept as read on
+        third-party firmware, a copied THIRD_PARTY bit cleared on OpenDisplay firmware.
+
         Raises:
             OpenDisplayTimeoutError: The device stayed silent after the write. The write itself
                 was acknowledged; only the read-back is missing.
+            ConfigReadOnlyError: The stored config is read-only; nothing was sent.
+            NotPermittedError: A third-party display and a config with presets or drive packets.
         """
+        profile = self._device.profile
+        config = config_for_write(config, self.cached, profile.firmware, profile.ident)
         if config.security_config is not None and config.security_config.only_wired_recovery:
             status = self._device.security.status
             if status is not None and status.state == SecState.CLAIMED:

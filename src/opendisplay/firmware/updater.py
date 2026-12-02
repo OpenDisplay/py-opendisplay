@@ -131,6 +131,10 @@ def _check_image(target: FirmwareTarget | int, image: bytes, ic_type: int | None
 
 def _check(device: Device, image: bytes) -> FirmwareTarget | int:
     """Step 1. Returns the target; raises :class:`UpdateRefusedError` with the reason."""
+    if not device.profile.permissions.firmware_update:  # third-party firmware (§ 11.7)
+        raise UpdateRefusedError(
+            "The display runs third-party firmware: OpenDisplay firmware updates are not offered for it"
+        )
     if device.profile.firmware["major"] < 3:
         raise UpdateRefusedError("The display runs firmware 2.x: the first move to 3.0 is the setup flow, not update()")
     target = _target(device)

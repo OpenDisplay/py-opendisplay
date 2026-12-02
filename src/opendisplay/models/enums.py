@@ -123,13 +123,21 @@ class ICType(IntEnum):
 
 
 class BoardManufacturer(IntEnum):
-    """Board manufacturer identifiers."""
+    """Board manufacturer identifiers (``OD_MANUFACTURER_*``, structs 2.15).
+
+    The registered vendor of a third-party display's firmware too (opendisplay_protocol.h § 11.7).
+    """
 
     DIY = 0
     SEEED = 1
     WAVESHARE = 2
     SOLUM = 3
+    SOL = 3  # the protocol's name for it (OD_MANUFACTURER_SOL)
     OPENDISPLAY = 4
+    SOLDERED = 5
+    GOOD_DISPLAY = 6
+    ROCKBASE = 7
+    PAPERLESSPAPER = 8
 
 
 class DIYBoardType(IntEnum):
@@ -427,6 +435,10 @@ MANUFACTURER_NAMES: Final[dict[BoardManufacturer, str]] = {
     BoardManufacturer.WAVESHARE: "Waveshare",
     BoardManufacturer.SOLUM: "Solum",
     BoardManufacturer.OPENDISPLAY: "OpenDisplay",
+    BoardManufacturer.SOLDERED: "Soldered Electronics",
+    BoardManufacturer.GOOD_DISPLAY: "Good Display",
+    BoardManufacturer.ROCKBASE: "RockBase IoT",
+    BoardManufacturer.PAPERLESSPAPER: "paperlesspaper",
 }
 
 _BOARD_TYPE_NAMES_DIY: Final[dict[DIYBoardType, str]] = {

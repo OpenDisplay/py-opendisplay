@@ -197,6 +197,7 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
                 "simple_config_display_index": str(mfr.simple_config_display_index),
                 "simple_config_power_index": str(mfr.simple_config_power_index),
                 "simple_config_configured_at": str(mfr.simple_config_configured_at),
+                "firmware_flags": f"0x{mfr.firmware_flags:x}",
                 "reserved": "0x0",
             },
         }
@@ -602,7 +603,8 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
                 simple_config_display_index=_parse_int(fields.get("simple_config_display_index", "0")),
                 simple_config_power_index=_parse_int(fields.get("simple_config_power_index", "0")),
                 simple_config_configured_at=_parse_int(fields.get("simple_config_configured_at", "0")),
-                reserved=bytes(6),  # Fixed size
+                firmware_flags=_parse_int(fields.get("firmware_flags", "0")),  # absent in web-tool JSON
+                reserved=bytes(5),
             )
 
         elif packet_id == 4:  # 0x04 = power_option
