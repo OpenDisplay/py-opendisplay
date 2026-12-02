@@ -1,5 +1,20 @@
 # Changelog
 
+## [8.8.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.7.0...v8.8.0) (2026-12-02)
+
+
+### Features
+
+* third-party firmware and read-only configs (OpenDisplay standard § 11.7) ([1f7bde4](https://github.com/OpenDisplay/py-opendisplay/commit/1f7bde4bf544d9967c3dcd2d5d34aef96bb5966f)), closes [#284](https://github.com/OpenDisplay/py-opendisplay/issues/284)
+
+
+### Bug Fixes
+
+* connect and identify displays as the OpenDisplay standard says ([43a9608](https://github.com/OpenDisplay/py-opendisplay/commit/43a960803c61b047d0bae9f01bce532b5531acb1)), closes [#284](https://github.com/OpenDisplay/py-opendisplay/issues/284)
+* map BWRY and GRAY4 codes as the OpenDisplay standard says ([d80dad7](https://github.com/OpenDisplay/py-opendisplay/commit/d80dad791072628186eb2f7c0a07030f479f9864)), closes [#284](https://github.com/OpenDisplay/py-opendisplay/issues/284)
+* refuse the frame layouts the OpenDisplay standard does not allow ([ccca403](https://github.com/OpenDisplay/py-opendisplay/commit/ccca403d3a797f12971b0e2ffd962d5065b147f5)), closes [#284](https://github.com/OpenDisplay/py-opendisplay/issues/284)
+* upload as the OpenDisplay standard says ([83a5a77](https://github.com/OpenDisplay/py-opendisplay/commit/83a5a77fa21a8f1584eda2e501a66467b8fb9dab)), closes [#284](https://github.com/OpenDisplay/py-opendisplay/issues/284)
+
 ## [8.7.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.6.0...v8.7.0) (2026-12-01)
 
 
