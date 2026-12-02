@@ -369,6 +369,14 @@ await device.upload_image(
 
 Note: Fast refresh support varies by display hardware. Color and grayscale displays only support full refresh.
 
+After an upload the library waits up to 130 s for the display to report the refresh
+(`TIMEOUT_REFRESH`), the OpenDisplay standard's minimum: a display answers within 120 s, and
+older ESP32 firmware's refresh loop can take about 126 s. A display that refuses an upload because
+its panel is busy (`[FF][70][09][00]`) is asked once more after 5 s; a second refusal raises
+`PanelBusyError`. A config whose colour scheme the library cannot encode (9 and 10 are never a
+display scheme) makes `upload_image()` raise `ImageEncodingError` naming the scheme, before anything
+is sent.
+
 ## Partial Updates
 
 B/W (MONO) panels with `partial_update_support` in their device config can update
@@ -475,6 +483,9 @@ async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF") as device:
 **Note:** Many configuration changes (rotation, pin assignments, IC type) require a device reboot to take effect.
 `write_config()` requires `system`, `manufacturer`, `power`, and at least one display.
 When present, optional `wifi_config` (packet `0x26`) is preserved on write.
+A display whose config is read-only (third-party firmware, or an OpenDisplay config locked with
+`firmware_flags` CONFIG_READ_ONLY) refuses the write with `ConfigReadOnlyError`; nothing is stored,
+and retrying does not help. It refuses `clear_config()` with `ConfigClearError`.
 
 #### JSON Import/Export
 

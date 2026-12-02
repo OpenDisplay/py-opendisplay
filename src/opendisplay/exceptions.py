@@ -267,9 +267,31 @@ class ConfigWriteBusyError(ProtocolError):
 
 
 class ConfigClearError(ProtocolError):
-    """The device refused or failed to erase its stored config (CONFIG_CLEAR 0x0045 NACK)."""
+    """The device refused or failed to erase its stored config (CONFIG_CLEAR 0x0045 NACK).
 
-    def __init__(self, message: str = "The device did not erase its config.") -> None:
+    A display whose config is read-only answers CONFIG_CLEAR this way too (protocol 2.9).
+    """
+
+    def __init__(
+        self, message: str = "The device did not erase its config (it may be read-only, or the erase failed)."
+    ) -> None:
+        super().__init__(message)
+
+
+class ConfigReadOnlyError(ProtocolError):
+    """The display's config cannot be written: ``[FF][41|42][02][00]`` (protocol 2.9, OD_ERR_CONFIG_READ_ONLY).
+
+    Third-party firmware that does not take config writes, or an OpenDisplay config locked with
+    ``firmware_flags`` CONFIG_READ_ONLY (until a factory reset or a reflash). Nothing was stored;
+    do not retry.
+    """
+
+    def __init__(
+        self,
+        message: str = (
+            "The display's config is read-only (third-party firmware, or a locked config); nothing was stored."
+        ),
+    ) -> None:
         super().__init__(message)
 
 

@@ -472,7 +472,8 @@ class Device:
             Its config is the one read on entry. When that config has no display, or its
             display has a colour scheme the legacy API does not know, ``legacy`` has no
             capabilities:
-            ``legacy.width`` and ``legacy.upload_image()`` raise "capabilities unknown".
+            ``legacy.width`` raises "capabilities unknown", and ``legacy.upload_image()`` raises
+            ``ImageEncodingError`` naming the scheme (no display at all: ``RuntimeError``).
             Use ``profile`` for what the device is. After a ``refresh()`` that finds the
             device changed, ``legacy`` can still hold the previous config (when the device now
             has none) or the previous capabilities; ``config.cached`` and ``profile`` are current.

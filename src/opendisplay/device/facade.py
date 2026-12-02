@@ -1399,8 +1399,9 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         Returns:
             Processed image that matches what is sent to the display.
         """
-        if not self._capabilities:
-            raise RuntimeError("Device capabilities unknown - interrogate first or provide config/capabilities")
+        if not self._capabilities and self._config is not None:  # the config's reason (e.g. scheme 9 or 10)
+            self._extract_capabilities_from_config()
+        self._ensure_capabilities()
         await self._learn_frame_layout_support()  # before the (slow) dither
 
         _LOGGER.info(

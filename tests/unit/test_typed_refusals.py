@@ -18,7 +18,9 @@ from test_pipe_write import ScriptedConn, make_config, make_device, make_region,
 
 from opendisplay import OpenDisplayDevice, PartialState, RefreshMode
 from opendisplay.exceptions import (
+    ConfigClearError,
     ConfigKeyMismatchError,
+    ConfigReadOnlyError,
     ConfigSecretNeedsClaimError,
     ConfigWriteBusyError,
     InvalidResponseError,
@@ -64,11 +66,39 @@ async def test_compressed_start_needs_migration_does_not_fall_back() -> None:
     assert _opcodes(conn) == [0x70]  # no second, uncompressed START
 
 
-async def test_direct_write_start_panel_busy() -> None:
-    dev, _ = make_device([bytes.fromhex("ff700900")], transmission_modes=ZIP_ONLY)
+BUSY = bytes.fromhex("ff700900")
+
+
+@pytest.fixture
+def busy_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The sleeps before a busy retry, recorded instead of slept."""
+    waits: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("opendisplay.device.upload.asyncio.sleep", fake_sleep)
+    return waits
+
+
+async def test_direct_write_start_busy_twice_raises_panel_busy(busy_waits: list[float]) -> None:
+    dev, conn = make_device([BUSY, BUSY], transmission_modes=ZIP_ONLY)
 
     with pytest.raises(PanelBusyError):
         await dev._uploader.execute_upload(b"\x00" * 8, RefreshMode.FULL, use_compression=False)
+
+    assert _opcodes(conn) == [0x70, 0x70]  # retried once, not more
+    assert busy_waits == [5.0]
+
+
+async def test_direct_write_start_busy_once_is_retried_after_5_s(busy_waits: list[float]) -> None:
+    """§ 11.2(12): panel busy, retry once after at least 5 s."""
+    dev, conn = make_device([BUSY, ACK_START, ACK_DATA, ACK_END, ACK_REFRESH], transmission_modes=ZIP_ONLY)
+
+    await dev._uploader.execute_upload(b"\x00" * 8, RefreshMode.FULL, use_compression=False)
+
+    assert _opcodes(conn) == [0x70, 0x70, 0x71, 0x72]
+    assert busy_waits and busy_waits[0] >= 5.0
 
 
 async def test_unknown_start_refusal_keeps_the_compressed_fallback() -> None:
@@ -185,6 +215,25 @@ async def test_config_write_busy() -> None:
 
     with pytest.raises(ConfigWriteBusyError):
         await dev.write_config(make_config())
+
+
+@pytest.mark.parametrize("frames", [["ff410200"], ["0041", "ff420200"]], ids=["first chunk", "later chunk"])
+async def test_config_write_read_only(frames: list[str]) -> None:
+    """Protocol 2.9: [FF][41|42][02][00] is a read-only config (third-party firmware, or a locked one)."""
+    config = _BG22_CONFIG if len(frames) > 1 else make_config()
+    dev, conn = make_device([bytes.fromhex(f) for f in frames])
+
+    with pytest.raises(ConfigReadOnlyError, match="read-only"):
+        await dev.write_config(config)
+
+    assert len(conn.written) == len(frames)  # not retried
+
+
+async def test_config_clear_refusal_names_read_only_as_a_cause() -> None:
+    dev, _ = make_device([bytes.fromhex("ff45")])
+
+    with pytest.raises(ConfigClearError, match="read-only"):
+        await dev.clear_config()
 
 
 async def test_config_write_other_refusal_is_unchanged() -> None:

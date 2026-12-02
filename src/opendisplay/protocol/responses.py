@@ -11,6 +11,7 @@ from ..exceptions import (
     AuthenticationRequiredError,
     AuthenticationSessionExistsError,
     ConfigKeyMismatchError,
+    ConfigReadOnlyError,
     ConfigSecretNeedsClaimError,
     ConfigWriteBusyError,
     DeepSleepRefusedError,
@@ -384,6 +385,9 @@ UPLOAD_START_NACK_PANEL_BUSY = 0x09
 CONFIG_WRITE_NACK_BUSY = 0x01
 # Firmware 3.0 security refusals (SECURITY_V2.md § 10.3/10.4). Provisional: defined in
 # Firmware_Unified shared/core/od_sec2_wire.h, not yet in the protocol header's section 4g.
+# Protocol 2.9: the config is read-only (third-party firmware, or a locked OpenDisplay config);
+# do not retry (OD_ERR_CONFIG_READ_ONLY).
+CONFIG_WRITE_NACK_READ_ONLY = 0x02
 CONFIG_WRITE_NACK_SECRET_NEEDS_CLAIM = 0x10
 CONFIG_WRITE_NACK_KEY_MISMATCH = 0x11
 
@@ -417,6 +421,7 @@ def raise_for_upload_start_refusal(opcode: int, err: int) -> None:
 
 _CONFIG_WRITE_REFUSALS: dict[int, type[ProtocolError]] = {
     CONFIG_WRITE_NACK_BUSY: ConfigWriteBusyError,
+    CONFIG_WRITE_NACK_READ_ONLY: ConfigReadOnlyError,
     CONFIG_WRITE_NACK_SECRET_NEEDS_CLAIM: ConfigSecretNeedsClaimError,
     CONFIG_WRITE_NACK_KEY_MISMATCH: ConfigKeyMismatchError,
 }
