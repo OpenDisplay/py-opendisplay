@@ -126,8 +126,11 @@ class ConfigView:
         self._cached = config
         return config
 
-    def plan_migration(self, db: PanelDatabase | None = None) -> MigrationPlan:
+    def plan_migration(self, db: PanelDatabase | None = None, *, experimental: bool = True) -> MigrationPlan:
         """What the cached config needs before a firmware 3.0 device can draw (no I/O).
+
+        ``experimental=False`` leaves the preset's experimental modes out (see
+        ``opendisplay.panels.plan_migration``).
 
         Raises:
             NotPermittedError: Presets are not offered for this display (third-party firmware, or a
@@ -138,7 +141,7 @@ class ConfigView:
                 "Presets and drive data are not offered for this display: "
                 + ("it runs third-party firmware" if self._device.profile.third_party else "its config is read-only")
             )
-        return plan_migration(self.cached, self._device.profile, db or PanelDatabase.load())
+        return plan_migration(self.cached, self._device.profile, db or PanelDatabase.load(), experimental=experimental)
 
     async def write(self, config: GlobalConfig) -> None:
         """Write ``config`` to the device, then refresh the profile from the device.

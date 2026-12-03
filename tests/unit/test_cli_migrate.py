@@ -151,6 +151,35 @@ def test_dry_run_prints_the_plan_and_writes_nothing(
     assert "0xB1" in text and "bytes" in text
 
 
+def test_dry_run_names_the_experimental_modes_it_writes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch(monkeypatch, _device(_plain()))
+
+    _migrate("--dry-run")
+
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "--no-experimental leaves them out" in text
+    assert "gray4" in " ".join(text.split())
+
+
+def test_no_experimental_writes_only_the_stock_modes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _device(_plain())
+    _patch(monkeypatch, device)
+
+    _migrate("--no-experimental", "--yes-untested")
+
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "Experimental modes left out: gray4" in text
+    assert "--no-experimental leaves them out" not in text
+    names = [m.name for m in device.written[0].display_modes]
+    assert names and "gray4" not in names
+
+
 def test_blocked_plan_exits_1_and_writes_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

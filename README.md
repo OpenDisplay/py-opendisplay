@@ -566,13 +566,19 @@ opendisplay migrate --device OD4064C9                     # write it, then read 
   install. The command prints which one it used.
 - `--panel ID` picks the panel (`panel_ic_type`) when the config does not say which one it is.
 - `--yes-untested` writes drive data not yet seen working on real glass without asking.
+- A panel's preset can carry experimental modes (for example `partial_bw`, `colour16`, `gray4`),
+  marked in their 0xAE tail. They are written with the stock modes, and the plan names them.
+  `--no-experimental` writes only the stock modes, without the experimental ones and the tables
+  and palettes only they use. This applies to drive data being written; a device that already
+  has drive data keeps it.
 - `--from-backup FILE` restores a backup instead of starting from the device's config. A backup
   that carries secrets (the 2.x key, a WiFi password, FindMy keys) is written inside the session
   of a claimed device; an unclaimed device does not store secrets, so it is refused there unless
   `--strip-secrets` writes the backup without them. Claim the display first to keep them.
 
 In Python, `dev.config.plan_migration()` returns the plan and `dev.config.write(config)` writes a
-config and reads it back. `plan_migration(db)` takes a database:
+config and reads it back. `plan_migration(experimental=False)` leaves the experimental modes out,
+and `plan.experimental_left_out` names them. `plan_migration(db)` takes a database:
 `await PanelDatabase.for_release(manifest, fetch)` builds it from a release (falling back to the
 bundled copy), `PanelDatabase.load()` is the bundled copy.
 

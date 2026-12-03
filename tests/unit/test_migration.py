@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import struct
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,16 @@ from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
 
 from opendisplay.models.config import GlobalConfig
 from opendisplay.models.enums import ICType
-from opendisplay.models.panel_drive import LengthPrefixedPacket
+from opendisplay.models.panel_drive import DisplayMode, LengthPrefixedPacket
 from opendisplay.models.profile import build_profile
 from opendisplay.panels import PanelDatabase, TargetClass
-from opendisplay.panels.migration import MigrationPlan, apply_migration, check_fits, plan_migration
+from opendisplay.panels.migration import (
+    MigrationPlan,
+    apply_migration,
+    check_fits,
+    plan_migration,
+    without_experimental_modes,
+)
 from opendisplay.protocol.config_parser import parse_config_response
 from opendisplay.protocol.config_serializer import serialize_config
 from opendisplay.protocol.responses import parse_read_ident
@@ -391,3 +398,86 @@ def test_native_board_drops_sequence_modes_but_keeps_its_own() -> None:
 
     assert (plan.needed, plan.reason) == (True, "remove packets a native-controller panel does not use")
     assert set(plan.remove) == set(stale) and plan.add == ()
+
+
+# ── experimental modes (0xAE tail bit 0): written by default, left out on request ──
+
+
+def _mode(
+    index: int, *, slots: tuple[int, ...] = (), experimental: bool = False, scrub: int = 0xFF
+) -> LengthPrefixedPacket:
+    """A display_mode body: one pass per slot (or one pass, no slot), a 1-byte sequence, a v1 tail."""
+    passes = max(len(slots), 1)
+    lut_slots = bytes(slots) + b"\xff" * (8 - len(slots))
+    head = struct.pack(
+        "<BB12sBBbbB8s8sH", 0, index, f"m{index}".encode(), 0xFF, passes, 0, 50, 0, lut_slots, bytes(8), 1
+    )
+    tail = bytes([1, 0x01 if experimental else 0x00, 0, scrub])
+    return LengthPrefixedPacket(number=0, packet_type=0xAE, body=head + b"\x00" + tail)
+
+
+def _lut(slot: int) -> LengthPrefixedPacket:
+    return LengthPrefixedPacket(number=0, packet_type=0xAF, body=bytes([0, slot, 0, 0, 0xAA]))
+
+
+def _palette(mode_index: int) -> LengthPrefixedPacket:
+    return LengthPrefixedPacket(number=0, packet_type=0xB0, body=bytes([0, mode_index, 0x01, 0]))
+
+
+_PANEL_B1 = LengthPrefixedPacket(number=0, packet_type=0xB1, body=bytes(13))
+
+
+def test_without_experimental_modes_drops_the_modes_their_tables_and_palettes() -> None:
+    stock, shared_table = _mode(0, slots=(0,)), _lut(0)
+    packets = (
+        _PANEL_B1,
+        stock,
+        _mode(1, slots=(1, 2), experimental=True),
+        _mode(2, slots=(0,), experimental=True),  # shares the stock mode's table
+        shared_table,
+        _lut(1),
+        _lut(0x80 | 2),  # bit 7: the table is stored deflated; the slot id is bits 0-3
+        _palette(0),
+        _palette(1),
+    )
+
+    kept, left_out = without_experimental_modes(packets)
+
+    assert kept == (_PANEL_B1, stock, shared_table, _palette(0))
+    assert left_out == ("m1", "m2")
+
+
+def test_without_experimental_modes_keeps_a_mode_a_kept_mode_scrubs_with() -> None:
+    packets = (_mode(0, scrub=1), _mode(1, slots=(3,), experimental=True), _lut(3))
+
+    assert without_experimental_modes(packets) == (packets, ())
+
+
+def test_without_experimental_modes_keeps_what_it_cannot_read() -> None:
+    unreadable = LengthPrefixedPacket(number=0, packet_type=0xAE, body=b"\x00\x01")
+    orphan_table = _lut(5)  # no mode names it: not ours to drop
+    packets = (_mode(0), unreadable, orphan_table)
+
+    assert without_experimental_modes(packets) == (packets, ())
+
+
+def test_migration_writes_experimental_modes_unless_left_out() -> None:
+    config = _esp32()
+    profile = build_profile(FW3, config, IDENT_NEEDS_MIGRATION)
+    entry = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT)
+    assert entry is not None
+    experimental = [
+        m.name
+        for m in (DisplayMode.from_body(p.body) for p in entry.packets if p.packet_type == 0xAE)
+        if m.ext is not None and m.ext.experimental
+    ]
+    assert experimental  # the preset has at least one
+
+    default = plan_migration(config, profile, DB)
+    stock_only = plan_migration(config, profile, DB, experimental=False)
+
+    assert default.add == entry.packets
+    assert default.experimental_left_out == ()
+    assert stock_only.experimental_left_out == tuple(experimental)
+    assert stock_only.add == without_experimental_modes(entry.packets)[0]
+    assert (stock_only.needed, stock_only.blocked) == (True, False)
