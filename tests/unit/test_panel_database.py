@@ -243,11 +243,14 @@ def test_a_mode_or_panel_tail_after_the_sequence_still_fits() -> None:
 
 
 def _compress_modes(packets: tuple[LengthPrefixedPacket, ...], tail: bytes = b"") -> list[LengthPrefixedPacket]:
-    """Store every 0xAE sequence deflated (structs 2.8), as Firmware_Unified's pdlib.py does."""
+    """Store every 0xAE sequence deflated (structs 2.8), as Firmware_Unified's pdlib.py does.
+
+    A sequence the release already ships deflated (bit 15 of its length) is kept as it is.
+    """
     out = []
     for p in packets:
-        if p.packet_type == 0xAE:
-            seq_len = p.body[35] | (p.body[36] << 8)
+        seq_len = p.body[35] | (p.body[36] << 8) if p.packet_type == 0xAE else 0
+        if p.packet_type == 0xAE and not seq_len & 0x8000:
             compressor = zlib.compressobj(9, zlib.DEFLATED, -10)
             z = compressor.compress(p.body[37 : 37 + seq_len]) + compressor.flush()
             body = p.body[:35] + (len(z) | 0x8000).to_bytes(2, "little") + z + tail
