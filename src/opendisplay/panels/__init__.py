@@ -7,6 +7,7 @@ from .migration import (
     check_fits,
     display_layout_fix,
     plan_migration,
+    without_compressed_modes,
     without_experimental_modes,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "display_layout_fix",
     "plan_migration",
     "target_class_for",
+    "without_compressed_modes",
     "without_experimental_modes",
 ]

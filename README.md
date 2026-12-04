@@ -571,6 +571,9 @@ opendisplay migrate --device OD4064C9                     # write it, then read 
   `--no-experimental` writes only the stock modes, without the experimental ones and the tables
   and palettes only they use. This applies to drive data being written; a device that already
   has drive data keeps it.
+- Modes whose drive sequence is stored deflated (protocol structs 2.8) are left out for firmware
+  that cannot inflate them: Firmware_Unified before 3.3.0 and nRF52811 firmware. That firmware
+  would treat them as absent. The plan names them (`plan.unsupported_left_out`).
 - `--from-backup FILE` restores a backup instead of starting from the device's config. A backup
   that carries secrets (the 2.x key, a WiFi password, FindMy keys) is written inside the session
   of a claimed device; an unclaimed device does not store secrets, so it is refused there unless

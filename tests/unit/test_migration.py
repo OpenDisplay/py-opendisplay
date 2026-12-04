@@ -11,6 +11,7 @@ from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
 
 from opendisplay.models.config import GlobalConfig
 from opendisplay.models.enums import ICType
+from opendisplay.models.firmware import FirmwareVersion
 from opendisplay.models.panel_drive import DisplayMode, LengthPrefixedPacket
 from opendisplay.models.profile import build_profile
 from opendisplay.panels import PanelDatabase, TargetClass
@@ -483,3 +484,49 @@ def test_migration_writes_experimental_modes_unless_left_out() -> None:
     assert stock_only.experimental_left_out == tuple(experimental)
     assert stock_only.add == without_experimental_modes(entry.packets)[0]
     assert (stock_only.needed, stock_only.blocked) == (True, False)
+
+
+# ── compressed sequences (structs 2.8): only firmware that inflates them gets them ──
+
+SPECTRA_73 = 0x0023  # its experimental modes ship deflated in the 3.3.x presets
+FW33: FirmwareVersion = {"major": 3, "minor": 3, "patch": 0, "sha": "0" * 40}
+
+
+def _compressed_names(packets: tuple[LengthPrefixedPacket, ...]) -> tuple[str, ...]:
+    modes = (DisplayMode.from_body(p.body) for p in packets if p.packet_type == 0xAE)
+    return tuple(m.name for m in modes if m.sequence_compressed)
+
+
+def test_firmware_before_3_3_is_not_given_modes_it_cannot_inflate() -> None:
+    config = _esp32(SPECTRA_73)
+    entry = DB.entry_for(SPECTRA_73, TargetClass.DEFAULT)
+    assert entry is not None
+    compressed = _compressed_names(entry.packets)
+    assert compressed  # the preset has some
+
+    plan = plan_migration(config, build_profile(FW3, config, IDENT_NEEDS_MIGRATION), DB)
+
+    assert (plan.needed, plan.blocked) == (True, False)
+    assert plan.unsupported_left_out == compressed
+    assert _compressed_names(plan.add) == ()
+    assert any(DisplayMode.from_body(p.body).mode_index == 0 for p in plan.add if p.packet_type == 0xAE)
+
+
+def test_firmware_3_3_is_given_its_compressed_modes() -> None:
+    config = _esp32(SPECTRA_73)
+
+    plan = plan_migration(config, build_profile(FW33, config, IDENT_NEEDS_MIGRATION), DB)
+
+    assert plan.unsupported_left_out == ()
+    assert plan.add == DB.entry_for(SPECTRA_73, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
+
+
+def test_a_mode_left_out_as_experimental_is_not_also_named_as_unsupported() -> None:
+    config = _esp32(SPECTRA_73)
+
+    plan = plan_migration(config, build_profile(FW3, config, IDENT_NEEDS_MIGRATION), DB, experimental=False)
+
+    assert plan.unsupported_left_out == ()
+    assert set(_compressed_names(DB.entry_for(SPECTRA_73, TargetClass.DEFAULT).packets)) <= set(  # type: ignore[union-attr]
+        plan.experimental_left_out
+    )

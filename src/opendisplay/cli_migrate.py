@@ -113,6 +113,11 @@ def _print_plan(plan: MigrationPlan) -> None:
         )
     if plan.experimental_left_out:
         _console.print("Experimental modes left out: " + ", ".join(plan.experimental_left_out))
+    if plan.unsupported_left_out:
+        _console.print(
+            "Modes left out because this firmware cannot run them (stored deflated; Firmware_Unified "
+            "3.3.0 or later can): " + ", ".join(plan.unsupported_left_out)
+        )
 
 
 def _experimental_names(packets: tuple[LengthPrefixedPacket, ...]) -> list[str]:
