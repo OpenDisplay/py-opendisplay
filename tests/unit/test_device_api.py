@@ -395,6 +395,24 @@ async def test_a_reboot_notes_a_redraw(fake_transport) -> None:
     assert redraw.remaining(ADDRESS) > 0
 
 
+async def test_a_reboot_whose_write_is_cut_off_by_the_reset_succeeds(fake_transport) -> None:
+    """The device resets before it confirms the write: the link drops under the write itself."""
+    fake = _with_address(fake_transport([]))
+    device = OpenDisplayDevice(transport=fake, auto_interrogate=False)
+    await device.__aenter__()
+
+    async def dropped(data: bytes, response: bool = True, drain_stale: bool = True) -> None:
+        fake.written.append(data)
+        raise BLEConnectionError("link dropped")
+
+    fake.write_command = dropped
+
+    await device.reboot()
+
+    assert fake.written  # the command went out
+    assert redraw.remaining(ADDRESS) > 0
+
+
 def test_conflicting_addressing_is_rejected() -> None:  # Review Focus 5
     with pytest.raises(ValueError, match="exactly one addressing mode"):
         opendisplay.connect("AA:BB:CC:DD:EE:FF", host="10.0.0.5")
