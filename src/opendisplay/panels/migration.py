@@ -26,12 +26,17 @@ from ..models.firmware_form import config_for_firmware, knows_frame_layout
 from ..models.frame_layout import FrameLayout
 from ..models.ident import FirmwareTarget
 from ..models.panel_drive import (
+    LUT_SLOT_ID_MASK,
+    LUT_SLOT_NONE,
     MODE_SEQ_LEN_MASK,
     PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_LUT,
     PACKET_TYPE_DISPLAY_MODE,
     PACKET_TYPE_DISPLAY_PANEL,
+    DisplayCalibration,
+    DisplayLut,
+    DisplayMode,
     LengthPrefixedPacket,
 )
 from ..models.profile import DeviceProfile, Generation
@@ -80,6 +85,8 @@ class MigrationPlan:  # pylint: disable=too-many-instance-attributes
             it changes (a Firmware_NRF 2.x id, or a panel the caller named).
         frame_layout: The frame layout written into the display's 0x20, when the entry's
             ``frame_layout`` differs from the stored one (firmware 3.2 and later).
+        experimental_left_out: The names of the experimental modes the caller left out
+            (``experimental=False``); empty when every mode is written.
     """
 
     needed: bool
@@ -93,6 +100,68 @@ class MigrationPlan:  # pylint: disable=too-many-instance-attributes
     needs_confirmation: bool = False
     remap_panel_ic_type: int | None = None
     frame_layout: FrameLayout | None = None
+    experimental_left_out: tuple[str, ...] = ()
+
+
+def without_experimental_modes(
+    packets: Sequence[LengthPrefixedPacket],
+) -> tuple[tuple[LengthPrefixedPacket, ...], tuple[str, ...]]:
+    """``packets`` without their experimental modes (0xAE tail bit 0), and those modes' names.
+
+    A mode goes with the 0xAF tables only experimental modes name in ``lut_slots`` and the 0xB0
+    palette of its index. A mode a kept mode scrubs with stays, and so does anything this cannot
+    read, and a table no mode names. 0xB1 ``mode_count`` is left as it is: the firmware counts the
+    0xAE packets present, and an index without one reads as absent (od_epd_cfg.c).
+    """
+    modes: dict[tuple[int, int], DisplayMode] = {}
+    for p in packets:
+        if p.packet_type == PACKET_TYPE_DISPLAY_MODE:
+            try:
+                mode = DisplayMode.from_body(p.body)
+            except ValueError:
+                continue
+            modes.setdefault((mode.instance_number, mode.mode_index), mode)
+    dropped = {key for key, mode in modes.items() if mode.ext is not None and mode.ext.experimental}
+    while True:  # a kept mode's scrub keeps its target
+        needed = {
+            (key[0], mode.ext.scrub_before)
+            for key, mode in modes.items()
+            if key not in dropped and mode.ext is not None and mode.ext.scrub_before is not None
+        }
+        if not dropped & needed:
+            break
+        dropped -= needed
+    if not dropped:
+        return tuple(packets), ()
+
+    def slots(keep: bool) -> set[tuple[int, int]]:
+        return {
+            (key[0], slot & LUT_SLOT_ID_MASK)
+            for key, mode in modes.items()
+            if (key not in dropped) is keep
+            for slot in mode.lut_slots
+            if slot != LUT_SLOT_NONE
+        }
+
+    dropped_slots = slots(keep=False) - slots(keep=True)
+
+    def goes(p: LengthPrefixedPacket) -> bool:
+        try:
+            if p.packet_type == PACKET_TYPE_DISPLAY_MODE:
+                mode = DisplayMode.from_body(p.body)
+                return (mode.instance_number, mode.mode_index) in dropped
+            if p.packet_type == PACKET_TYPE_DISPLAY_LUT:
+                lut = DisplayLut.from_body(p.body)
+                return (lut.instance_number, lut.lut_slot & LUT_SLOT_ID_MASK) in dropped_slots
+            if p.packet_type == PACKET_TYPE_DISPLAY_CALIBRATION:
+                palette = DisplayCalibration.from_body(p.body)
+                return (palette.instance_number, palette.mode_index) in dropped
+        except ValueError:
+            return False
+        return False
+
+    names = tuple(modes[key].name for key in sorted(dropped))
+    return tuple(p for p in packets if not goes(p)), names
 
 
 # Any firmware that reads the frame layout: the form a preset's layout is compared in.
@@ -253,6 +322,7 @@ def plan_migration(
     db: PanelDatabase,
     *,
     panel_ic_type: int | None = None,
+    experimental: bool = True,
 ) -> MigrationPlan:
     """Decide what a config needs before a firmware 3.0 device can draw (od-v3.js ``planMigration``).
 
@@ -261,8 +331,11 @@ def plan_migration(
         profile: The device's profile; its target picks the class, its identity the limits.
         db: The panel database.
         panel_ic_type: The panel to migrate to, overriding the config's.
+        experimental: Write the preset's experimental modes (0xAE tail bit 0) too. ``False``
+            writes only its stock modes (``without_experimental_modes``). Drive data already
+            on the device is not changed by this.
     """
-    plan = _plan(config, profile, db, panel_ic_type)
+    plan = _plan(config, profile, db, panel_ic_type, experimental)
     if config is not None and profile.generation is Generation.V3:
         plan = _with_display_fix(plan, config, profile, db)
     if plan.blocked and profile.target is None:
@@ -275,6 +348,7 @@ def _plan(  # pylint: disable=too-many-return-statements
     profile: DeviceProfile,
     db: PanelDatabase,
     panel_ic_type: int | None,
+    experimental: bool,
 ) -> MigrationPlan:
     target_class = target_class_for(profile.target)
     plan = MigrationPlan(needed=False, blocked=False, reason="", panel_ic_type=None, target_class=target_class)
@@ -293,7 +367,8 @@ def _plan(  # pylint: disable=too-many-return-statements
 
     native = db.native_controller_for(panel)
     if native is not None:
-        return _plan_native(plan, config, native, profile)
+        plan = _plan_native(plan, config, native, profile)
+        return plan if experimental else _left_out(plan)
     if not needs_drive_data(panel):
         return dataclasses.replace(plan, remap_panel_ic_type=None, reason="this panel is not driven by drive packets")
 
@@ -335,11 +410,19 @@ def _plan(  # pylint: disable=too-many-return-statements
         add=entry.packets,
         needs_confirmation=entry.verified != "glass",
     )
+    if not experimental:
+        plan = _left_out(plan)
     problems = check_fits(_apply(config, plan), profile, caps=db.caps)
     if problems:
         reason = f"panel {panel:#06x}'s drive data does not fit this device: " + "; ".join(problems)
         return dataclasses.replace(plan, blocked=True, reason=reason)
     return plan
+
+
+def _left_out(plan: MigrationPlan) -> MigrationPlan:
+    """``plan`` adding only stock modes, naming the experimental ones it leaves out."""
+    add, names = without_experimental_modes(plan.add)
+    return dataclasses.replace(plan, add=add, experimental_left_out=names)
 
 
 def _without(

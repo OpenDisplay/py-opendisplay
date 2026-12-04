@@ -16,7 +16,7 @@ from .firmware.download import ReleaseDownloader
 from .models.config import GlobalConfig
 from .models.config_json import config_from_json, config_to_json
 from .models.firmware_form import config_for_firmware
-from .models.panel_drive import LengthPrefixedPacket
+from .models.panel_drive import DisplayMode, LengthPrefixedPacket
 from .panels import MigrationPlan, PanelDatabase, PanelEntry, apply_migration, plan_migration
 from .protocol import config_parser as packet_ids
 from .protocol.config_serializer import serialize_config
@@ -106,6 +106,27 @@ def _print_plan(plan: MigrationPlan) -> None:
         _console.print(f"  Add    {_describe(packet)}")
     for packet in plan.remove:
         _console.print(f"  Remove {_describe(packet)}")
+    experimental = _experimental_names(plan.add)
+    if experimental:
+        _console.print(
+            "Experimental modes (checked on few panels; --no-experimental leaves them out): " + ", ".join(experimental)
+        )
+    if plan.experimental_left_out:
+        _console.print("Experimental modes left out: " + ", ".join(plan.experimental_left_out))
+
+
+def _experimental_names(packets: tuple[LengthPrefixedPacket, ...]) -> list[str]:
+    names = []
+    for packet in packets:
+        if packet.packet_type != 0xAE:
+            continue
+        try:
+            mode = DisplayMode.from_body(packet.body)
+        except ValueError:
+            continue
+        if mode.ext is not None and mode.ext.experimental:
+            names.append(mode.name)
+    return names
 
 
 # ── backup-config ────────────────────────────────────────────────────────────
@@ -168,6 +189,12 @@ def add_migrate_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p.add_argument("--release", metavar="TAG", help="Take the drive data from this release (default: the latest)")
     p.add_argument(
         "--offline", action="store_true", help="Use the drive data bundled with py-opendisplay, without a download"
+    )
+    p.add_argument(
+        "--no-experimental",
+        dest="experimental",
+        action="store_false",
+        help="Write only the preset's stock modes, without its experimental ones",
     )
     p.set_defaults(func=_cmd_migrate, parser=p)
 
@@ -252,7 +279,7 @@ async def _migrate_connected(dev: Any, args: argparse.Namespace, backup: GlobalC
 
     db = await _panel_database(args)
     _console.print(f"Drive data: {db.source}")
-    plan = plan_migration(start, profile, db, panel_ic_type=args.panel)
+    plan = plan_migration(start, profile, db, panel_ic_type=args.panel, experimental=args.experimental)
     if plan.blocked:
         _error(plan.reason)
     _console.print(plan.reason)
