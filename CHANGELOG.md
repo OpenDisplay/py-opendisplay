@@ -1,5 +1,20 @@
 # Changelog
 
+## [8.9.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.8.0...v8.9.0) (2026-12-04)
+
+
+### Features
+
+* let a migration leave out a preset's experimental modes ([5c84cd8](https://github.com/OpenDisplay/py-opendisplay/commit/5c84cd8ad20ae6da45be7a8099e596a4ca4a1258))
+
+
+### Bug Fixes
+
+* a reboot whose write the reset cuts off is not an error ([7535786](https://github.com/OpenDisplay/py-opendisplay/commit/753578625e2bc66f4fd68d2c17b7a5c3f1862e34))
+* leave out drive modes the device's firmware cannot inflate ([78af984](https://github.com/OpenDisplay/py-opendisplay/commit/78af9842f8556df78604542614708490788f59aa))
+* say why a migration rewrites drive data when a panel is named ([62f1d42](https://github.com/OpenDisplay/py-opendisplay/commit/62f1d42b3624359e6add79cebd63e9e0d045a04c))
+* update the bundled panel drive database to release 3.3.2 ([4d874d8](https://github.com/OpenDisplay/py-opendisplay/commit/4d874d803c33eeadff9c12a50a3f664c6699c0ea))
+
 ## [8.8.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.7.0...v8.8.0) (2026-12-02)
 
 
