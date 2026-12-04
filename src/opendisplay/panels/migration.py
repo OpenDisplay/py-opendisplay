@@ -400,8 +400,12 @@ def _plan(  # pylint: disable=too-many-return-statements
         reason = "config has no drive packets (carried over from 2.x)"
     elif present_problems:
         reason = "stored drive packets do not run on this target (" + "; ".join(present_problems) + ")"
-    else:
+    elif device_says:
         reason = "device asked for migration"
+    elif remap is not None:
+        reason = f"the display's panel becomes {remap:#06x}, with its drive data"
+    else:
+        reason = f"panel {panel:#06x} was named: its drive data is written again"
     plan = dataclasses.replace(
         plan,
         entry=entry,

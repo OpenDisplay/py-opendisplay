@@ -177,6 +177,7 @@ def test_panel_override_replaces_existing_drive_packets() -> None:
     plan = plan_migration(migrated, build_profile(FW3, migrated, None), DB, panel_ic_type=GLASS_PANEL)
 
     assert plan.needed and not plan.blocked
+    assert plan.reason == "the display's panel becomes 0x001e, with its drive data"
     assert plan.remove == old
     assert plan.add == DB.entry_for(GLASS_PANEL, TargetClass.DEFAULT).packets  # type: ignore[union-attr]
     assert plan.remap_panel_ic_type == GLASS_PANEL
@@ -317,6 +318,7 @@ def test_naming_the_configured_panel_rewrites_its_drive_data() -> None:
 
     assert (plan.needed, plan.blocked, plan.remap_panel_ic_type) == (True, False, None)
     assert plan.remove == tuple(config.length_prefixed_packets)
+    assert plan.reason == "panel 0x0045 was named: its drive data is written again"
 
 
 def test_a_block_without_an_identity_says_the_restrictive_class_was_assumed() -> None:  # review M5
