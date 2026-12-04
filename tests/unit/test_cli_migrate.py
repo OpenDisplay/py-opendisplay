@@ -180,6 +180,19 @@ def test_no_experimental_writes_only_the_stock_modes(
     assert names and "gray4" not in names
 
 
+def test_dry_run_names_the_modes_this_firmware_cannot_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch(monkeypatch, _device(_plain(0x0023)))  # firmware 3.0: no inflater for 0xAE sequences
+
+    _migrate("--dry-run")
+
+    out = capsys.readouterr()
+    text = " ".join((out.out + out.err).split())
+    assert "Modes left out because this firmware cannot run them" in text
+    assert "colour24" in text.split("cannot run them", 1)[1]
+
+
 def test_blocked_plan_exits_1_and_writes_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

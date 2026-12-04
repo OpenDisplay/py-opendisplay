@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -87,6 +87,9 @@ class MigrationPlan:  # pylint: disable=too-many-instance-attributes
             ``frame_layout`` differs from the stored one (firmware 3.2 and later).
         experimental_left_out: The names of the experimental modes the caller left out
             (``experimental=False``); empty when every mode is written.
+        unsupported_left_out: The names of the modes left out because this firmware cannot run
+            them: their sequence is stored deflated (structs 2.8), which Firmware_Unified inflates
+            from 3.3.0 on and nRF52811 firmware not at all.
     """
 
     needed: bool
@@ -101,6 +104,12 @@ class MigrationPlan:  # pylint: disable=too-many-instance-attributes
     remap_panel_ic_type: int | None = None
     frame_layout: FrameLayout | None = None
     experimental_left_out: tuple[str, ...] = ()
+    unsupported_left_out: tuple[str, ...] = ()
+
+
+#: The first Firmware_Unified release that inflates a deflated 0xAE sequence (structs 2.8). An
+#: older one reads the stored length as past the body and treats the mode as absent.
+INFLATE_FIRMWARE: Final = (3, 3)
 
 
 def without_experimental_modes(
@@ -108,11 +117,28 @@ def without_experimental_modes(
 ) -> tuple[tuple[LengthPrefixedPacket, ...], tuple[str, ...]]:
     """``packets`` without their experimental modes (0xAE tail bit 0), and those modes' names.
 
-    A mode goes with the 0xAF tables only experimental modes name in ``lut_slots`` and the 0xB0
+    A mode goes with the 0xAF tables only the modes left out name in ``lut_slots`` and the 0xB0
     palette of its index. A mode a kept mode scrubs with stays, and so does anything this cannot
     read, and a table no mode names. 0xB1 ``mode_count`` is left as it is: the firmware counts the
     0xAE packets present, and an index without one reads as absent (od_epd_cfg.c).
     """
+    return _without_modes(packets, lambda mode: mode.ext is not None and mode.ext.experimental)
+
+
+def without_compressed_modes(
+    packets: Sequence[LengthPrefixedPacket],
+) -> tuple[tuple[LengthPrefixedPacket, ...], tuple[str, ...]]:
+    """``packets`` without the modes whose sequence is stored deflated, and those modes' names.
+
+    For firmware that cannot inflate them (see :data:`INFLATE_FIRMWARE`); the rest is as in
+    :func:`without_experimental_modes`.
+    """
+    return _without_modes(packets, lambda mode: mode.sequence_compressed)
+
+
+def _without_modes(
+    packets: Sequence[LengthPrefixedPacket], leave_out: Callable[[DisplayMode], bool]
+) -> tuple[tuple[LengthPrefixedPacket, ...], tuple[str, ...]]:
     modes: dict[tuple[int, int], DisplayMode] = {}
     for p in packets:
         if p.packet_type == PACKET_TYPE_DISPLAY_MODE:
@@ -121,7 +147,7 @@ def without_experimental_modes(
             except ValueError:
                 continue
             modes.setdefault((mode.instance_number, mode.mode_index), mode)
-    dropped = {key for key, mode in modes.items() if mode.ext is not None and mode.ext.experimental}
+    dropped = {key for key, mode in modes.items() if leave_out(mode)}
     while True:  # a kept mode's scrub keeps its target
         needed = {
             (key[0], mode.ext.scrub_before)
@@ -336,11 +362,28 @@ def plan_migration(
             on the device is not changed by this.
     """
     plan = _plan(config, profile, db, panel_ic_type, experimental)
+    if plan.add and not _inflates_sequences(profile):
+        add, names = without_compressed_modes(plan.add)
+        plan = dataclasses.replace(plan, add=add, unsupported_left_out=names)
     if config is not None and profile.generation is Generation.V3:
         plan = _with_display_fix(plan, config, profile, db)
     if plan.blocked and profile.target is None:
         return dataclasses.replace(plan, reason=plan.reason + UNKNOWN_TARGET_NOTE)
     return plan
+
+
+def _inflates_sequences(profile: DeviceProfile) -> bool:
+    """Whether the device runs a deflated 0xAE sequence; ``True`` where that is not known.
+
+    nRF52811 firmware has no inflater; Firmware_Unified has one from :data:`INFLATE_FIRMWARE` on.
+    Third-party firmware and an unknown target are left alone.
+    """
+    if profile.third_party or profile.target is None:
+        return True
+    if target_class_for(profile.target) is TargetClass.NRF52811:
+        return False
+    firmware = profile.firmware
+    return (firmware["major"], firmware["minor"]) >= INFLATE_FIRMWARE
 
 
 def _plan(  # pylint: disable=too-many-return-statements
@@ -400,8 +443,12 @@ def _plan(  # pylint: disable=too-many-return-statements
         reason = "config has no drive packets (carried over from 2.x)"
     elif present_problems:
         reason = "stored drive packets do not run on this target (" + "; ".join(present_problems) + ")"
-    else:
+    elif device_says:
         reason = "device asked for migration"
+    elif remap is not None:
+        reason = f"the display's panel becomes {remap:#06x}, with its drive data"
+    else:
+        reason = f"panel {panel:#06x} was named: its drive data is written again"
     plan = dataclasses.replace(
         plan,
         entry=entry,

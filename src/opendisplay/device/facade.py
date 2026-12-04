@@ -839,14 +839,15 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             begin advertising again after the reset completes (typically
             within a few seconds).
 
-        Raises:
-            OpenDisplayConnectionError: If command cannot be sent
+        A write the reset cuts off (a connection error or timeout before the device confirms it)
+        is expected, as with :meth:`trigger_dfu_bootloader`; the command arrived.
         """
         _LOGGER.debug("Sending reboot command to device %s", self.mac_address)
 
-        # Build and send reboot command
-        cmd = build_reboot_command()
-        await self._channel.write(cmd)
+        try:
+            await self._channel.write(build_reboot_command())
+        except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
+            _LOGGER.debug("Reboot write not confirmed (expected: the device resets first): %s", exc)
         redraw.mark_redrawing(*self._redraw_keys())  # the boot screen is drawn before Bluetooth starts
 
         # Device will reset immediately - no ACK expected
