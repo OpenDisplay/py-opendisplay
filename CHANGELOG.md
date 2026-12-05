@@ -5,7 +5,6 @@
 
 ### Bug Fixes
 
-* close the BLE client in disconnect() after a link drop ([545e320](https://github.com/OpenDisplay/py-opendisplay/commit/545e3203ae84d920706bbcd5021e75f157db5b3a))
 * close the BLE client in disconnect() after a link drop ([acd95a9](https://github.com/OpenDisplay/py-opendisplay/commit/acd95a9179631678684976291b147abed6494575))
 
 ## [8.9.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.8.0...v8.9.0) (2026-12-04)
