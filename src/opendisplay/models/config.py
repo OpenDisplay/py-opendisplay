@@ -281,7 +281,32 @@ class PowerOption:
     charger_flags: int  # uint8 bitfield (bit0/bit1 active-low)
     min_wake_time_seconds: int  # uint16 (0 -> firmware default 120 s)
     screen_timeout_seconds: int  # uint8 EPD keep-alive; fw clamps to 30, forced 0 on AXP2101
+    # reserved[0] (offset 26) is wake_info_byte_index since structs 2.16 (see
+    # published_wake_info_byte_index). It stays in the raw blob so config
+    # round-trips are byte-exact.
     reserved: bytes = b""  # 4 bytes (offsets 26-29); empty = all zero
+
+    # sleep_flags bit 1: publish the 4-byte MsdWakeInfo block (structs 2.16).
+    SLEEP_FLAG_ADV_WAKE_INFO: ClassVar[int] = 0x02
+    # Last start index at which the 4-byte block fits the 11-byte dynamic area.
+    MAX_WAKE_INFO_BYTE_INDEX: ClassVar[int] = 7
+
+    @property
+    def wake_info_byte_index(self) -> int:
+        """Raw PowerOption.wake_info_byte_index (offset 26)."""
+        return self.reserved[0] if self.reserved else 0
+
+    @property
+    def published_wake_info_byte_index(self) -> int | None:
+        """Start of the MsdWakeInfo block in the dynamic data, or None if not published.
+
+        The block is published only when sleep_flags has SLEEP_FLAG_ADV_WAKE_INFO
+        and the index leaves room for 4 bytes.
+        """
+        if not self.sleep_flags & self.SLEEP_FLAG_ADV_WAKE_INFO:
+            return None
+        index = self.wake_info_byte_index
+        return index if index <= self.MAX_WAKE_INFO_BYTE_INDEX else None
 
     @property
     def battery_mah(self) -> int:
