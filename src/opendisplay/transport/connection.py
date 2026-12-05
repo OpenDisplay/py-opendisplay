@@ -26,6 +26,9 @@ _LOGGER = logging.getLogger(__name__)
 # genuinely broken link drops instead of looping.
 MAX_CACHE_RETRIES = 2
 
+# Ceiling on closing a client whose link already dropped (see disconnect()).
+DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
+
 
 class BLEConnection:
     """Manages BLE connection to OpenDisplay device.
@@ -263,6 +266,22 @@ class BLEConnection:
             finally:
                 self._notification_characteristic = None
                 self._client = None
+        elif self._client is not None:
+            # The link dropped underneath us, but the client must still be closed:
+            # bleak's BlueZ backend opens one D-Bus connection per client and closes
+            # it only in disconnect(), not on a remote drop. BlueZ re-arms a leaked
+            # connection's notify session on the next connect to the same device,
+            # and every notification then arrives once more per leak
+            # (OpenDisplay/Home_Assistant_Integration#187).
+            client = self._client
+            self._notification_characteristic = None
+            self._client = None
+            _LOGGER.debug("Closing client for %s after a link drop", self.mac_address)
+            try:
+                # Bounded: a proxy may wait for a disconnect the dead link never confirms.
+                await asyncio.wait_for(client.disconnect(), DROPPED_CLIENT_CLOSE_TIMEOUT)
+            except Exception as e:  # noqa: BLE001 - best-effort; the link is gone
+                _LOGGER.debug("Closing dropped client failed: %r", e)
         # Outside the branch: the link can already be down (dropped underneath us,
         # or a second disconnect()) and still have left frames queued. Not all
         # bleak backends invoke disconnected_callback for a caller-initiated
