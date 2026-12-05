@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
@@ -112,11 +112,16 @@ class ImageState:
     bootable: bool
 
 
+Unlock = Callable[[], Awaitable[None]]
+"""Unlocks SMP for the next link, where the firmware shows it for one link only (a claimed nRF)."""
+
+
 class SmpClient:
     """One SMP link to a display. Use through :func:`session`."""
 
-    def __init__(self, ble_device: BLEDevice) -> None:
+    def __init__(self, ble_device: BLEDevice, *, unlock: Unlock | None = None) -> None:
         self._ble_device = ble_device
+        self._unlock = unlock
         self._client: Any = None
         self._characteristic: Any = None
         self._replies: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -145,20 +150,27 @@ class SmpClient:
         """Connect, find the SMP characteristic, subscribe, and read the device's buffer size.
 
         Raises:
-            SmpError: The display has no SMP service (it does not run firmware 3.x).
+            SmpError: The display offers no SMP service.
         """
         client = await self._link()
         characteristic = client.services.get_characteristic(SMP_CHARACTERISTIC_UUID)
         if characteristic is None and await client.clear_cache():
             # A service table cached before the device ran 3.0 has no SMP service (an ESPHome
-            # proxy keeps one per MAC; seen on the Bedroom proxy). Forget it and discover again.
+            # proxy keeps one per MAC; seen on the Bedroom proxy), and so does one read while a
+            # claimed nRF hid the service. Forget it and discover again. On a claimed nRF the
+            # unlock covered only the link just closed (od_smp_lock.h): unlock again first.
             await client.disconnect()
+            if self._unlock is not None:
+                await self._unlock()
             client = await self._link()
             characteristic = client.services.get_characteristic(SMP_CHARACTERISTIC_UUID)
         self._client = client
         if characteristic is None:
             await self.disconnect()
-            raise SmpError("The display has no SMP service; updates over Bluetooth need firmware 3.x")
+            raise SmpError(
+                "The display offers no SMP service: firmware 2.x has none, and a claimed nRF display "
+                "shows it only for the link after an unlock"
+            )
         self._characteristic = characteristic
         self.write_size = await self._write_size(client, characteristic)
         await client.start_notify(characteristic, self._on_notify)
@@ -250,15 +262,20 @@ class SmpClient:
 
 
 @asynccontextmanager
-async def session(ble_device: BLEDevice, *, burst_writes: int | None = None) -> AsyncIterator[SmpClient]:
+async def session(
+    ble_device: BLEDevice, *, burst_writes: int | None = None, unlock: Unlock | None = None
+) -> AsyncIterator[SmpClient]:
     """An SMP client connected to ``ble_device``; disconnected on exit.
 
     Args:
         ble_device: The display.
         burst_writes: Cap each request at this many writes. By default a request fills the
             device's buffer (8 KB on ESP32: about 33 writes, sent without acknowledgement).
+        unlock: Unlocks SMP again before a second link, when the first had a stale service
+            table. Needed where the unlock covers one link (a claimed nRF); the caller has
+            already unlocked for the first.
     """
-    client = SmpClient(ble_device)
+    client = SmpClient(ble_device, unlock=unlock)
     try:
         await client.connect()
         if burst_writes is not None:

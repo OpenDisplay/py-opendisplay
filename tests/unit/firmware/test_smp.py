@@ -235,7 +235,7 @@ async def test_a_dropped_link_is_a_stall_at_once(server: _Server, links: _Links)
 async def test_a_display_without_the_smp_service_is_explained(server: _Server, links: _Links) -> None:
     links.queued.extend([_Link(server, has_smp=False), _Link(server, has_smp=False)])
 
-    with pytest.raises(smp.SmpError, match="firmware 3.x"):
+    with pytest.raises(smp.SmpError, match="no SMP service"):
         async with smp.session(DEVICE):  # type: ignore[arg-type]
             pass
 
@@ -251,6 +251,38 @@ async def test_a_stale_service_cache_is_cleared_once_and_the_link_reopened(serve
 
     assert stale.events == ["clear_cache", "disconnect"]
     assert links[1].events[0] == "notify"
+
+
+async def test_a_claimed_nrf_is_unlocked_again_before_the_link_reopened_after_a_stale_cache(
+    server: _Server, links: _Links
+) -> None:
+    # A claimed nRF shows SMP only for the one link after ENTER_DFU (od_smp_lock.h). A service table
+    # cached while it hid SMP made the first link look empty; closing it re-locked SMP, so the new
+    # link needs its own unlock (Home_Assistant_Integration#196).
+    stale = _Link(server, has_smp=False)
+    links.queued.append(stale)
+    unlocks: list[int] = []
+
+    async def unlock() -> None:
+        unlocks.append(len(links))  # links opened so far: after the stale one, before the next
+
+    async with smp.session(DEVICE, unlock=unlock):  # type: ignore[arg-type]
+        pass
+
+    assert stale.events == ["clear_cache", "disconnect"]
+    assert unlocks == [1] and len(links) == 2
+
+
+async def test_a_link_that_finds_smp_at_once_needs_no_second_unlock(server: _Server, links: _Links) -> None:
+    unlocks: list[None] = []
+
+    async def unlock() -> None:
+        unlocks.append(None)
+
+    async with smp.session(DEVICE, unlock=unlock):  # type: ignore[arg-type]
+        pass
+
+    assert not unlocks and len(links) == 1
 
 
 async def test_bluez_reads_the_negotiated_mtu(server: _Server, links: _Links) -> None:
