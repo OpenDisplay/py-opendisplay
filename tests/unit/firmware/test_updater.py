@@ -117,10 +117,14 @@ class _Smp:
         self.starts: list[int] = []
         self.reset_errors: list[Exception] = []
         self.session_errors: list[Exception] = []
+        self.unlocks: list[Any] = []  # the unlock each session was handed
 
         @asynccontextmanager
-        async def session(ble_device: Any, *, burst_writes: int | None = None) -> AsyncIterator[str]:
+        async def session(
+            ble_device: Any, *, burst_writes: int | None = None, unlock: Any = None
+        ) -> AsyncIterator[str]:
             self.calls.append(f"smp_session:{ble_device.name}" + (f":burst{burst_writes}" if burst_writes else ""))
+            self.unlocks.append(unlock)
             if self.session_errors:
                 raise self.session_errors.pop(0)
             yield "client"
@@ -224,6 +228,61 @@ async def test_a_claimed_device_is_unlocked_again_after_the_reboot_to_read_its_s
     assert after_reboot[:3] == ["read_ident", "enter_dfu", "disconnect"]  # confirm, then unlock
 
 
+async def test_a_claimed_nrf_hands_each_smp_session_an_unlock_for_a_second_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A claimed nRF shows SMP for one link per ENTER_DFU (od_smp_lock.h): a session that has to
+    # reopen its link after a stale service table must unlock again (Home_Assistant_Integration#196).
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    fake = _Smp(monkeypatch, device, [_before(), [_slot(0, "3.3.2", NEW, active=True, confirmed=True)]])
+
+    result = await update(device, MCUBOOT_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert len(fake.unlocks) == 2 and all(u is not None for u in fake.unlocks)  # transfer + slot check
+    device.calls.clear()
+    await fake.unlocks[0]()
+    assert device.calls == ["connect", "enter_dfu", "disconnect"]
+
+
+async def test_a_claimed_nrf_is_unlocked_again_before_resuming_a_stalled_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    fake = _Smp(monkeypatch, device, [_before(), [_slot(0, "3.3.2", NEW, active=True, confirmed=True)]])
+    fake.upload_errors = [smp.SmpStallError("Upload stopped at 1000 of 2000 bytes: link lost", 1000)]
+
+    result = await update(device, MCUBOOT_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    first_upload = device.calls.index("upload")
+    assert device.calls[first_upload : first_upload + 5] == [
+        "upload",
+        "connect",
+        "enter_dfu",
+        "disconnect",
+        "smp_session:OD4064C9:burst8",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target", "state", "image", "ic_type"),
+    [
+        (FirmwareTarget.ESP32, SecState.CLAIMED, ESP32_S3_IMAGE, ICType.ESP32_S3),  # unlocked until it reboots
+        (FirmwareTarget.NRF52840, SecState.UNCLAIMED, MCUBOOT_IMAGE, 0),  # SMP always shown
+    ],
+)
+async def test_only_a_claimed_nrf_needs_an_unlock_per_link(
+    monkeypatch: pytest.MonkeyPatch, target: FirmwareTarget, state: SecState, image: bytes, ic_type: int
+) -> None:
+    device = _Device(target=target, state=state, ic_type=ic_type)
+    fake = _Smp(monkeypatch, device, [_before(), [_slot(0, "3.0.2", NEW, active=True, confirmed=True)]])
+
+    await update(device, image, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert fake.unlocks == [None, None]
+
+
 async def test_a_failure_marking_the_image_is_not_updated_and_the_device_is_reconnected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -271,7 +330,7 @@ async def test_a_display_without_an_smp_link_is_not_updated_and_the_device_is_re
 ) -> None:
     device = _Device()
     fake = _Smp(monkeypatch, device, [])
-    fake.session_errors = [smp.SmpError("The display has no SMP service; updates over Bluetooth need firmware 3.x")]
+    fake.session_errors = [smp.SmpError("The display offers no SMP service")]
 
     result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
 

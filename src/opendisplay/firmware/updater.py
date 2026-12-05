@@ -3,8 +3,9 @@
 1. Refuse what the device cannot take: claim mode, firmware 2.x (the first move to 3.0 is the
    setup flow), a target without a Bluetooth update, an image for another target.
 2. Enable the update by security state (SECURITY_V2 § 6.1): a claimed device needs a sealed
-   ENTER_DFU (ESP32 then unlocks SMP until it reboots; Nordic for the next link); an unclaimed one
-   needs nothing, except a BG22, whose ENTER_DFU is what reboots it into the AppLoader.
+   ENTER_DFU (ESP32 then unlocks SMP until it reboots; Nordic for the next link only, so every
+   further SMP link gets its own ENTER_DFU); an unclaimed one needs nothing, except a BG22, whose
+   ENTER_DFU is what reboots it into the AppLoader.
 3. Transfer: mcumgr SMP (ESP32, nRF52840, nRF54) or the Silicon Labs AppLoader (BG22).
 4. Wait for the reboot and reconnect. The reset is noted as a redraw (``opendisplay.redraw``), so
    the reconnect waits by itself: the E1002 was not seen for 1.5 to 2 minutes after its reset.
@@ -172,6 +173,28 @@ async def enable_ota(device: Device) -> None:
         await device.legacy.trigger_dfu_bootloader()
 
 
+def _unlocker(device: Device) -> smp.Unlock | None:
+    """Unlocks SMP for one more link on a claimed nRF, whose unlock covers a single link.
+
+    Firmware_Unified (od_smp_lock.h, from 3.1.0) shows SMP on a claimed nRF only for the link
+    after a sealed ENTER_DFU, and hides it again when that link closes. Every further SMP link
+    needs its own unlock: one opened again after a stale service table, a resume after a stall.
+    A claimed ESP32 stays unlocked until it reboots, and an unclaimed device needs none.
+    """
+    status = device.security.status
+    if status is None or status.state != SecState.CLAIMED:
+        return None
+    if _target(device) not in (FirmwareTarget.NRF52840, FirmwareTarget.NRF54):
+        return None
+
+    async def unlock() -> None:
+        await _connect(device)
+        await device.legacy.trigger_dfu_bootloader()
+        await device.__aexit__(None, None, None)
+
+    return unlock
+
+
 async def _scan(address: str) -> BLEDevice | None:
     from bleak import BleakScanner  # pylint: disable=import-outside-toplevel
 
@@ -246,13 +269,14 @@ async def _attempt(
     *,
     burst_writes: int | None,
     start: int = 0,
+    unlock: smp.Unlock | None = None,
 ) -> tuple[Any, bytes | None, smp.SmpError | None]:
     """One upload on its own link: (running slot before, hash marked for the test boot, failure).
 
     ``start`` resumes at that offset. Any SMP failure before the reset is returned, not raised:
     the device keeps its old image.
     """
-    async with smp.session(await _find(find, address), burst_writes=burst_writes) as client:
+    async with smp.session(await _find(find, address), burst_writes=burst_writes, unlock=unlock) as client:
         before = _running(await smp.image_states(client)) if burst_writes is None else None
         try:
             await smp.upload(client, image, start=start, on_progress=on_progress)
@@ -265,11 +289,12 @@ async def _update_smp(
     device: Device, image: bytes, find: FindDevice, on_progress: Callable[[int, int], None] | None
 ) -> UpdateResult:
     address = device.legacy.mac_address
+    unlock = _unlocker(device)
     before: Any = None
     new_hash: bytes | None = None
     failed: smp.SmpError | None
     try:
-        before, new_hash, failed = await _attempt(find, address, image, on_progress, burst_writes=None)
+        before, new_hash, failed = await _attempt(find, address, image, on_progress, burst_writes=None, unlock=unlock)
     except (smp.SmpError, OpenDisplayError) as err:  # no link, or no SMP service on it
         failed = err if isinstance(err, smp.SmpError) else smp.SmpError(str(err))
     old = _slot_version(before, device) if before is not None else _version(device.profile.firmware)
@@ -289,8 +314,10 @@ async def _update_smp(
             STALL_BURST_WRITES,
         )
         try:
+            if unlock is not None:  # the link that stalled used up the unlock
+                await unlock()
             _, new_hash, failed = await _attempt(
-                find, address, image, on_progress, burst_writes=STALL_BURST_WRITES, start=reached
+                find, address, image, on_progress, burst_writes=STALL_BURST_WRITES, start=reached, unlock=unlock
             )
         except Exception as err:  # pylint: disable=broad-exception-caught  # bleak and asyncio alike
             failed = smp.SmpStallError(f"Could not open a link for another attempt: {err}", reached)
@@ -317,7 +344,7 @@ async def _update_smp(
     # The reboot ended the unlock: a claimed ESP32 refuses SMP (rc 11), a claimed nRF hides it.
     await enable_ota(device)
     await device.__aexit__(None, None, None)
-    async with smp.session(await _find(find, address)) as client:
+    async with smp.session(await _find(find, address), unlock=unlock) as client:
         running = _running(await smp.image_states(client))
     await _connect(device)
 
