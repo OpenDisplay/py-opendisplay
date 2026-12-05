@@ -145,7 +145,7 @@ class SmpClient:
         """Connect, find the SMP characteristic, subscribe, and read the device's buffer size.
 
         Raises:
-            SmpError: The display has no SMP service (it does not run firmware 3.x).
+            SmpError: The display offers no SMP service.
         """
         client = await self._link()
         characteristic = client.services.get_characteristic(SMP_CHARACTERISTIC_UUID)
@@ -158,7 +158,10 @@ class SmpClient:
         self._client = client
         if characteristic is None:
             await self.disconnect()
-            raise SmpError("The display has no SMP service; updates over Bluetooth need firmware 3.x")
+            raise SmpError(
+                "The display offers no SMP service: firmware 2.x has none, and a claimed nRF display "
+                "shows it only for the link after an unlock"
+            )
         self._characteristic = characteristic
         self.write_size = await self._write_size(client, characteristic)
         await client.start_notify(characteristic, self._on_notify)

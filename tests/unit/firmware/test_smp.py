@@ -235,7 +235,7 @@ async def test_a_dropped_link_is_a_stall_at_once(server: _Server, links: _Links)
 async def test_a_display_without_the_smp_service_is_explained(server: _Server, links: _Links) -> None:
     links.queued.extend([_Link(server, has_smp=False), _Link(server, has_smp=False)])
 
-    with pytest.raises(smp.SmpError, match="firmware 3.x"):
+    with pytest.raises(smp.SmpError, match="offers no SMP service"):
         async with smp.session(DEVICE):  # type: ignore[arg-type]
             pass
 

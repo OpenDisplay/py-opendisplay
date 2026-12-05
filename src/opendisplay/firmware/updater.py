@@ -3,8 +3,9 @@
 1. Refuse what the device cannot take: claim mode, firmware 2.x (the first move to 3.0 is the
    setup flow), a target without a Bluetooth update, an image for another target.
 2. Enable the update by security state (SECURITY_V2 § 6.1): a claimed device needs a sealed
-   ENTER_DFU (ESP32 then unlocks SMP until it reboots; Nordic for the next link); an unclaimed one
-   needs nothing, except a BG22, whose ENTER_DFU is what reboots it into the AppLoader.
+   ENTER_DFU (ESP32 then unlocks SMP until it reboots; Nordic for the next link only, so every
+   further SMP link gets its own ENTER_DFU); an unclaimed one needs nothing, except a BG22, whose
+   ENTER_DFU is what reboots it into the AppLoader.
 3. Transfer: mcumgr SMP (ESP32, nRF52840, nRF54) or the Silicon Labs AppLoader (BG22).
 4. Wait for the reboot and reconnect. The reset is noted as a redraw (``opendisplay.redraw``), so
    the reconnect waits by itself: the E1002 was not seen for 1.5 to 2 minutes after its reset.
@@ -23,6 +24,7 @@ link to a peripheral. The device is left connected when ``update()`` returns, wh
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -51,6 +53,10 @@ REBOOT_ALLOWANCE_S: Final = 180.0  # reboot + a Spectra redraw: not seen for 1.5
 _SCAN_TIMEOUT_S: Final = 30.0
 _SCAN_ATTEMPTS: Final = 3  # macOS sometimes misses a display that has just been disconnected
 _APPLOADER_NAME: Final = "OTA"
+# A claimed nRF unlocks SMP 500 ms after ENTER_DFU, then drops the link itself (opendisplay_ble.c,
+# dfu_work_handler). Wait that long for the drop before going on without it.
+_UNLOCK_DROP_TIMEOUT_S: Final = 3.0
+_UNLOCK_DROP_POLL_S: Final = 0.05
 STALL_BURST_WRITES: Final = 8  # writes per request after a stall; the Bedroom proxy failed at 20+
 STALL_RETRIES: Final = 3  # new links after a stall; each resumes, and one that gains nothing ends it
 
@@ -189,7 +195,63 @@ async def enable_ota(device: Device) -> None:
     if _METHODS.get(_target(device) or -1) == APPLOADER:
         await enter_apploader(device.legacy)
     elif claimed:
-        await device.legacy.trigger_dfu_bootloader()
+        await _send_unlock(device)
+
+
+async def _send_unlock(device: Device) -> None:
+    """Send the sealed ENTER_DFU; on an nRF, also make sure the next link finds SMP.
+
+    A claimed nRF shows SMP only for the link after ENTER_DFU (od_smp_lock.h), so any service
+    table read on another link has no SMP. Home Assistant and ESPHome proxies cache that table,
+    and the next link would read it and find no SMP (Home_Assistant_Integration#196). Clearing the
+    cache here makes the next link discover the table again while SMP is shown.
+
+    The display registers SMP 500 ms after ENTER_DFU and then drops the link itself. A link
+    opened before that finds no SMP either: with a cached table the first SMP write fails with
+    "Invalid handle". So keep this link until the display drops it.
+    """
+    nordic = _target(device) in (FirmwareTarget.NRF52840, FirmwareTarget.NRF54)
+    if nordic:
+        try:
+            await device.legacy.clear_gatt_cache()
+        except OpenDisplayError as err:
+            _LOGGER.debug("No GATT cache cleared for %s: %s", device.legacy.mac_address, err)
+    await device.legacy.trigger_dfu_bootloader()
+    if not nordic:
+        return
+    connection = getattr(device.legacy, "_connection", None)
+    if connection is None:
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _UNLOCK_DROP_TIMEOUT_S
+    while connection.is_connected and loop.time() < deadline:
+        await asyncio.sleep(_UNLOCK_DROP_POLL_S)
+    if connection.is_connected:
+        _LOGGER.debug(
+            "%s kept the link %.0f s after ENTER_DFU; going on", device.legacy.mac_address, _UNLOCK_DROP_TIMEOUT_S
+        )
+
+
+def _unlocker(device: Device) -> Callable[[], Awaitable[None]] | None:
+    """Unlocks SMP for one more link on a claimed nRF, whose unlock covers a single link.
+
+    Firmware_Unified (od_smp_lock.h, from 3.1.0) shows SMP on a claimed nRF only for the link
+    after a sealed ENTER_DFU, and hides it again when that link closes. Every further SMP link
+    needs its own unlock, such as a resume after a stall. A claimed ESP32 stays unlocked until
+    it reboots, and an unclaimed device needs none.
+    """
+    status = device.security.status
+    if status is None or status.state != SecState.CLAIMED:
+        return None
+    if _target(device) not in (FirmwareTarget.NRF52840, FirmwareTarget.NRF54):
+        return None
+
+    async def unlock() -> None:
+        await _connect(device)
+        await _send_unlock(device)
+        await device.__aexit__(None, None, None)
+
+    return unlock
 
 
 async def _scan(address: str) -> BLEDevice | None:
@@ -285,6 +347,7 @@ async def _update_smp(
     device: Device, image: bytes, find: FindDevice, on_progress: Callable[[int, int], None] | None
 ) -> UpdateResult:
     address = device.legacy.mac_address
+    unlock = _unlocker(device)
     before: Any = None
     new_hash: bytes | None = None
     failed: smp.SmpError | None
@@ -309,6 +372,8 @@ async def _update_smp(
             STALL_BURST_WRITES,
         )
         try:
+            if unlock is not None:  # the link that stalled used up the unlock
+                await unlock()
             _, new_hash, failed = await _attempt(
                 find, address, image, on_progress, burst_writes=STALL_BURST_WRITES, start=reached
             )
