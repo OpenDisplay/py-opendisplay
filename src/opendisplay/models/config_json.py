@@ -29,6 +29,11 @@ from .config import (
 from .panel_drive import LENGTH_PREFIXED_MIN_TYPE, LengthPrefixedPacket
 
 
+def _renamed(fields: dict[str, Any], name: str, old_name: str, default: str = "0") -> Any:
+    """A field under its name, or under the name py-opendisplay wrote before 8.3.0."""
+    return fields.get(name, fields.get(old_name, default))
+
+
 def _parse_int(value: str | int) -> int:
     """Parse integer from string (handles "0x" hex or decimal).
 
@@ -651,7 +656,7 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
                     transmission_modes=_parse_int(fields.get("transmission_modes", "0")),
                     clk_pin=_parse_int(fields.get("clk_pin", "0xff")),
                     reserved_pins=bytes(
-                        [_parse_int(fields.get("cs_pin_2", "0")) & 0xFF]
+                        [_parse_int(_renamed(fields, "cs_pin_2", "reserved_pin_2")) & 0xFF]
                         + [_parse_int(fields.get(f"reserved_pin_{i}", "0")) & 0xFF for i in range(3, 9)]
                     ),
                     full_update_mC=_parse_int(fields.get("full_update_mC", "0")),
@@ -711,8 +716,10 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
                     instance_number=_parse_int(fields.get("instance_number", "0")),
                     input_type=_parse_int(fields.get("input_type", "0")),
                     display_as=_parse_int(fields.get("display_as", "0")),
-                    reserved_pins=bytes(_parse_int(fields.get(f"inputpin{i}", "0")) & 0xFF for i in range(1, 9)),
-                    input_flags=_parse_int(fields.get("isused", "0")),
+                    reserved_pins=bytes(
+                        _parse_int(_renamed(fields, f"inputpin{i}", f"reserved_pin_{i}")) & 0xFF for i in range(1, 9)
+                    ),
+                    input_flags=_parse_int(_renamed(fields, "isused", "input_flags")),
                     invert=_parse_int(fields.get("invert", "0")),
                     pullups=_parse_int(fields.get("pullups", "0")),
                     pulldowns=_parse_int(fields.get("pulldowns", "0")),

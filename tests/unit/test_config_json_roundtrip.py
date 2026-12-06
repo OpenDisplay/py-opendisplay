@@ -7,6 +7,7 @@ must survive a binary -> JSON -> binary round-trip instead of being zeroed.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -345,3 +346,29 @@ def test_malformed_unparsed_tail_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="unparsed_tail"):
         config_from_json(exported)
+
+
+def test_json_exported_before_the_toolbox_names_still_imports() -> None:
+    # Exported by py-opendisplay 7.18.1 from this module's _display() and _binary_input(), before
+    # 8.3.0 renamed reserved_pin_2 to cs_pin_2 and reserved_pin_1-8 / input_flags to
+    # inputpin1-8 / isused. Home Assistant keeps such exports as its cached config, and reading
+    # them without the old names deleted every button entity (Home_Assistant_Integration#199).
+    path = Path(__file__).parents[1] / "fixtures" / "configs" / "exported_by_7_18_1.json"
+
+    config = config_from_json(json.loads(path.read_text()))
+
+    assert config.displays[0].reserved_pins == _display().reserved_pins
+    assert config.binary_inputs[0].reserved_pins == _binary_input().reserved_pins
+    assert config.binary_inputs[0].input_flags == _binary_input().input_flags
+
+
+def test_the_new_name_wins_when_both_are_present() -> None:
+    exported = config_to_json(_base_config(displays=[_display()], binary_inputs=[_binary_input()]))
+    fields = _packet(exported, "37")
+    fields["input_flags"] = "0x0"
+    fields["reserved_pin_1"] = "0x0"
+
+    config = config_from_json(exported)
+
+    assert config.binary_inputs[0].input_flags == _binary_input().input_flags
+    assert config.binary_inputs[0].reserved_pins == _binary_input().reserved_pins
