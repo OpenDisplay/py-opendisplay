@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.9.2](https://github.com/OpenDisplay/py-opendisplay/compare/v8.9.1...v8.9.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **config-json:** read config JSON written before the Toolbox field names ([e93c273](https://github.com/OpenDisplay/py-opendisplay/commit/e93c2732b8928d8251dfa628478918b41c2c3b35))
+
 ## [8.9.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.9.0...v8.9.1) (2026-12-05)
 
 
