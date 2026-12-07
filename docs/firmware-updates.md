@@ -2,15 +2,16 @@
 
 Two different jobs:
 
-- **Firmware 3.x updates** — a device that already runs 3.x, updated over Bluetooth (SMP / AppLoader).
-  Works on macOS.
-- **Moving from 2.x to 3.0** — install 3.0 (`opendisplay upgrade`), then give the device the drive
-  data its panel needs (`opendisplay migrate` / `setup`).
-- **Firmware 2.x OTA** — the legacy Nordic DFU / Silabs AppLoader paths for 2.x devices (not macOS).
+- **Firmware updates with `update()`** — over Bluetooth: SMP for a device on 3.x (works on macOS),
+  the Silicon Labs AppLoader for a BG22 on 3.x or 2.x (not from macOS).
+- **Moving from 2.x to 3.0** — install 3.0 (`opendisplay upgrade`, or `update()` on a BG22), then give
+  the device the drive data its panel needs (`opendisplay migrate` / `setup`).
+- **Firmware 2.x OTA for nRF52** — the legacy Nordic DFU path for 2.x nRF devices (not macOS).
 
 ## Firmware 3.x updates
 
-`dev.firmware.update(image)` updates a device that already runs firmware 3.x, over Bluetooth. The
+`dev.firmware.update(image)` updates a device that already runs firmware 3.x, and a BG22 on 2.x, over
+Bluetooth. The
 method follows the device: mcumgr SMP on ESP32, nRF52840 and nRF54 (built in, no extra needed), the
 Silicon Labs AppLoader on a BG22 (the `silabs-ota` extra). nRF52811 and Telink are not supported
 yet.
@@ -208,9 +209,9 @@ In Python the flow is `opendisplay.setup`:
 
 ## Firmware 2.x OTA (legacy DFU)
 
-py-opendisplay supports over-the-air updates for 2.x nRF52 and EFR32BG22 devices via their
-bootloaders. Firmware 3.x devices are updated with `opendisplay update` instead (see above) —
-that path also covers ESP32, which has **no 2.x-style BLE OTA**.
+py-opendisplay supports over-the-air updates for 2.x nRF52 devices via their bootloaders. A BG22,
+on 2.x or 3.x, and every device on 3.x are updated with `update()` instead (see above); ESP32 has
+**no 2.x-style BLE OTA**.
 
 > **macOS not supported for 2.x OTA.** CoreBluetooth caches GATT services and provides no API to
 > invalidate the cache. After the device reboots into bootloader/AppLoader mode its GATT service
@@ -260,44 +261,36 @@ Requires the [`nrf-ota`](https://github.com/OpenDisplay-org/nrf-ota) package (`p
 
 ### EFR32BG22 — Silicon Labs AppLoader OTA
 
-EFR32BG22 devices use the Silicon Labs AppLoader protocol. After the bootloader trigger, the device reboots into AppLoader mode at the **same BLE address**. `perform_silabs_ota()` waits for AppLoader to be ready automatically.
+A BG22 on 2.x is updated with `dev.firmware.update(image)`, like a 3.x device (see "Firmware 3.x
+updates" above): a Firmware_Silabs 2.x `.gbl`, or the Firmware_Unified file that moves
+it to 3.x. For a display already waiting in its AppLoader (advertising as `OTA`, for example after
+an interrupted transfer), send the `.gbl` directly:
 
 ```python
-from opendisplay import OpenDisplayDevice
-from opendisplay.ota import perform_silabs_ota
+from opendisplay.firmware import flash_apploader
 
-with open("opendisplay-bg22-v1.2.gbl", "rb") as f:
-    firmware_bytes = f.read()
-
-# Step 1: trigger the bootloader
-ble_device = ...  # BLEDevice from BleakScanner or HA
-async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF", ble_device=ble_device) as device:
-    await device.trigger_dfu_bootloader()
-
-# Step 2: flash (perform_silabs_ota waits for AppLoader internally)
-await perform_silabs_ota(
-    firmware_bytes,
-    ota_device,   # the same BLEDevice, or re-scan after disconnect
-    on_progress=lambda pct: print(f"{pct:.0f}%"),
-    on_log=print,
-)
+await flash_apploader("AA:BB:CC:DD:EE:FF", gbl_bytes, on_progress=lambda sent, total: print(sent, total))
 ```
 
-The `on_progress` callback receives a float from 0–100. Both functions raise `OTAError` on failure.
+It raises `BLEConnectionError` when the display is not found and `OTAError` when the transfer
+fails; the display then keeps waiting in its AppLoader. `opendisplay.ota.perform_silabs_ota()`
+remains the lower-level call (a `BLEDevice` already in the AppLoader, progress as a percentage).
 
 ### Determining IC type
 
-Use `device.config.system.ic_type` (an `ICType` enum value) to select the right OTA path:
+Use `dev.profile.target` (a `FirmwareTarget`: from the identity on 3.x, from the config's IC type on
+2.x) with the firmware generation to select the right path:
 
 ```python
-from opendisplay.models.enums import ICType
+from opendisplay.models.ident import FirmwareTarget
+from opendisplay.models.profile import Generation
 
-async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
-    ic = dev.legacy.config.system.ic_type
-    if ic in (ICType.NRF52840, ICType.NRF52811):
+async with opendisplay.connect(address="AA:BB:CC:DD:EE:FF") as dev:
+    target, on_3x = dev.profile.target, dev.profile.generation is Generation.V3
+    if target == FirmwareTarget.EFR32BG22 or on_3x:
+        ...  # dev.firmware.update(image): AppLoader on a BG22, SMP on ESP32 / nRF on 3.x
+    elif target in (FirmwareTarget.NRF52840, FirmwareTarget.NRF52811):
         ...  # Nordic DFU path (2.x)
-    elif ic == ICType.EFR32BG22:
-        ...  # Silabs AppLoader path (2.x), or firmware.update() on 3.x
     else:
-        ...  # ESP32 — use firmware.update() (SMP) on 3.x; no 2.x BLE OTA
+        ...  # ESP32 on 2.x: no BLE OTA; move it to 3.0 over USB (opendisplay upgrade)
 ```
