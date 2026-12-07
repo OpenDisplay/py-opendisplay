@@ -1,5 +1,29 @@
 # Changelog
 
+## [8.10.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.9.2...v8.10.0) (2026-12-07)
+
+
+### Features
+
+* migrate --dry-run plans the move on a 2.x display ([ff2159c](https://github.com/OpenDisplay/py-opendisplay/commit/ff2159cee5f12a4a114ae2d14e8fb6bc983ac312))
+* plan a 2.x display's move to firmware 3 and find its release file ([e5ec02a](https://github.com/OpenDisplay/py-opendisplay/commit/e5ec02aad74f092ae9e8dafe8b4d172b0533bf47))
+* ReleaseDownloader takes an async fetcher and can keep nothing on disk ([147c2aa](https://github.com/OpenDisplay/py-opendisplay/commit/147c2aada031c10895a0bf28157af63a9ab039ff))
+* update() takes 2.x BG22 displays; add flash_apploader() ([3f3731e](https://github.com/OpenDisplay/py-opendisplay/commit/3f3731e2221b5e642788c80dcec2d31134a9b1f9))
+
+
+### Bug Fixes
+
+* report an encrypted BG22's move, plan moves for current firmware, clear the cache in the runner ([d8485e9](https://github.com/OpenDisplay/py-opendisplay/commit/d8485e970fca5cd5685b22cd0e0f4b880344fed7))
+
+
+### Documentation
+
+* connect() in the 2.x security examples, correct the ESP32 version note and the facade's status ([16bfc05](https://github.com/OpenDisplay/py-opendisplay/commit/16bfc058a3cbc39d90cee781f9f62e889528a690))
+* design for firmware move and update helpers ([70527dc](https://github.com/OpenDisplay/py-opendisplay/commit/70527dce0ec3b968f7676c78cf225a00460cc92c))
+* firmware update pages follow update() on 2.x BG22 and dev.profile.target ([abb27d8](https://github.com/OpenDisplay/py-opendisplay/commit/abb27d80c9460f3409fc75de6eb854ac379fb2a2))
+* implementation plan for firmware move and update helpers ([08990d7](https://github.com/OpenDisplay/py-opendisplay/commit/08990d7b7bde3899ab7d3ad7fa3b5bd766f2fe2a))
+* split README into docs/ and refresh for the connect() API ([b732981](https://github.com/OpenDisplay/py-opendisplay/commit/b7329818015ae27e8f00b649c49d6d5f522d6544))
+
 ## [8.9.2](https://github.com/OpenDisplay/py-opendisplay/compare/v8.9.1...v8.9.2) (2026-12-06)
 
 
