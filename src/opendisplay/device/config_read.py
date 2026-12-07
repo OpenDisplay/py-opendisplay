@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Final
 
 from ..exceptions import NoStoredConfigError, OpenDisplayTimeoutError, ProtocolError, TruncatedConfigError
 from ..protocol import CommandCode, build_read_config_command
@@ -78,9 +79,66 @@ async def _read_config_frame(channel: SecureChannel, timeout: float, max_stray: 
     )
 
 
+class ConfigChunkLostError(ProtocolError):
+    """A config-read chunk did not arrive in order; a read sent again usually succeeds."""
+
+
+#: How many times a config read is tried when chunks go missing or the stream stops.
+CONFIG_READ_ATTEMPTS: Final = 3
+#: How long the link must stay quiet before a cut-off read counts as finished.
+_DRAIN_QUIET_S: Final = 0.5
+
+
+async def _drain(channel: SecureChannel, max_frames: int) -> None:
+    """Read and drop what is left of a cut-off read until the link is quiet."""
+    for _ in range(max_frames):
+        try:
+            await channel.read(_DRAIN_QUIET_S)
+        except OpenDisplayTimeoutError:
+            return
+
+
 async def read_config_blob(
     channel: SecureChannel, *, first_timeout: float, chunk_timeout: float, max_stray: int
 ) -> bytes:
+    """Send READ_CONFIG and assemble the stored config from its chunks.
+
+    A read that loses a chunk or stops before the announced length is sent again, up to
+    :data:`CONFIG_READ_ATTEMPTS` times: a notification lost on the way (an ESPHome proxy's queue,
+    a busy Bluetooth stack) is chance, so a second read usually gets through. What is left of the
+    cut-off read is drained first.
+
+    Returns:
+        The config as stored: ``[length:2][version:1][packets...][crc:2]``.
+
+    Raises:
+        NoStoredConfigError: The device has no config.
+        TruncatedConfigError: The device stopped sending before the announced length, every time.
+        ProtocolError: Chunks went missing every time, or too many frames from other commands
+            arrived. When every attempt fails, the first attempt's error is raised.
+    """
+    first_error: ProtocolError | TruncatedConfigError | None = None
+    for attempt in range(1, CONFIG_READ_ATTEMPTS + 1):
+        try:
+            return await _read_once(
+                channel, first_timeout=first_timeout, chunk_timeout=chunk_timeout, max_stray=max_stray
+            )
+        except NoStoredConfigError:
+            raise
+        except (ConfigChunkLostError, TruncatedConfigError) as err:
+            first_error = first_error or err
+        except (ProtocolError, OpenDisplayTimeoutError) as err:
+            if first_error is None:  # not a lost chunk: nothing a second read would fix
+                raise
+            _LOGGER.debug("Config read attempt %d failed too: %s", attempt, err)
+        if attempt < CONFIG_READ_ATTEMPTS:
+            _LOGGER.warning("Config read lost a chunk (%s); reading it again", first_error)
+            await _drain(channel, max_stray * 8)
+    assert first_error is not None
+    raise first_error
+
+
+async def _read_once(channel: SecureChannel, *, first_timeout: float, chunk_timeout: float, max_stray: int) -> bytes:
     """Send READ_CONFIG and assemble the stored config from its chunks.
 
     Returns:
@@ -95,8 +153,15 @@ async def read_config_blob(
     cmd = build_read_config_command()
     await channel.write(cmd)
 
-    # Read first chunk
-    response = await _read_config_frame(channel, first_timeout, max_stray)
+    # Read first chunk. A chunk left over from an earlier read that was cut off (numbered 1 or
+    # higher) can still arrive first; it is not this read's start.
+    for _ in range(max_stray + 1):
+        response = await _read_config_frame(channel, first_timeout, max_stray)
+        if len(response) < 4 or response[0] == 0xFF or int.from_bytes(response[2:4], "little") == 0:
+            break
+        _LOGGER.debug("Skipped chunk %d of an earlier config read", int.from_bytes(response[2:4], "little"))
+    else:
+        raise ProtocolError(f"Config read aborted: more than {max_stray} chunks of an earlier read arrived")
 
     # Firmware answers a device-with-no-config with the 4-byte error frame
     # {0xFF, 0x40, 0x00, 0x00}. Without this check the {0x00,0x00} length
@@ -142,7 +207,7 @@ async def read_config_blob(
             )
             continue
         if number != expected:
-            raise ProtocolError(f"Config read out of order: expected chunk {expected}, got chunk {number}")
+            raise ConfigChunkLostError(f"Config read out of order: expected chunk {expected}, got chunk {number}")
         previous, expected = next_response, expected + 1
 
         # Skip chunk number field (2 bytes) and append data

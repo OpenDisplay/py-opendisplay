@@ -59,15 +59,22 @@ def test_interrogate_reports_no_config_error_frame() -> None:
 
 
 class _ScriptedConn:
-    """Replays scripted config-read responses; a scripted exception is raised."""
+    """Replays scripted config-read responses; a scripted exception is raised.
+
+    Past the end of the script the link is silent (a read times out), and every command written
+    is kept in ``written``.
+    """
 
     def __init__(self, responses: list[bytes | Exception]) -> None:
         self._responses = responses
+        self.written: list[bytes] = []
 
     async def write_command(self, data: bytes, response: bool = True) -> None:
-        pass
+        self.written.append(data)
 
     async def read_response(self, timeout: float) -> bytes:
+        if not self._responses:
+            raise BLETimeoutError("silent")
         item = self._responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -211,9 +218,40 @@ def test_a_duplicated_config_chunk_is_dropped(frames: list[bytes], caplog: pytes
     assert ("delivered twice" in caplog.text) == (len(frames) == 4)
 
 
-def test_a_config_chunk_out_of_order_fails_the_read() -> None:
+_SILENCE = BLETimeoutError("silent")
+
+
+def test_a_lost_chunk_is_read_again() -> None:
+    """A notification lost on the way (a proxy's queue, a busy stack) costs a second read, not
+    the setup: READ_CONFIG is sent again once the cut-off stream has gone quiet."""
     device = _make_device()
-    device._attach(_ScriptedConn([_C0, _C2, _C1]))  # type: ignore[arg-type]
+    conn = _ScriptedConn([_C0, _C2, _SILENCE, _C0, _C1, _C2])
+    device._attach(conn)  # type: ignore[arg-type]
+
+    assert asyncio.run(device._read_config_bytes()) == bytes(range(30))
+    assert len(conn.written) == 2
+
+
+def test_a_late_chunk_of_the_cut_read_is_not_taken_for_the_new_one() -> None:
+    device = _make_device()
+    conn = _ScriptedConn([_C0, _C2, _SILENCE, _C2, _C0, _C1, _C2])
+    device._attach(conn)  # type: ignore[arg-type]
+
+    assert asyncio.run(device._read_config_bytes()) == bytes(range(30))
+
+
+def test_a_read_cut_short_is_read_again() -> None:
+    device = _make_device()
+    conn = _ScriptedConn([_C0, _C1, _SILENCE, _SILENCE, _C0, _C1, _C2])
+    device._attach(conn)  # type: ignore[arg-type]
+
+    assert asyncio.run(device._read_config_bytes()) == bytes(range(30))
+
+
+def test_a_config_chunk_out_of_order_fails_the_read() -> None:
+    """Three reads that all lose a chunk give up with the first read's error."""
+    device = _make_device()
+    device._attach(_ScriptedConn([_C0, _C2, _SILENCE] * 3))  # type: ignore[arg-type]
 
     with pytest.raises(ProtocolError, match="expected chunk 1, got chunk 2"):
         asyncio.run(device._read_config_bytes())
