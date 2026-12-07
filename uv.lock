@@ -887,7 +887,7 @@ wheels = [
 
 [[package]]
 name = "py-opendisplay"
-version = "8.9.2"
+version = "8.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "bleak" },
