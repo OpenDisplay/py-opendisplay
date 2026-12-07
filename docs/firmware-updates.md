@@ -29,6 +29,11 @@ async with opendisplay.connect(name="OD4064C9") as dev:
     print(result.outcome, result.version_before, result.version_after, result.detail)
 ```
 
+`ReleaseDownloader(tag).fetch(name)` (`opendisplay.firmware.download`) downloads a release file and
+checks it against the manifest's SHA-256, keeping a copy in the user's cache directory. A caller
+with its own async HTTP client passes `fetch=` (a coroutine function: URL to bytes) and, to keep
+nothing on disk, `store=False`; Home Assistant does both.
+
 - **Outcomes**: `UPDATED`, `ROLLED_BACK` (the new image did not start and the device is back on its
   old one), `WAITING_IN_BOOTLOADER` (a BG22 in its AppLoader, advertising as `OTA`, waiting for a
   `.gbl`), and `NOT_UPDATED` (for example a transfer cut off part-way, which leaves the old image
