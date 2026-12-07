@@ -4,8 +4,9 @@ Two surfaces talk to a display:
 
 - **`opendisplay.connect(...) -> Device`** — the current entry point. `Device` exposes `profile`,
   `config`, `display`, `security`, `firmware`, and `legacy` (the wrapped facade below).
-- **`OpenDisplayDevice`** — the original facade, **deprecated** but still supported, and reachable
-  as `dev.legacy` on a connected `Device`. All examples below that use `device.<method>` work on
+- **`OpenDisplayDevice`** — the original facade, still supported and reachable as `dev.legacy` on a
+  connected `Device`. Use it for what `Device` does not offer yet; it will be deprecated once
+  `Device` covers everything. All examples below that use `device.<method>` work on
   it directly.
 
 ```python

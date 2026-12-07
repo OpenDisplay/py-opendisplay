@@ -61,9 +61,9 @@ nothing on disk, `store=False`; Home Assistant does both.
   new image permanent on ESP32 and nRF. Until then, a reset returns the device to its old image.
 - **Time**: an ESP32-S3 image (1.2 MB) takes about 47 s from a Mac, and the reboot and redraw
   that follow take up to 3 minutes. `update()` waits for both. **macOS works for SMP updates.**
-- **Version shown**: ESP32 3.x builds show 3.0.0 on the boot screen and in
-  `read_firmware_version()` whatever they run (Firmware_Unified#103). `update()` reads the version
-  over SMP, which is correct.
+- **Version shown**: ESP32 builds before 3.1.0 show 3.0.0 on the boot screen and in
+  `read_firmware_version()` whatever they run (Firmware_Unified#103, fixed in 3.1.0). `update()`
+  reads the version over SMP, which is correct on every release.
 - **Home Assistant** passes `find_device=` (a coroutine giving the `BLEDevice` for an address),
   so the update works through an ESPHome Bluetooth proxy.
 - **A stalled or dropped transfer** goes on over a new link at 8 writes per request (what an

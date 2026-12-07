@@ -67,7 +67,9 @@ lan = await discover_ip_devices()      # WiFi/mDNS ([wifi] extra): {name: IpDevi
 ```
 
 > The older `OpenDisplayDevice` facade is still supported and remains available as `dev.legacy`
-> on a connected `Device`, but it is deprecated: new code should use `opendisplay.connect()`.
+> on a connected `Device`. New code should use `opendisplay.connect()`, and `dev.legacy` only for
+> what `Device` does not offer yet (reboot, sleep, sensors, LED/buzzer, ...); the facade will be
+> deprecated once it does.
 > See [docs/device-api.md](docs/device-api.md) for the legacy facade's methods.
 
 ## CLI
