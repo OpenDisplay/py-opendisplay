@@ -31,9 +31,10 @@ def _device(transport: object) -> OpenDisplayDevice:
 
 
 async def test_interrogate_reports_truncated_config_on_neutral_timeout(fake_transport) -> None:
-    # First chunk announces 100 bytes but carries 10; then the link goes quiet.
+    # First chunk announces 100 bytes but carries 10; then the link stays quiet, also for the
+    # reads sent again (config_read.CONFIG_READ_ATTEMPTS).
     first_chunk = b"\x00\x40" + b"\x00\x00" + (100).to_bytes(2, "little") + b"\x01" * 10
-    device = _device(fake_transport([first_chunk, OpenDisplayTimeoutError("quiet")]))
+    device = _device(fake_transport([first_chunk] + [OpenDisplayTimeoutError("quiet")] * 5))
 
     with pytest.raises(TruncatedConfigError):
         await device.interrogate()
