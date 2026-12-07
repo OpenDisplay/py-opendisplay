@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.10.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.10.0...v8.10.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* read the config again when a chunk is lost on the way ([4202418](https://github.com/OpenDisplay/py-opendisplay/commit/42024184828b4dc269ff684e9ffbe7c2cb652086))
+
 ## [8.10.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.9.2...v8.10.0) (2026-12-07)
 
 
