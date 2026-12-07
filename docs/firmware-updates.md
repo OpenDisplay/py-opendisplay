@@ -29,11 +29,29 @@ async with opendisplay.connect(name="OD4064C9") as dev:
     print(result.outcome, result.version_before, result.version_after, result.detail)
 ```
 
+`ReleaseDownloader(tag).fetch(name)` (`opendisplay.firmware.download`) downloads a release file and
+checks it against the manifest's SHA-256, keeping a copy in the user's cache directory. A caller
+with its own async HTTP client passes `fetch=` (a coroutine function: URL to bytes) and, to keep
+nothing on disk, `store=False`; Home Assistant does both.
+
 - **Outcomes**: `UPDATED`, `ROLLED_BACK` (the new image did not start and the device is back on its
   old one), `WAITING_IN_BOOTLOADER` (a BG22 in its AppLoader, advertising as `OTA`, waiting for a
   `.gbl`), and `NOT_UPDATED` (for example a transfer cut off part-way, which leaves the old image
   running). `detail` says what to do next.
-- **Refused before anything is sent** (`UpdateRefusedError`): firmware 2.x, claim mode (claim the
+- **Firmware 2.x**: a BG22 on 2.x is updated the same way, both with a Firmware_Silabs 2.x `.gbl`
+  and with the Firmware_Unified file that moves it to 3.x (`ReleaseManifest.move_from_2x(ic_type)`
+  names it). After the move the display needs drive data for its panel before it draws: `result.detail`
+  says so, and `opendisplay migrate` (or Home Assistant's repair) adds it. `update()` never writes it
+  itself. Other chips on 2.x are refused: their first move to 3.0 is `opendisplay upgrade`.
+  A display that had a 2.x key keeps it as its 3.x key: connect afterwards with the same 16 bytes
+  as a `DeviceKey` (or through a key store), not as a `LegacyKey`.
+- **A display already waiting in its AppLoader** (advertising as `OTA`, for example after an
+  interrupted transfer): `opendisplay.firmware.flash_apploader(address, image)` sends the `.gbl`.
+- **macOS cannot run the AppLoader transfer**: CoreBluetooth hands back the app's cached GATT table, so
+  the AppLoader's OTA service is never found. Use Linux, a phone (Simplicity Connect, Partial OTA),
+  or Home Assistant with an ESPHome Bluetooth proxy. Before the bootloader, `update()` asks the
+  connection to clear its GATT cache, which a proxy honours.
+- **Refused before anything is sent** (`UpdateRefusedError`): firmware 2.x on chips other than BG22, claim mode (claim the
   display or call `dev.security.use_without_key()` first), and an image for another target or chip.
 - **Security**: an unclaimed display takes an update as it is. A claimed one is unlocked with a
   sealed ENTER_DFU on its session first, and again after the reboot, to read the image slots
@@ -73,6 +91,9 @@ opendisplay migrate --device OD4064C9                     # write it, then read 
   carries its panel database, checked against the release manifest). `--release TAG` picks
   another release, and `--offline` uses the copy bundled with py-opendisplay, which is also the
   fallback when the release cannot be read. The command prints which one it used.
+- On a display still on 2.x, `migrate --dry-run` shows the plan for after the move to firmware 3
+  (`panels.plan_move()` in code), so you can check the panel has drive data before updating.
+  Without `--dry-run` it writes nothing on 2.x and says to update first.
 - `--panel ID` picks the panel (`panel_ic_type`) when the config does not say which one it is.
 - `--yes-untested` writes drive data not yet seen working on real glass without asking.
 - A panel's preset can carry experimental modes (for example `partial_bw`, `colour16`, `gray4`),

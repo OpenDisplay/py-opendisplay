@@ -35,6 +35,7 @@ from ..models.enums import ICType
 from ..models.firmware_form import config_for_firmware
 from ..models.ident import FirmwareTarget
 from ..ota import perform_silabs_ota
+from ..sec2.errors import Sec2KeyRequiredError
 from ..sec2.wire import SecState
 from . import smp
 
@@ -135,9 +136,12 @@ def _check(device: Device, image: bytes) -> FirmwareTarget | int:
         raise UpdateRefusedError(
             "The display runs third-party firmware: OpenDisplay firmware updates are not offered for it"
         )
-    if device.profile.firmware["major"] < 3:
-        raise UpdateRefusedError("The display runs firmware 2.x: the first move to 3.0 is the setup flow, not update()")
     target = _target(device)
+    if device.profile.firmware["major"] < 3 and _METHODS.get(target or -1) != APPLOADER:
+        raise UpdateRefusedError(
+            "The display runs firmware 2.x: only a BG22 is updated over Bluetooth from 2.x; for this display "
+            "the first move to 3.0 is the setup flow, not update()"
+        )
     if target not in _METHODS:
         raise UpdateRefusedError(f"Updating this target ({target!r}) over Bluetooth is not supported yet")
     assert target is not None  # in _METHODS
@@ -156,6 +160,20 @@ def _refuse_claim_mode(device: Device) -> None:
         )
 
 
+async def enter_apploader(legacy: Any) -> None:
+    """Reboot a BG22 into its AppLoader (ENTER_DFU), its GATT cache cleared first.
+
+    Through a Bluetooth proxy the AppLoader would otherwise be read from the app's cached GATT
+    table and its OTA service never found. A direct link has no such cache; a failed clear is
+    ignored. ``legacy`` is a connected ``OpenDisplayDevice``.
+    """
+    try:
+        await legacy.clear_gatt_cache()
+    except OpenDisplayError as err:
+        _LOGGER.debug("No GATT cache cleared for %s: %s", legacy.mac_address, err)
+    await legacy.trigger_dfu_bootloader()
+
+
 async def enable_ota(device: Device) -> None:
     """Step 2: unlock the update where the firmware needs it (SECURITY_V2 § 6.1).
 
@@ -168,7 +186,9 @@ async def enable_ota(device: Device) -> None:
     _refuse_claim_mode(device)
     status = device.security.status
     claimed = status is not None and status.state == SecState.CLAIMED
-    if claimed or _METHODS.get(_target(device) or -1) == APPLOADER:
+    if _METHODS.get(_target(device) or -1) == APPLOADER:
+        await enter_apploader(device.legacy)
+    elif claimed:
         await device.legacy.trigger_dfu_bootloader()
 
 
@@ -332,19 +352,45 @@ async def _update_smp(
     )
 
 
-async def _update_apploader(
-    device: Device, image: bytes, find: FindDevice, on_progress: Callable[[int, int], None] | None
-) -> UpdateResult:
-    address = device.legacy.mac_address
-    old = _version(device.profile.firmware)
+async def flash_apploader(
+    address: str,
+    image: bytes,
+    *,
+    find_device: FindDevice | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> None:
+    """Send a ``.gbl`` to a BG22 waiting in its Silicon Labs AppLoader (advertising as ``OTA``).
+
+    ``update()`` calls this after ENTER_DFU. Call it directly for a display already in its
+    AppLoader, for example after an interrupted update, where no app connection exists.
+
+    Args:
+        address: The display's address (the AppLoader advertises at the same one).
+        image: The ``.gbl`` file.
+        find_device: Finds the display's ``BLEDevice`` by address; the default scans with bleak.
+        on_progress: Called with (bytes sent, total).
+
+    Raises:
+        BLEConnectionError: The display was not found.
+        OTAError: The transfer failed; the display keeps waiting in its AppLoader.
+    """
     total = len(image)
 
     def percent(pct: float) -> None:
         if on_progress is not None:
             on_progress(int(total * pct / 100), total)
 
+    await perform_silabs_ota(image, await _find(find_device or _scan, address), percent)
+
+
+async def _update_apploader(
+    device: Device, image: bytes, find: FindDevice, on_progress: Callable[[int, int], None] | None
+) -> UpdateResult:
+    address = device.legacy.mac_address
+    old = _version(device.profile.firmware)
+    moving = device.profile.firmware["major"] < 3
     try:
-        await perform_silabs_ota(image, await _find(find, address), percent)
+        await flash_apploader(address, image, find_device=find, on_progress=on_progress)
     except OTAError as err:
         return UpdateResult(
             UpdateOutcome.WAITING_IN_BOOTLOADER,
@@ -358,6 +404,17 @@ async def _update_apploader(
     try:
         await _connect(device)
     except OpenDisplayError as err:
+        if moving and isinstance(err, Sec2KeyRequiredError):
+            # A move from 2.x: firmware 3 keeps the 2.x key as its SEC2 key (Firmware_Unified
+            # BG22_NVM3_OTA_LAYOUT.md), which a LegacyKey credential does not open.
+            return UpdateResult(
+                UpdateOutcome.UPDATED,
+                old,
+                None,
+                "The display runs firmware 3 and kept its 2.x key as its 3.x key: connect with the same 16 "
+                "bytes as a DeviceKey (or through a key store that has it), then add drive data for its panel "
+                "(opendisplay migrate).",
+            )
         seen = await find(address)
         if seen is not None and seen.name == _APPLOADER_NAME:
             return UpdateResult(
@@ -370,8 +427,17 @@ async def _update_apploader(
         return UpdateResult(
             UpdateOutcome.NOT_UPDATED, old, None, f"The display did not come back after the transfer ({err})."
         )
-    await device.legacy.read_ident()
+    if device.profile.firmware["major"] >= 3:  # 2.x never answers READ_IDENT
+        await device.legacy.read_ident()
     after = _version(device.profile.firmware)
+    if device.profile.needs_migration:  # a move from 2.x: the config has no drive data yet
+        return UpdateResult(
+            UpdateOutcome.UPDATED,
+            old,
+            after,
+            f"The display runs {after}. It needs drive data for its panel before it draws "
+            "(plan_migration / opendisplay migrate).",
+        )
     return UpdateResult(UpdateOutcome.UPDATED, old, after, f"The display runs {after}.")
 
 

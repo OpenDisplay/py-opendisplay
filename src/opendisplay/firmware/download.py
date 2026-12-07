@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Final
 
@@ -27,6 +27,8 @@ _USER_AGENT: Final = "py-opendisplay"
 _TIMEOUT_S: Final = 60.0
 
 Get = Callable[[str], bytes]
+#: An async fetcher: a URL's bytes (Home Assistant passes its aiohttp session's).
+AsyncGet = Callable[[str], Awaitable[bytes]]
 
 
 class DownloadError(OpenDisplayError):
@@ -64,15 +66,34 @@ class ReleaseDownloader:
         tag: The release tag (``"3.0.2"``); ``None`` takes the latest release.
         cache: Where files are kept; by default :func:`cache_dir`.
         get: Fetches a URL's bytes (blocking; run in a thread); for tests.
+        fetch: Fetches a URL's bytes asynchronously, instead of ``get``.
+        store: ``False`` keeps nothing on disk: no cache is read or written.
+
+    Raises:
+        ValueError: Both ``get`` and ``fetch`` were given.
     """
 
-    def __init__(self, tag: str | None = None, *, cache: Path | None = None, get: Get | None = None) -> None:
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        tag: str | None = None,
+        *,
+        cache: Path | None = None,
+        get: Get | None = None,
+        fetch: AsyncGet | None = None,
+        store: bool = True,
+    ) -> None:
+        if get is not None and fetch is not None:
+            raise ValueError("Pass get or fetch, not both")
         self.tag = tag
         self._cache = cache if cache is not None else cache_dir()
         self._get = get or _get
+        self._async_get = fetch
+        self._store = store
         self._manifest: ReleaseManifest | None = None
 
     async def _fetch(self, url: str) -> bytes:
+        if self._async_get is not None:
+            return await self._async_get(url)
         return await asyncio.to_thread(self._get, url)
 
     async def manifest(self) -> ReleaseManifest:
@@ -95,11 +116,12 @@ class ReleaseDownloader:
         if artefact is None:
             raise DownloadError(f"Release {self.tag} has no file {name!r}")
         path = self._cache / str(self.tag) / name
-        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == artefact.sha256:
+        if self._store and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == artefact.sha256:
             return path.read_bytes()
         data = await self._fetch(f"{_DOWNLOAD_URL}{self.tag}/{name}")
         if hashlib.sha256(data).hexdigest() != artefact.sha256:
             raise DownloadError(f"{name} from release {self.tag} does not match the manifest's SHA-256")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        if self._store:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
         return data

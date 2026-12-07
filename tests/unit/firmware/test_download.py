@@ -79,3 +79,56 @@ def test_the_cache_follows_the_platform_or_the_override(monkeypatch: pytest.Monk
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(download.sys, "platform", "linux")
     assert download.cache_dir() == tmp_path / "xdg" / "opendisplay" / "firmware"
+
+
+# ── an async fetcher, and nothing kept on disk (Home Assistant) ──────────────
+
+
+class _AsyncWeb(_Web):
+    async def fetch(self, url: str) -> bytes:
+        return self(url)
+
+
+async def test_an_async_fetcher_is_awaited_instead_of_a_thread(tmp_path: Path) -> None:
+    image = b"\xeb\x17\xa6\x03" + bytes(60)
+    web = _AsyncWeb({BASE + "manifest.json": _manifest_for(image), BASE + GBL: image})
+
+    got = await download.ReleaseDownloader("3.0.2", cache=tmp_path, fetch=web.fetch).fetch(GBL)
+
+    assert got == image
+    assert web.asked == [BASE + "manifest.json", BASE + GBL]
+
+
+async def test_store_false_keeps_nothing_on_disk(tmp_path: Path) -> None:
+    image = b"\xeb\x17\xa6\x03" + bytes(60)
+    web = _AsyncWeb({BASE + "manifest.json": _manifest_for(image), BASE + GBL: image})
+    releases = download.ReleaseDownloader("3.0.2", cache=tmp_path, fetch=web.fetch, store=False)
+
+    assert await releases.fetch(GBL) == image
+    assert await releases.fetch(GBL) == image
+
+    assert list(tmp_path.rglob("*")) == []
+    assert web.asked.count(BASE + GBL) == 2  # no cache to read it from
+
+
+async def test_the_latest_release_without_storing(tmp_path: Path) -> None:
+    image = b"\xeb\x17\xa6\x03" + bytes(60)
+    web = _AsyncWeb(
+        {
+            download.LATEST_URL: json.dumps({"tag_name": "3.0.2"}).encode(),
+            BASE + "manifest.json": _manifest_for(image),
+            BASE + GBL: image,
+        }
+    )
+
+    got = await download.ReleaseDownloader(cache=tmp_path, fetch=web.fetch, store=False).fetch(GBL)
+
+    assert got == image
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_both_fetchers_are_refused() -> None:
+    web = _AsyncWeb({})
+
+    with pytest.raises(ValueError, match="get or fetch"):
+        download.ReleaseDownloader("3.0.2", get=web, fetch=web.fetch)
