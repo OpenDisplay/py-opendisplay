@@ -35,6 +35,7 @@ from ..models.enums import ICType
 from ..models.firmware_form import config_for_firmware
 from ..models.ident import FirmwareTarget
 from ..ota import perform_silabs_ota
+from ..sec2.errors import Sec2KeyRequiredError
 from ..sec2.wire import SecState
 from . import smp
 
@@ -159,6 +160,20 @@ def _refuse_claim_mode(device: Device) -> None:
         )
 
 
+async def enter_apploader(legacy: Any) -> None:
+    """Reboot a BG22 into its AppLoader (ENTER_DFU), its GATT cache cleared first.
+
+    Through a Bluetooth proxy the AppLoader would otherwise be read from the app's cached GATT
+    table and its OTA service never found. A direct link has no such cache; a failed clear is
+    ignored. ``legacy`` is a connected ``OpenDisplayDevice``.
+    """
+    try:
+        await legacy.clear_gatt_cache()
+    except OpenDisplayError as err:
+        _LOGGER.debug("No GATT cache cleared for %s: %s", legacy.mac_address, err)
+    await legacy.trigger_dfu_bootloader()
+
+
 async def enable_ota(device: Device) -> None:
     """Step 2: unlock the update where the firmware needs it (SECURITY_V2 § 6.1).
 
@@ -171,15 +186,9 @@ async def enable_ota(device: Device) -> None:
     _refuse_claim_mode(device)
     status = device.security.status
     claimed = status is not None and status.state == SecState.CLAIMED
-    apploader = _METHODS.get(_target(device) or -1) == APPLOADER
-    if apploader:
-        # Through a Bluetooth proxy the AppLoader would otherwise be read from the app's cached
-        # GATT table and its OTA service never found. A direct link has no such cache.
-        try:
-            await device.legacy.clear_gatt_cache()
-        except OpenDisplayError as err:
-            _LOGGER.debug("No GATT cache cleared for %s: %s", device.legacy.mac_address, err)
-    if claimed or apploader:
+    if _METHODS.get(_target(device) or -1) == APPLOADER:
+        await enter_apploader(device.legacy)
+    elif claimed:
         await device.legacy.trigger_dfu_bootloader()
 
 
@@ -379,6 +388,7 @@ async def _update_apploader(
 ) -> UpdateResult:
     address = device.legacy.mac_address
     old = _version(device.profile.firmware)
+    moving = device.profile.firmware["major"] < 3
     try:
         await flash_apploader(address, image, find_device=find, on_progress=on_progress)
     except OTAError as err:
@@ -394,6 +404,17 @@ async def _update_apploader(
     try:
         await _connect(device)
     except OpenDisplayError as err:
+        if moving and isinstance(err, Sec2KeyRequiredError):
+            # A move from 2.x: firmware 3 keeps the 2.x key as its SEC2 key (Firmware_Unified
+            # BG22_NVM3_OTA_LAYOUT.md), which a LegacyKey credential does not open.
+            return UpdateResult(
+                UpdateOutcome.UPDATED,
+                old,
+                None,
+                "The display runs firmware 3 and kept its 2.x key as its 3.x key: connect with the same 16 "
+                "bytes as a DeviceKey (or through a key store that has it), then add drive data for its panel "
+                "(opendisplay migrate).",
+            )
         seen = await find(address)
         if seen is not None and seen.name == _APPLOADER_NAME:
             return UpdateResult(

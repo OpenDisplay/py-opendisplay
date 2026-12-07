@@ -372,8 +372,10 @@ def plan_migration(
     return plan
 
 
-#: The firmware a 2.x display reports after its move, as far as planning cares (the generation).
-_MOVED_FIRMWARE: Final = FirmwareVersion(major=3, minor=0, patch=0, sha="")
+#: The firmware a move is planned for when the caller names none: the newest form this library
+#: knows, so modes that need a recent release (compressed sequences from 3.3, the 3.2 frame
+#: layout) are planned as a current release runs them.
+_MOVED_FIRMWARE: Final = FirmwareVersion(major=INFLATE_FIRMWARE[0], minor=INFLATE_FIRMWARE[1], patch=0, sha="")
 
 
 def plan_move(
@@ -382,10 +384,11 @@ def plan_move(
     *,
     panel_ic_type: int | None = None,
     experimental: bool = True,
+    firmware: FirmwareVersion | None = None,
 ) -> MigrationPlan:
     """What a display's config will need once it runs firmware 3, planned while it runs 2.x.
 
-    The plan :func:`plan_migration` gives after the move: the profile is built for firmware 3.0
+    The plan :func:`plan_migration` gives after the move: the profile is built for ``firmware``
     from the same config, with no identity (the target comes from the config's ``ic_type``). No I/O.
 
     Args:
@@ -393,8 +396,10 @@ def plan_move(
         db: The panel database.
         panel_ic_type: The panel to plan for, overriding the config's.
         experimental: Plan the preset's experimental modes too (see :func:`plan_migration`).
+        firmware: The release the display moves to (``ReleaseManifest.version``, parsed); by
+            default the newest firmware form this library knows.
     """
-    profile = build_profile(_MOVED_FIRMWARE, config, None)
+    profile = build_profile(firmware or _MOVED_FIRMWARE, config, None)
     return plan_migration(config, profile, db, panel_ic_type=panel_ic_type, experimental=experimental)
 
 

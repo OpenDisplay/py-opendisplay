@@ -31,7 +31,7 @@ from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
 from ..firmware import smp
 from ..firmware.releases import CHIP_BY_IC_TYPE, BoardRelease, ReleaseManifest
-from ..firmware.updater import flash_apploader
+from ..firmware.updater import enter_apploader, flash_apploader
 from ..models.config import GlobalConfig
 from ..models.config_json import config_from_json, config_to_json
 from ..models.enums import ColorScheme
@@ -419,7 +419,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         if self._find is None:
             raise SetupError("Installing over Bluetooth needs find_device (SetupRun.start(find_device=...))")
         if board.from_2x_protocol == "silabs-apploader":
-            await dev.legacy.trigger_dfu_bootloader()  # 2.x: reboots into the AppLoader
+            await enter_apploader(dev.legacy)  # 2.x: reboots into the AppLoader
             await close()
             await flash_apploader(address, image, find_device=self._find)
         else:  # mcumgr-smp: Firmware_NRF54 1.1.x serves SMP in its app

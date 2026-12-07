@@ -85,11 +85,13 @@ class _Device:
         versions_after: list[str] | None = None,
         reconnect_fails: bool = False,
         needs_migration_after: bool = False,
+        reconnect_error: Exception | None = None,
     ) -> None:
         self.calls: list[str] = []
         self.legacy = _Legacy(self.calls)
         self.profile = SimpleNamespace(target=target, firmware=_fw(version), permissions=OPEN, needs_migration=False)
         self._needs_migration_after = needs_migration_after
+        self._reconnect_error = reconnect_error
         self.security = SimpleNamespace(status=SimpleNamespace(state=state, claim_mode=claim_mode))
         self.config = _Config(self.calls, SimpleNamespace(system=SimpleNamespace(ic_type=ic_type), displays=[]))
         self._versions_after = list(versions_after or [])
@@ -100,6 +102,8 @@ class _Device:
         self.calls.append("connect")
         if self._reconnect_fails:
             raise BLEConnectionError("not found")
+        if self._reconnect_error is not None:
+            raise self._reconnect_error
         if self._versions_after:
             self.profile = SimpleNamespace(
                 target=self.profile.target,
@@ -550,6 +554,21 @@ async def test_a_failing_cache_clear_does_not_stop_the_update(monkeypatch: pytes
     result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
 
     assert result.outcome is UpdateOutcome.UPDATED
+
+
+async def test_an_encrypted_2x_bg22_that_moved_is_updated_and_told_which_key_to_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3.x keeps the 2.x key as a SEC2 key; a LegacyKey no longer opens a session after the move."""
+    from opendisplay.sec2.errors import Sec2KeyRequiredError  # pylint: disable=import-outside-toplevel
+
+    device = _bg22(version="2.3.0", reconnect_error=Sec2KeyRequiredError(0))
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert "firmware 3" in result.detail and "key" in result.detail
 
 
 async def test_flash_apploader_finds_and_flashes(monkeypatch: pytest.MonkeyPatch) -> None:

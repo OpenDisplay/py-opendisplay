@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import struct
 from pathlib import Path
+from typing import Any
 
 import pytest
 from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
@@ -578,3 +579,25 @@ def test_a_display_without_a_config_blocks_the_move() -> None:
     from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
 
     assert plan_move(None, DB).blocked is True
+
+
+def test_the_move_is_planned_for_a_firmware_that_runs_every_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Planned for 3.0.0, compressed modes (3.3+) and the 3.2 frame layout would be left out."""
+    from opendisplay.models.firmware_form import knows_frame_layout  # pylint: disable=import-outside-toplevel
+    from opendisplay.panels import migration, plan_move  # pylint: disable=import-outside-toplevel
+
+    seen: list[FirmwareVersion] = []
+    real = migration.plan_migration
+
+    def spy(config: Any, profile: Any, db: Any, **kwargs: Any) -> Any:
+        seen.append(profile.firmware)
+        return real(config, profile, db, **kwargs)
+
+    monkeypatch.setattr(migration, "plan_migration", spy)
+    plan_move(_bg22_2x_config(), DB)
+    plan_move(_bg22_2x_config(), DB, firmware=FirmwareVersion(major=3, minor=3, patch=2, sha=""))
+
+    default, given = seen
+    assert (default["major"], default["minor"]) >= migration.INFLATE_FIRMWARE
+    assert knows_frame_layout(default)
+    assert (given["major"], given["minor"], given["patch"]) == (3, 3, 2)

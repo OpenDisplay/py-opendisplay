@@ -43,6 +43,8 @@ nothing on disk, `store=False`; Home Assistant does both.
   names it). After the move the display needs drive data for its panel before it draws: `result.detail`
   says so, and `opendisplay migrate` (or Home Assistant's repair) adds it. `update()` never writes it
   itself. Other chips on 2.x are refused: their first move to 3.0 is `opendisplay upgrade`.
+  A display that had a 2.x key keeps it as its 3.x key: connect afterwards with the same 16 bytes
+  as a `DeviceKey` (or through a key store), not as a `LegacyKey`.
 - **A display already waiting in its AppLoader** (advertising as `OTA`, for example after an
   interrupted transfer): `opendisplay.firmware.flash_apploader(address, image)` sends the `.gbl`.
 - **macOS cannot run the AppLoader transfer**: CoreBluetooth hands back the app's cached GATT table, so

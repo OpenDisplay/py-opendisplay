@@ -134,6 +134,10 @@ class _Dev:
         async def trigger_dfu_bootloader() -> None:
             w.calls.append("enter_dfu")
 
+        async def clear_gatt_cache() -> bool:
+            w.calls.append("clear_gatt_cache")
+            return True
+
         async def read_ident() -> None:
             w.calls.append("read_ident")
 
@@ -152,6 +156,7 @@ class _Dev:
             mac_address="AA:BB:CC:DD:EE:FF",
             device_name="OD123456",
             trigger_dfu_bootloader=trigger_dfu_bootloader,
+            clear_gatt_cache=clear_gatt_cache,
             read_ident=read_ident,
             _redraw_keys=lambda: ("AA:BB:CC:DD:EE:FF",),
         )
@@ -469,6 +474,8 @@ async def test_a_2x_bg22_is_installed_over_bluetooth_after_the_no_rollback_confi
     req = await run.run_until_input(_factory(world))
     assert fetched == ["opendisplay-bg22-ota.gbl"] and len(sent) == 1
     assert "enter_dfu" in world.calls
+    # Through a proxy the AppLoader is otherwise read from the app's cached GATT table.
+    assert world.calls.index("clear_gatt_cache") < world.calls.index("enter_dfu")
     assert isinstance(req, rq.NeedConfirmation) and req.reason == "untested_panel"
 
 
