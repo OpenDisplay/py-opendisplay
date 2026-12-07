@@ -1,0 +1,299 @@
+# Device API
+
+Two surfaces talk to a display:
+
+- **`opendisplay.connect(...) -> Device`** — the current entry point. `Device` exposes `profile`,
+  `config`, `display`, `security`, `firmware`, and `legacy` (the wrapped facade below).
+- **`OpenDisplayDevice`** — the original facade, **deprecated** but still supported, and reachable
+  as `dev.legacy` on a connected `Device`. All examples below that use `device.<method>` work on
+  it directly.
+
+```python
+import opendisplay
+
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    ...
+    device = dev.legacy            # OpenDisplayDevice, for anything not yet on Device
+```
+
+## Profile and interrogation
+
+`dev.profile` is built on connect from the firmware version, the stored config and (firmware 3.0+)
+the device identity:
+
+```python
+print(dev.profile.generation, dev.profile.width, dev.profile.height, dev.profile.configured)
+print(dev.profile.needs_migration)      # a 2.x-updated 3.0 device that still needs drive data
+print(dev.profile.third_party, dev.profile.config_read_only, dev.profile.permissions)
+```
+
+The legacy facade interrogates the config automatically on connect:
+
+```python
+async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF") as device:
+    config = device.config                       # automatic interrogation on first connect
+    print(f"IC Type: {config.system.ic_type_enum.name}")
+    print(f"Displays: {len(config.displays)}")
+    print(f"Sensors: {len(config.sensors)}")
+    print(f"WiFi config present: {config.wifi_config is not None}")
+```
+
+Skip interrogation if the device info is already cached:
+
+```python
+from opendisplay import DeviceCapabilities
+from opendisplay.models.enums import ColorScheme
+
+# Provide cached config to skip interrogation
+device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF", config=cached_config)
+
+# Or provide minimal capabilities
+capabilities = DeviceCapabilities(296, 128, ColorScheme.BWR, 0)
+device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF", capabilities=capabilities)
+```
+
+### Firmware version and identity
+
+```python
+fw = await device.read_firmware_version()        # TypedDict: major, minor, patch, sha
+print(f"Firmware: {fw['major']}.{fw['minor']}.{fw['patch']}")
+print(f"Git SHA: {fw['sha']}")
+
+ident = await device.read_ident()                # firmware 3.0+: board, chip, protocol version
+sec = await device.read_sec_status()             # firmware 3.0 security state
+```
+
+### Configuration inspection
+
+```python
+from opendisplay import BoardManufacturer
+
+async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF") as device:
+    manufacturer = device.get_board_manufacturer()
+    if isinstance(manufacturer, BoardManufacturer):
+        print(f"Manufacturer: {manufacturer.name}")
+    else:
+        print(f"Manufacturer ID (unknown): {manufacturer}")
+    mfg = device.config.manufacturer
+    print(f"Manufacturer slug: {mfg.manufacturer_name or f'unknown({mfg.manufacturer_id})'}")
+    print(f"Board model: {mfg.board_type_name or f'unknown({mfg.board_type})'}")
+    print(f"Board revision: {mfg.board_revision}")
+
+    display = device.config.displays[0]
+    print(f"Panel IC: {display.panel_ic_type}")
+    print(f"Rotation: {display.rotation}")
+    print(f"Supports ZIP: {display.supports_zip}")
+    print(f"Supports Direct Write: {display.supports_direct_write}")
+
+    system = device.config.system
+    print(f"IC Type: {system.ic_type_enum.name}")
+    print(f"Has external power pin: {system.has_pwr_pin}")
+
+    power = device.config.power
+    print(f"Battery: {power.battery_mah}mAh")
+    print(f"Power mode: {power.power_mode_enum.name}")
+
+    wifi = device.config.wifi_config           # firmware packet 0x26, when present
+    if wifi is not None:
+        print(f"WiFi SSID: {wifi.ssid_text}")
+        print(f"WiFi server: {wifi.server_url_text}:{wifi.server_port}")
+```
+
+## Writing configuration
+
+```python
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    config = await dev.config.read()
+    config.displays[0].rotation = 1
+    await dev.config.write(config)       # writes, then reads back and refreshes the profile
+    await dev.legacy.reboot()            # many changes need a reboot to take effect
+```
+
+On the legacy facade the same is `await device.write_config(config)` then `await device.reboot()`.
+
+`write_config()` requires `system`, `manufacturer`, `power`, and at least one display.
+When present, optional `wifi_config` (packet `0x26`) is preserved on write.
+A display whose config is read-only (third-party firmware, or an OpenDisplay config locked with
+`firmware_flags` CONFIG_READ_ONLY) refuses the write with `ConfigReadOnlyError`; nothing is stored,
+and retrying does not help. It refuses `clear_config()` with `ConfigClearError`.
+
+`dev.config.clear()` / `device.clear_config()` erases the stored config (CONFIG_CLEAR 0x0045) and
+refreshes the profile. A claimed firmware 3.0 device keeps its reset-pin settings (the 0x27 packet).
+
+### JSON Import/Export
+
+Export and import configurations using JSON files compatible with the [Open Display Config Builder](https://opendisplay.org/firmware/config/) web tool:
+
+```python
+async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF") as device:
+    device.export_config_json("my_device_config.json")     # export current config
+
+config = OpenDisplayDevice.import_config_json("my_device_config.json")
+
+async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
+    await device.write_config(config)
+    await device.reboot()
+```
+
+`import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
+JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
+
+The CLI equivalent is `opendisplay export-config` / `opendisplay write-config` (see [cli.md](cli.md));
+`export-config` keeps config packets this library does not recognise in an `unparsed_tail` field, so writing the file back restores them.
+
+### Third-party displays and read-only configs
+
+The OpenDisplay standard (protocol 2.9 § 11.7) lets other vendors' firmware implement the
+protocol. Such a display answers READ_IDENT with `fw_target` 0x80; its vendor is the config's
+`manufacturer_id` and its version is what 0x0043 reports, which says nothing about OpenDisplay
+firmware, so the library derives no behaviour from it. Byte 16 of packet 0x02,
+`ManufacturerData.firmware_flags`, carries THIRD_PARTY (bit 0) and CONFIG_READ_ONLY (bit 1).
+
+`dev.profile` says who runs the display (`third_party`, `config_read_only`) and what may be
+offered for it (`permissions`):
+
+| display                         | config write              | presets / drive | firmware update | factory reset |
+|---------------------------------|---------------------------|-----------------|-----------------|---------------|
+| third-party, read-only          | no                        | no              | no              | no            |
+| third-party                     | plain packets, a warning  | no              | no              | no            |
+| OpenDisplay firmware, read-only | no                        | no              | yes             | yes (unlocks) |
+| OpenDisplay firmware            | yes                       | yes             | yes             | yes           |
+
+`dev.config.write()` refuses a read-only config with `ConfigReadOnlyError` and, on a third-party
+display, a config with presets or drive packets with `NotPermittedError`, before anything is sent.
+`dev.config.plan_migration()` raises `NotPermittedError` where presets are not offered, and
+`firmware.update()` refuses a third-party display with `UpdateRefusedError`. Home Assistant and
+other clients read `profile.permissions` to hide what does not apply, such as the update entity.
+
+`fw_target` decides, not byte 16: on OpenDisplay firmware a THIRD_PARTY bit is a config copied from
+a third-party display (`profile.copied_third_party_flag`, shown by `opendisplay info`), and a
+config write clears it, since OpenDisplay firmware from protocol 2.9 refuses such a config. A
+third-party display reports its flags itself, so byte 16 is written back as read. Setting
+CONFIG_READ_ONLY on OpenDisplay firmware locks the config until a factory reset (five quick power
+cycles) or a reflash; the write warns about it. Firmware 2.x does not know byte 16 and ignores it.
+JSON exports carry `firmware_flags`; JSON from the Config Builder, which has no such field, reads it
+as 0.
+
+## Power: reboot, power-off, deep sleep
+
+```python
+await device.reboot()        # immediate reset; no ACK, the BLE link drops (expected)
+await device.power_off()     # cut panel/system power where the hardware allows it
+```
+
+Wait a few seconds before reconnecting after a reboot.
+
+### Deep sleep and a wake cycle
+
+`deep_sleep()` puts a battery-powered device to sleep. Without arguments it sleeps its configured
+cycle (`power.deep_sleep_time_seconds`); `duration_seconds` sets this one sleep. The link drops, and
+that is success.
+
+On ESP32 firmware 3.3.0 and later it can also set the cycle: sleep `duration_seconds` first (one
+cycle when left out), then wake every `cycle_seconds` (60 s to 7 days). The device answers before it
+sleeps, with the cycle now in force:
+
+```python
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    night = await dev.legacy.deep_sleep(duration_seconds=8 * 3600, cycle_seconds=1800)
+    # DeepSleepCycle(status=DeepSleepCycleStatus.RTC, cycle_seconds=1800)
+```
+
+- Without `persist` the cycle lives in RTC memory until a reset, a config write or the next such
+  call. `persist=True` stores it as `deep_sleep_time_seconds` (at most 65535 s) and updates the
+  cached config. Each stored change is a config write, so store the usual cycle and send one-off gaps
+  such as the night without `persist`.
+- Other devices raise `DeepSleepCycleNotSupportedError` before anything is sent: a Silabs BG22
+  sleeps in EM4 with no timer wake, so a cycle there would last until someone pressed a button.
+- `DeepSleepRefusedError` means the device refused, for example because deep sleep is disabled in
+  its config or it runs on mains power. Unless `code` is 0x00 it is still awake and nothing changed.
+- `DeepSleepCycleUnconfirmedError` means no cycle answer came back: the firmware ignored the cycle
+  and slept once, or the answer was lost as the link dropped. Read the config or watch the next
+  wake to find out.
+
+## Sensors and battery
+
+Advertisements carry battery voltage and chip temperature passively (see
+[discovery-and-connection.md](discovery-and-connection.md)); connected, read the configured sensors:
+
+```python
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    for reading in await dev.legacy.read_sensors():
+        print(reading.sensor_type, reading.value)      # SensorReading list
+```
+
+Turn an advertisement's millivolts into a state of charge:
+
+```python
+from opendisplay import voltage_to_percent
+
+pct = voltage_to_percent(adv.battery_mv, chemistry)   # chemistry: CapacityEstimator enum or raw int
+```
+
+## LED and buzzer
+
+### LED Activation (Firmware 1.0+)
+
+Trigger the firmware LED flash routine (`0x0073`):
+
+```python
+from opendisplay import LedFlashConfig
+
+flash_config = LedFlashConfig.single(
+    color=0xE0,            # RGB packed color byte used by firmware
+    flash_count=2,         # Pulses per loop (0-15)
+    loop_delay_units=2,    # 100ms units (0-15)
+    inter_delay_units=5,   # 100ms units (0-255)
+    brightness=8,          # 1-16
+    group_repeats=1,       # 1-255, or None for infinite
+)
+await device.activate_led(led_instance=0, flash_config=flash_config, timeout=30.0)
+```
+
+`activate_led()` waits for the firmware response after the LED routine finishes. If firmware returns an LED-specific error response (`0xFF73`), the method raises `ProtocolError`.
+It validates firmware version first and raises on versions below `1.0` where command `0x0073` is not supported.
+
+### Buzzer (command 0x0077)
+
+```python
+from opendisplay.models.buzzer_activate import BuzzerActivateConfig
+
+await device.activate_buzzer(buzzer_instance=0, config=BuzzerActivateConfig.single_tone(...))
+```
+
+## NFC tag writes (command 0x0083)
+
+Devices with an NFC tag accept NDEF records over BLE:
+
+```python
+await device.write_nfc_url("https://opendisplay.org")   # URI record
+await device.write_nfc_text("Hello")                    # TEXT record
+await device.write_nfc_mime("application/json", b"{}") # MIME record
+await device.write_nfc(rec_type, payload)               # raw record; NfcRecordType or int
+```
+
+Payloads up to 120 bytes go in a single inline write; up to 512 bytes are chunked. A device without
+NFC raises `NfcNotSupportedError`, a failed write `NfcWriteError`.
+
+## Landing URL
+
+Firmware 3.x devices can carry a landing URL (an `https://opendisplay.org/l/?...` link, also readable
+from the NFC tag). `device.landing_url()` reads it from the config; the helpers build and parse the
+payload format:
+
+```python
+from opendisplay import build_landing_url, parse_landing_url, LANDING_URL_PREFIX
+
+url = build_landing_url(...)          # https://opendisplay.org/l/?...
+info = parse_landing_url(url)         # LandingInfo
+```
+
+## Raw commands (debugging)
+
+Send one command frame and get the raw reply — nothing is checked:
+
+```python
+reply = await device.send_raw(bytes.fromhex("0043"), reply=True, timeout=10.0)
+```
+
+The CLI equivalent is `opendisplay raw --device OD4064C9 --cmd 0043`.
