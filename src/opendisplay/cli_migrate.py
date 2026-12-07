@@ -17,7 +17,8 @@ from .models.config import GlobalConfig
 from .models.config_json import config_from_json, config_to_json
 from .models.firmware_form import config_for_firmware
 from .models.panel_drive import DisplayMode, LengthPrefixedPacket
-from .panels import MigrationPlan, PanelDatabase, PanelEntry, apply_migration, plan_migration
+from .models.profile import Generation
+from .panels import MigrationPlan, PanelDatabase, PanelEntry, apply_migration, plan_migration, plan_move
 from .protocol import config_parser as packet_ids
 from .protocol.config_serializer import serialize_config
 from .sec2.keystore import JsonFileKeyStore
@@ -265,6 +266,21 @@ async def _migrate(device_kwargs: dict[str, Any], args: argparse.Namespace, back
         _handle_ble_error(exc)
 
 
+def _plan_move(start: GlobalConfig | None, db: PanelDatabase, args: argparse.Namespace) -> None:
+    """On a 2.x display: print the plan for after the move to firmware 3, and write nothing."""
+    _console.print("Plan for after the move to firmware 3:")
+    plan = plan_move(start, db, panel_ic_type=args.panel, experimental=args.experimental)
+    if plan.blocked:
+        _error(plan.reason)
+    _console.print(plan.reason)
+    if plan.needed:
+        _print_plan(plan)
+    if not args.dry_run:
+        _console.print(
+            "The display runs firmware 2.x: update it to firmware 3 first, then run migrate again. Nothing was written."
+        )
+
+
 async def _migrate_connected(dev: Any, args: argparse.Namespace, backup: GlobalConfig | None) -> None:
     profile = dev.profile
     _console.print(
@@ -284,6 +300,9 @@ async def _migrate_connected(dev: Any, args: argparse.Namespace, backup: GlobalC
 
     db = await _panel_database(args)
     _console.print(f"Drive data: {db.source}")
+    if profile.generation is Generation.V2:
+        _plan_move(start, db, args)
+        return
     plan = plan_migration(start, profile, db, panel_ic_type=args.panel, experimental=args.experimental)
     if plan.blocked:
         _error(plan.reason)

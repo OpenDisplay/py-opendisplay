@@ -73,6 +73,9 @@ opendisplay migrate --device OD4064C9                     # write it, then read 
   carries its panel database, checked against the release manifest). `--release TAG` picks
   another release, and `--offline` uses the copy bundled with py-opendisplay, which is also the
   fallback when the release cannot be read. The command prints which one it used.
+- On a display still on 2.x, `migrate --dry-run` shows the plan for after the move to firmware 3
+  (`panels.plan_move()` in code), so you can check the panel has drive data before updating.
+  Without `--dry-run` it writes nothing on 2.x and says to update first.
 - `--panel ID` picks the panel (`panel_ic_type`) when the config does not say which one it is.
 - `--yes-untested` writes drive data not yet seen working on real glass without asking.
 - A panel's preset can carry experimental modes (for example `partial_bw`, `colour16`, `gray4`),

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_profile import FW3, IDENT_NEEDS_MIGRATION, _config, _display
+from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
 
 from opendisplay import cli, cli_migrate
 from opendisplay.exceptions import ConfigSecretNeedsClaimError
@@ -130,6 +130,11 @@ def _backup(tmp_path: Path, config: GlobalConfig) -> Path:
 
 def _device(config: GlobalConfig | None, ident: Any = IDENT_NEEDS_MIGRATION) -> _FakeDevice:
     return _FakeDevice(config, build_profile(FW3, config, ident))
+
+
+def _device_2x(config: GlobalConfig | None) -> _FakeDevice:
+    """A display on firmware 2.x: no identity, and no drive data yet."""
+    return _FakeDevice(config, build_profile(FW2, config, None))
 
 
 # ── migrate ──────────────────────────────────────────────────────────────────
@@ -675,3 +680,38 @@ async def test_a_release_that_cannot_be_read_uses_the_bundled_drive_data(capsys:
     assert db.source == "bundled"
     captured = capsys.readouterr()
     assert "using the bundled drive data" in " ".join((captured.out + captured.err).split())
+
+
+# ── migrate on a 2.x display: the plan for after the move ────────────────────
+
+
+def test_dry_run_on_2x_prints_the_plan_for_after_the_move(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from opendisplay.models.enums import ICType  # pylint: disable=import-outside-toplevel
+
+    device = _device_2x(_plain(GLASS_PANEL, ic_type=ICType.EFR32BG22))
+    _patch(monkeypatch, device)
+
+    _migrate("--dry-run")
+
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "after the move to firmware 3" in text
+    assert "0xB1" in text
+    assert device.written == []
+
+
+def test_migrate_on_2x_writes_nothing_and_says_to_update_first(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from opendisplay.models.enums import ICType  # pylint: disable=import-outside-toplevel
+
+    device = _device_2x(_plain(GLASS_PANEL, ic_type=ICType.EFR32BG22))
+    _patch(monkeypatch, device)
+
+    _migrate()
+
+    out = capsys.readouterr()
+    assert "update it to firmware 3 first" in out.out + out.err
+    assert device.written == []
