@@ -31,11 +31,11 @@ from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
 from ..firmware import smp
 from ..firmware.releases import CHIP_BY_IC_TYPE, BoardRelease, ReleaseManifest
+from ..firmware.updater import flash_apploader
 from ..models.config import GlobalConfig
 from ..models.config_json import config_from_json, config_to_json
 from ..models.enums import ColorScheme
 from ..models.firmware_form import config_for_firmware
-from ..ota import perform_silabs_ota
 from ..panels import PanelDatabase, apply_migration, plan_migration
 from ..protocol.config_serializer import serialize_config
 from ..sec2.errors import Sec2CodeMismatchError
@@ -421,7 +421,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         if board.from_2x_protocol == "silabs-apploader":
             await dev.legacy.trigger_dfu_bootloader()  # 2.x: reboots into the AppLoader
             await close()
-            await perform_silabs_ota(image, await self._find(address), None)
+            await flash_apploader(address, image, find_device=self._find)
         else:  # mcumgr-smp: Firmware_NRF54 1.1.x serves SMP in its app
             await close()
             async with smp.session(await self._find(address)) as client:

@@ -38,7 +38,18 @@ nothing on disk, `store=False`; Home Assistant does both.
   old one), `WAITING_IN_BOOTLOADER` (a BG22 in its AppLoader, advertising as `OTA`, waiting for a
   `.gbl`), and `NOT_UPDATED` (for example a transfer cut off part-way, which leaves the old image
   running). `detail` says what to do next.
-- **Refused before anything is sent** (`UpdateRefusedError`): firmware 2.x, claim mode (claim the
+- **Firmware 2.x**: a BG22 on 2.x is updated the same way, both with a Firmware_Silabs 2.x `.gbl`
+  and with the Firmware_Unified file that moves it to 3.x (`ReleaseManifest.move_from_2x(ic_type)`
+  names it). After the move the display needs drive data for its panel before it draws: `result.detail`
+  says so, and `opendisplay migrate` (or Home Assistant's repair) adds it. `update()` never writes it
+  itself. Other chips on 2.x are refused: their first move to 3.0 is `opendisplay upgrade`.
+- **A display already waiting in its AppLoader** (advertising as `OTA`, for example after an
+  interrupted transfer): `opendisplay.firmware.flash_apploader(address, image)` sends the `.gbl`.
+- **macOS cannot run the AppLoader transfer**: CoreBluetooth hands back the app's cached GATT table, so
+  the AppLoader's OTA service is never found. Use Linux, a phone (Simplicity Connect, Partial OTA),
+  or Home Assistant with an ESPHome Bluetooth proxy. Before the bootloader, `update()` asks the
+  connection to clear its GATT cache, which a proxy honours.
+- **Refused before anything is sent** (`UpdateRefusedError`): firmware 2.x on chips other than BG22, claim mode (claim the
   display or call `dev.security.use_without_key()` first), and an image for another target or chip.
 - **Security**: an unclaimed display takes an update as it is. A claimed one is unlocked with a
   sealed ENTER_DFU on its session first, and again after the reboot, to read the image slots

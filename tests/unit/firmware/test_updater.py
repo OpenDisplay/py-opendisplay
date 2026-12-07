@@ -36,9 +36,16 @@ class _Legacy:
         self.mac_address = ADDRESS
         self._ble_device = None
         self._device_name = None
+        self.clear_error: Exception | None = None
 
     async def trigger_dfu_bootloader(self) -> None:
         self.calls.append("enter_dfu")
+
+    async def clear_gatt_cache(self) -> bool:
+        self.calls.append("clear_gatt_cache")
+        if self.clear_error is not None:
+            raise self.clear_error
+        return True
 
     async def read_ident(self) -> None:
         self.calls.append("read_ident")
@@ -77,10 +84,12 @@ class _Device:
         ic_type: int = ICType.ESP32_S3,
         versions_after: list[str] | None = None,
         reconnect_fails: bool = False,
+        needs_migration_after: bool = False,
     ) -> None:
         self.calls: list[str] = []
         self.legacy = _Legacy(self.calls)
-        self.profile = SimpleNamespace(target=target, firmware=_fw(version), permissions=OPEN)
+        self.profile = SimpleNamespace(target=target, firmware=_fw(version), permissions=OPEN, needs_migration=False)
+        self._needs_migration_after = needs_migration_after
         self.security = SimpleNamespace(status=SimpleNamespace(state=state, claim_mode=claim_mode))
         self.config = _Config(self.calls, SimpleNamespace(system=SimpleNamespace(ic_type=ic_type), displays=[]))
         self._versions_after = list(versions_after or [])
@@ -93,7 +102,10 @@ class _Device:
             raise BLEConnectionError("not found")
         if self._versions_after:
             self.profile = SimpleNamespace(
-                target=self.profile.target, firmware=_fw(self._versions_after.pop(0)), permissions=OPEN
+                target=self.profile.target,
+                firmware=_fw(self._versions_after.pop(0)),
+                permissions=OPEN,
+                needs_migration=self._needs_migration_after,
             )
         self.connected = True
         return self
@@ -405,6 +417,11 @@ async def test_the_update_can_be_run_twice_with_the_same_image(monkeypatch: pyte
     [
         ({"claim_mode": True}, ESP32_S3_IMAGE, "claim mode"),
         ({"version": "2.24.0"}, ESP32_S3_IMAGE, "first move to 3.0"),
+        (
+            {"version": "2.3.0", "target": FirmwareTarget.NRF52840, "ic_type": ICType.NRF52840},
+            MCUBOOT_IMAGE,
+            "first move to 3.0",
+        ),
         ({}, MCUBOOT_IMAGE, "not an ESP32 image"),
         ({}, ESP32_C3_IMAGE, "ESP32-C3"),
         ({"target": FirmwareTarget.NRF52840, "ic_type": ICType.NRF52840}, ESP32_S3_IMAGE, "MCUboot"),
@@ -471,7 +488,7 @@ async def test_an_unclaimed_bg22_still_needs_enter_dfu_to_reach_its_apploader(mo
 
     assert result.outcome is UpdateOutcome.UPDATED
     assert (result.version_before, result.version_after) == ("3.0.1", "3.0.2")
-    assert device.calls == ["enter_dfu", "disconnect", "silabs_ota:OTA", "connect", "read_ident"]
+    assert device.calls == ["clear_gatt_cache", "enter_dfu", "disconnect", "silabs_ota:OTA", "connect", "read_ident"]
     assert sent == [GBL_IMAGE]
     assert progress == [(len(GBL_IMAGE) // 2, len(GBL_IMAGE)), (len(GBL_IMAGE), len(GBL_IMAGE))]
 
@@ -496,6 +513,68 @@ async def test_a_failed_bg22_transfer_leaves_it_waiting_in_the_apploader(monkeyp
     assert "link lost" in result.detail and result.version_after is None
 
 
+# ── BG22 on firmware 2.x: patches and the move to 3.x ───────────────────────
+
+
+async def test_a_2x_bg22_takes_a_2x_image_without_read_ident(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2.x never answers READ_IDENT, so a display that comes back on 2.x is not asked."""
+    device = _bg22(version="2.2.1", versions_after=["2.3.0"])
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert (result.version_before, result.version_after) == ("2.2.1", "2.3.0")
+    assert device.calls == ["clear_gatt_cache", "enter_dfu", "disconnect", "silabs_ota:OTA", "connect"]
+
+
+async def test_a_2x_bg22_moves_to_3x_and_is_told_it_needs_drive_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = _bg22(version="2.3.0", versions_after=["3.3.2"], needs_migration_after=True)
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert result.version_after == "3.3.2"
+    assert "drive data" in result.detail
+    assert device.calls[-1] == "read_ident"
+    assert "write_config" not in device.calls
+
+
+async def test_a_failing_cache_clear_does_not_stop_the_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a direct link there is no proxy cache to clear; the update goes on."""
+    device = _bg22(versions_after=["3.0.2"])
+    device.legacy.clear_error = BLEConnectionError("no proxy here")
+    _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+
+
+async def test_flash_apploader_finds_and_flashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = _bg22()
+    sent = _silabs(monkeypatch, device)
+    progress: list[tuple[int, int]] = []
+
+    await updater.flash_apploader(
+        ADDRESS, GBL_IMAGE, find_device=_find_apploader, on_progress=lambda d, t: progress.append((d, t))
+    )
+
+    assert sent == [GBL_IMAGE]
+    assert progress == [(len(GBL_IMAGE) // 2, len(GBL_IMAGE)), (len(GBL_IMAGE), len(GBL_IMAGE))]
+
+
+async def test_flash_apploader_raises_when_the_display_is_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    _silabs(monkeypatch, _bg22())
+
+    async def nowhere(address: str) -> Any:
+        return None
+
+    with pytest.raises(BLEConnectionError):
+        await updater.flash_apploader(ADDRESS, GBL_IMAGE, find_device=nowhere)
+
+
 # ── Device.firmware ──────────────────────────────────────────────────────────
 
 
@@ -513,7 +592,7 @@ async def test_enable_ota_unlocks_only_where_the_firmware_needs_it() -> None:
     for device in (unclaimed, claimed, bg22):
         await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
 
-    assert (unclaimed.calls, claimed.calls, bg22.calls) == ([], ["enter_dfu"], ["enter_dfu"])
+    assert (unclaimed.calls, claimed.calls, bg22.calls) == ([], ["enter_dfu"], ["clear_gatt_cache", "enter_dfu"])
 
 
 async def test_enable_ota_refuses_in_claim_mode() -> None:

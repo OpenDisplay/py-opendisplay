@@ -63,6 +63,8 @@ HA_IMPORTS = {
         "BLEConnectionError",
         "OTAError",
     ],
+    "opendisplay.firmware": ["ReleaseManifest", "UpdateOutcome", "flash_apploader", "update"],
+    "opendisplay.firmware.download": ["ReleaseDownloader"],
     "opendisplay.models": ["FirmwareVersion"],
     "opendisplay.models.advertisement": [
         "AdvertisementData",
@@ -76,6 +78,7 @@ HA_IMPORTS = {
     "opendisplay.models.enums": ["CapacityEstimator", "ICType", "PowerMode", "SensorType"],
     "opendisplay.models.firmware": ["firmware_ota_asset", "firmware_release_repo"],
     "opendisplay.ota": ["perform_silabs_ota"],
+    "opendisplay.panels": ["MigrationPlan", "PanelDatabase", "PanelEntry", "apply_migration", "plan_move"],
 }
 
 

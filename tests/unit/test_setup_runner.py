@@ -441,11 +441,11 @@ async def test_a_2x_bg22_is_installed_over_bluetooth_after_the_no_rollback_confi
     world = _World(major=2, target=FirmwareTarget.EFR32BG22, config=_keyed(ICType.EFR32BG22))
     sent: list[tuple[int, Any]] = []
 
-    async def fake_ota(image: bytes, ble_device: Any, progress: Any) -> None:
-        sent.append((len(image), ble_device))
+    async def fake_flash(address: str, image: bytes, *, find_device: Any = None, on_progress: Any = None) -> None:
+        sent.append((len(image), address))
         world.major, world.needs_migration = 3, True  # BG22 keeps its config; it needs drive data
 
-    monkeypatch.setattr(runner_mod, "perform_silabs_ota", fake_ota)
+    monkeypatch.setattr(runner_mod, "flash_apploader", fake_flash)
     monkeypatch.setattr(runner_mod.redraw, "mark_redrawing", lambda *k, allowance: None)
     fetched: list[str] = []
 
@@ -485,7 +485,7 @@ async def test_an_image_that_does_not_match_the_manifest_is_not_sent(monkeypatch
     world = _World(major=2, target=FirmwareTarget.EFR32BG22, config=_keyed(ICType.EFR32BG22))
     sent: list[bytes] = []
 
-    async def fake_ota(image: bytes, ble_device: Any, progress: Any) -> None:
+    async def fake_flash(address: str, image: bytes, *, find_device: Any = None, on_progress: Any = None) -> None:
         sent.append(image)
 
     async def fetch(name: str) -> bytes:
@@ -494,7 +494,7 @@ async def test_an_image_that_does_not_match_the_manifest_is_not_sent(monkeypatch
     async def find(address: str) -> Any:
         return SimpleNamespace(address=address)
 
-    monkeypatch.setattr(runner_mod, "perform_silabs_ota", fake_ota)
+    monkeypatch.setattr(runner_mod, "flash_apploader", fake_flash)
     run = SetupRun.start(
         want_key=False, backup_sink=lambda b: None, manifest=MANIFEST, fetch_image=fetch, find_device=find
     )
