@@ -14,7 +14,7 @@ Typed, async Python library (and `opendisplay` CLI) for OpenDisplay e-paper disp
 - Partial (flicker-free) updates and firmware 3.0 drive modes, including rectangle and hold-code modes
 - TLV device config read/write, with JSON import/export compatible with the Config Builder web tool
 - Firmware 2.x encryption and firmware 3.0 claiming/key management
-- OTA firmware updates: SMP for firmware 3.x (works on macOS), Nordic DFU / Silabs AppLoader for 2.x
+- OTA firmware updates: SMP for firmware 3.x (works on macOS), the Silabs AppLoader for BG22 on 2.x and 3.x, Nordic DFU for 2.x nRF
 - Passive advertisement parsing (battery, temperature, buttons), live sensors, NFC tag writes, LED/buzzer, deep sleep
 
 ## Installation
@@ -67,7 +67,9 @@ lan = await discover_ip_devices()      # WiFi/mDNS ([wifi] extra): {name: IpDevi
 ```
 
 > The older `OpenDisplayDevice` facade is still supported and remains available as `dev.legacy`
-> on a connected `Device`, but it is deprecated: new code should use `opendisplay.connect()`.
+> on a connected `Device`. New code should use `opendisplay.connect()`, and `dev.legacy` only for
+> what `Device` does not offer yet (reboot, sleep, sensors, LED/buzzer, ...); the facade will be
+> deprecated once it does.
 > See [docs/device-api.md](docs/device-api.md) for the legacy facade's methods.
 
 ## CLI

@@ -72,27 +72,31 @@ async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
 ## Encryption (firmware 2.x)
 
 Firmware 2.x devices with encryption enabled require authentication before accepting any commands
-(except `read_firmware_version`). Pass the 16-byte AES-128 master key — authentication and session
-setup happen automatically before the first interrogation:
+(except `read_firmware_version`). Pass the 16-byte AES-128 master key as a `LegacyKey`;
+`connect()` authenticates and sets up the session before it reads the config:
 
 ```python
-from opendisplay import OpenDisplayDevice
+import opendisplay
+from opendisplay import LegacyKey
 
-key = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+key = LegacyKey(bytes.fromhex("0102030405060708090a0b0c0d0e0f10"))
 
-async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF", encryption_key=key) as device:
-    await device.upload_image(image)
+async with opendisplay.connect(address="AA:BB:CC:DD:EE:FF", encryption_key=key) as dev:
+    await dev.display.show(image)
 ```
 
-All commands are transparently encrypted after authentication. Devices without encryption enabled work exactly as before — the `encryption_key` parameter is ignored if the device does not require it.
+All commands are transparently encrypted after authentication. A device without encryption ignores
+the key. Plain `bytes` work too; `LegacyKey` says which scheme the key belongs to, so it is never
+tried as a firmware 3.0 key. A BG22 moved to firmware 3 keeps its 2.x key as its 3.x key: pass it
+as a `DeviceKey` from then on (see [firmware-updates.md](firmware-updates.md)).
 
 ### Getting the key
 
 The encryption key is set when configuring the device via the [Open Display Config Builder](https://opendisplay.org/firmware/config/) web tool. It can be read from the device config once authenticated:
 
 ```python
-async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF", encryption_key=key) as device:
-    sc = device.config.security_config
+async with opendisplay.connect(address="AA:BB:CC:DD:EE:FF", encryption_key=key) as dev:
+    sc = dev.config.cached.security_config
     print(sc.encryption_key.hex())         # 32-char hex string
     print(sc.encryption_enabled_flag)      # True
     print(sc.rewrite_allowed)              # True if WRITE_CONFIG works without auth
@@ -102,10 +106,11 @@ async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF", encryption_key=key
 ### Error handling
 
 ```python
-from opendisplay import AuthenticationRequiredError, AuthenticationFailedError
+import opendisplay
+from opendisplay import AuthenticationFailedError, AuthenticationRequiredError
 
 try:
-    async with OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF") as device:
+    async with opendisplay.connect(address="AA:BB:CC:DD:EE:FF") as dev:
         pass
 except AuthenticationRequiredError:
     # Device has encryption enabled but no key was provided
