@@ -30,10 +30,10 @@ from .. import redraw
 from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
 from ..firmware import smp
-from ..firmware.releases import BoardRelease, ReleaseManifest
+from ..firmware.releases import CHIP_BY_IC_TYPE, BoardRelease, ReleaseManifest
 from ..models.config import GlobalConfig
 from ..models.config_json import config_from_json, config_to_json
-from ..models.enums import ColorScheme, ICType
+from ..models.enums import ColorScheme
 from ..models.firmware_form import config_for_firmware
 from ..ota import perform_silabs_ota
 from ..panels import PanelDatabase, apply_migration, plan_migration
@@ -51,13 +51,6 @@ RELEASES_URL: Final = "https://github.com/OpenDisplay/Firmware_Unified/releases/
 _REBOOT_ALLOWANCE_S: Final = 180.0
 _MAX_STEPS: Final = 24
 _FORMAT: Final = 1
-_CHIPS: Final[dict[int, str]] = {
-    ICType.NRF52840: "nrf52840",
-    ICType.ESP32_S3: "esp32s3",
-    ICType.ESP32_C3: "esp32c3",
-    ICType.ESP32_C6: "esp32c6",
-    ICType.EFR32BG22: "efr32bg22",
-}
 _REMEMBERED: Final = frozenset({Step.BACK_UP, Step.CONFIRM_IMAGE, Step.VERIFY_PANEL, Step.SECRETS})
 DeviceFactory = Callable[[], AbstractAsyncContextManager[Any]]
 ManifestSource = ReleaseManifest | Callable[[], Awaitable[ReleaseManifest]]
@@ -393,7 +386,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 raise SetupError(f"The release has no board {self._board!r}")
             return chosen
         config = dev.config.cached
-        chip = _CHIPS.get(config.system.ic_type) if config is not None else None
+        chip = CHIP_BY_IC_TYPE.get(config.system.ic_type) if config is not None else None
         boards = self._manifest.boards_for_chip(chip) if chip is not None else list(self._manifest.boards)
         if len(boards) == 1:
             return boards[0]

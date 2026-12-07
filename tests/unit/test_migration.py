@@ -14,7 +14,7 @@ from opendisplay.models.enums import ICType
 from opendisplay.models.firmware import FirmwareVersion
 from opendisplay.models.panel_drive import DisplayMode, LengthPrefixedPacket
 from opendisplay.models.profile import build_profile
-from opendisplay.panels import PanelDatabase, TargetClass
+from opendisplay.panels import PanelDatabase, PanelEntry, TargetClass
 from opendisplay.panels.migration import (
     MigrationPlan,
     apply_migration,
@@ -530,3 +530,51 @@ def test_a_mode_left_out_as_experimental_is_not_also_named_as_unsupported() -> N
     assert set(_compressed_names(DB.entry_for(SPECTRA_73, TargetClass.DEFAULT).packets)) <= set(  # type: ignore[union-attr]
         plan.experimental_left_out
     )
+
+
+# ── plan_move: the plan for a 2.x display, as it will be on firmware 3 ────────
+
+_BG22_2X = Path(__file__).parents[1] / "fixtures" / "configs" / "bg22_2x_od1f9be2.json"
+
+
+def _bg22_2x_config() -> GlobalConfig:
+    """OD1F9BE2 on Firmware_Silabs 2.3.0: panel GDEM0154F51H (0x0038), secrets zeroed."""
+    import json  # pylint: disable=import-outside-toplevel
+
+    from opendisplay.models.config_json import config_from_json  # pylint: disable=import-outside-toplevel
+
+    return config_from_json(json.loads(_BG22_2X.read_text()))
+
+
+def test_a_2x_config_plans_as_it_will_after_the_move() -> None:
+    from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
+
+    plan = plan_move(_bg22_2x_config(), DB)
+
+    assert plan.needed and not plan.blocked
+    assert plan.panel_ic_type == 0x0038
+    assert isinstance(plan.entry, PanelEntry) and plan.entry.name == "EP154YR_200x200"
+
+
+def test_the_same_config_on_2x_plans_nothing() -> None:
+    """Why plan_move exists: plan_migration on the 2.x profile does not plan at all."""
+    config = _bg22_2x_config()
+    v2 = FirmwareVersion(major=2, minor=3, patch=0, sha="")
+
+    assert plan_migration(config, build_profile(v2, config, None), DB).reason == "not a 3.x device"
+
+
+def test_a_panel_without_drive_data_blocks_the_move() -> None:
+    from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
+
+    config = _bg22_2x_config()
+    # 0x0001 is a panel with no 3.x drive data; 0 would mean "not driven by drive packets".
+    config = dataclasses.replace(config, displays=[dataclasses.replace(config.displays[0], panel_ic_type=0x0001)])
+
+    assert plan_move(config, DB).blocked is True
+
+
+def test_a_display_without_a_config_blocks_the_move() -> None:
+    from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
+
+    assert plan_move(None, DB).blocked is True

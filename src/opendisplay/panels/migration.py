@@ -39,7 +39,7 @@ from ..models.panel_drive import (
     DisplayMode,
     LengthPrefixedPacket,
 )
-from ..models.profile import DeviceProfile, Generation
+from ..models.profile import DeviceProfile, Generation, build_profile
 from ..protocol.config_serializer import serialize_config
 from .database import (
     NativeController,
@@ -370,6 +370,32 @@ def plan_migration(
     if plan.blocked and profile.target is None:
         return dataclasses.replace(plan, reason=plan.reason + UNKNOWN_TARGET_NOTE)
     return plan
+
+
+#: The firmware a 2.x display reports after its move, as far as planning cares (the generation).
+_MOVED_FIRMWARE: Final = FirmwareVersion(major=3, minor=0, patch=0, sha="")
+
+
+def plan_move(
+    config: GlobalConfig | None,
+    db: PanelDatabase,
+    *,
+    panel_ic_type: int | None = None,
+    experimental: bool = True,
+) -> MigrationPlan:
+    """What a display's config will need once it runs firmware 3, planned while it runs 2.x.
+
+    The plan :func:`plan_migration` gives after the move: the profile is built for firmware 3.0
+    from the same config, with no identity (the target comes from the config's ``ic_type``). No I/O.
+
+    Args:
+        config: The display's config on 2.x, or ``None`` when it has none (then blocked).
+        db: The panel database.
+        panel_ic_type: The panel to plan for, overriding the config's.
+        experimental: Plan the preset's experimental modes too (see :func:`plan_migration`).
+    """
+    profile = build_profile(_MOVED_FIRMWARE, config, None)
+    return plan_migration(config, profile, db, panel_ic_type=panel_ic_type, experimental=experimental)
 
 
 def _inflates_sequences(profile: DeviceProfile) -> bool:

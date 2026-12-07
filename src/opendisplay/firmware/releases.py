@@ -18,9 +18,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from ..models.enums import ICType
 from ..models.ident import FirmwareTarget
 
 SCHEMA: Final = "opendisplay-release/1"
+
+#: The release manifest's ``chip`` for each IC type a 3.x release is built for.
+CHIP_BY_IC_TYPE: Final[dict[int, str]] = {
+    ICType.NRF52840: "nrf52840",
+    ICType.ESP32_S3: "esp32s3",
+    ICType.ESP32_C3: "esp32c3",
+    ICType.ESP32_C6: "esp32c6",
+    ICType.EFR32BG22: "efr32bg22",
+}
 
 # MCUboot test-swap (nRF52840, nRF54) and ESP32's two app slots revert an image that never
 # confirms; BG22 (AppLoader, one slot), nRF52811 and Telink cannot (Firmware_Unified UPGRADING.md).
@@ -186,6 +196,15 @@ class ReleaseManifest:
         """
         release = self.board(board)
         return release.ble_ota_files[0] if release is not None and release.ble_ota_files else None
+
+    def move_from_2x(self, ic_type: int) -> BoardRelease | None:
+        """The board whose release moves a 2.x display of ``ic_type`` to 3.x over Bluetooth.
+
+        The first board of the chip with a ``ble-ota-from-2x`` flow; ``None`` for an IC type no
+        release is built for, or a chip whose move needs USB.
+        """
+        chip = CHIP_BY_IC_TYPE.get(ic_type)
+        return next((b for b in self.boards_for_chip(chip) if b.from_2x_files), None) if chip else None
 
     def artefact(self, file: str) -> Artefact | None:
         """The release file called ``file``, or ``None``."""

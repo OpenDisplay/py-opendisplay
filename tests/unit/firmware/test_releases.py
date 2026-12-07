@@ -127,3 +127,13 @@ def test_the_bluetooth_image_of_a_reported_board() -> None:
 
     assert manifest.ble_ota_file("s3-n16r8") == "opendisplay-s3-n16r8-app.bin"
     assert manifest.ble_ota_file("no-such-board") is None
+
+
+def test_the_move_from_2x_by_ic_type(manifest: ReleaseManifest) -> None:
+    from opendisplay.models.enums import ICType  # pylint: disable=import-outside-toplevel
+
+    board = manifest.move_from_2x(ICType.EFR32BG22)
+
+    assert board is not None and board.board == "bg22"
+    assert manifest.move_from_2x(ICType.ESP32_S3) is None
+    assert manifest.move_from_2x(0x99) is None
