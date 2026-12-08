@@ -490,3 +490,77 @@ async def test_only_a_2x_key_for_a_claimed_3_0_device_fails_after_reading_what_i
 
     assert _opcodes(fake.written) == [READ_FW_VERSION, READ_IDENT, b"\x00\x54"]  # never the 2.x handshake
     assert fake.is_connected is False
+
+
+# ── a config kept from an earlier connection ─────────────────────────────────
+
+
+def _ident_for(config: GlobalConfig) -> bytes:
+    """READ_IDENT of an ESP32 on 3.0 whose display records repeat ``config``'s displays."""
+    records = b"".join(
+        d.panel_ic_type.to_bytes(2, "little")
+        + d.pixel_width.to_bytes(2, "little")
+        + d.pixel_height.to_bytes(2, "little")
+        + bytes([d.color_scheme])
+        for d in config.displays
+    )
+    return READ_IDENT + bytes([4, FirmwareTarget.ESP32, len(config.displays)]) + records + bytes.fromhex("29a00f800003")
+
+
+async def test_a_kept_config_that_matches_the_identity_is_not_read_again(fake_transport) -> None:
+    # A config read is a long burst of notifications that a Bluetooth proxy can lose
+    # (Home_Assistant_Integration#206); a caller that kept it hands it over instead.
+    fake = fake_transport([_version(3, 0, 2), _ident_for(ESP32_CONFIG), SEC_UNCLAIMED])
+
+    async with opendisplay.connect(transport=fake, config=ESP32_CONFIG) as dev:
+        assert dev.config.cached is ESP32_CONFIG
+        assert dev.legacy.config is ESP32_CONFIG
+        assert (dev.legacy.width, dev.legacy.height) == (184, 360)
+        assert dev.profile.configured is True
+
+    assert READ_CONFIG not in _opcodes(fake.written)
+
+
+async def test_a_kept_config_the_identity_contradicts_is_read_again(fake_transport) -> None:
+    resized = dataclasses.replace(ESP32_CONFIG.displays[0], pixel_width=400, pixel_height=300)
+    on_device = dataclasses.replace(ESP32_CONFIG, displays=[resized])
+    fake = fake_transport([_version(3, 0, 2), _ident_for(on_device), SEC_UNCLAIMED, _config_reply(on_device)])
+
+    async with opendisplay.connect(transport=fake, config=ESP32_CONFIG) as dev:
+        assert dev.config.cached is not None
+        assert (dev.config.cached.displays[0].pixel_width, dev.config.cached.displays[0].pixel_height) == (400, 300)
+
+    assert _opcodes(fake.written)[-1] == READ_CONFIG
+
+
+async def test_a_kept_config_is_used_on_a_2x_device_with_nothing_to_check_it_against(fake_transport) -> None:
+    fake = fake_transport([_version(2, 27, 1)])
+
+    async with opendisplay.connect(transport=fake, config=ESP32_CONFIG) as dev:
+        assert dev.config.cached is ESP32_CONFIG
+
+    assert _opcodes(fake.written) == [READ_FW_VERSION]
+
+
+async def test_a_kept_config_is_used_on_the_first_entry_only(fake_transport) -> None:
+    # update() enters the same Device again after the reboot, when the config may have changed.
+    fake = fake_transport(
+        [
+            _version(3, 0, 2),
+            _ident_for(ESP32_CONFIG),
+            SEC_UNCLAIMED,
+            _version(3, 0, 2),
+            _ident_for(ESP32_CONFIG),
+            SEC_UNCLAIMED,
+            _config_reply(ESP32_CONFIG),
+        ]
+    )
+    dev = opendisplay.connect(transport=fake, config=ESP32_CONFIG)
+
+    async with dev:
+        pass
+    assert READ_CONFIG not in _opcodes(fake.written)
+    async with dev:
+        pass
+
+    assert _opcodes(fake.written).count(READ_CONFIG) == 1
