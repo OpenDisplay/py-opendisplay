@@ -2,7 +2,8 @@
 
 ``Device`` wraps today's ``OpenDisplayDevice`` and delegates to it; nothing about that class
 changes. On entry it reads the firmware version, the stored config and, on firmware 3.0 and
-up, the identity, and builds a ``DeviceProfile`` from them.
+up, the identity, and builds a ``DeviceProfile`` from them. A caller that kept the config from an
+earlier connection can hand it to ``connect()`` instead of having it read again.
 """
 
 from __future__ import annotations
@@ -100,6 +101,24 @@ async def _read_config(legacy: OpenDisplayDevice) -> GlobalConfig:
     return config
 
 
+def _display_records(config: GlobalConfig) -> list[tuple[int, int, int, int]]:
+    return [(d.panel_ic_type, d.pixel_width, d.pixel_height, d.color_scheme) for d in config.displays]
+
+
+def _known_config_matches(config: GlobalConfig, ident: DeviceIdent | None) -> bool:
+    """Whether a config kept from an earlier connection can stand in for reading it again.
+
+    READ_IDENT repeats each display's panel, size and colour scheme (opendisplay_protocol.h,
+    0x0046), the fields a frame is drawn for, so a kept config that disagrees with it is stale.
+    Without an identity (firmware 2.x, or no answer) there is nothing to compare it with.
+    """
+    if ident is None:
+        return True
+    return _display_records(config) == [
+        (d.panel_ic_type, d.pixel_width, d.pixel_height, d.color_scheme) for d in ident.displays
+    ]
+
+
 class ConfigView:
     """The device's stored config: the last one read or written, and reading and writing it."""
 
@@ -111,6 +130,11 @@ class ConfigView:
     def cached(self) -> GlobalConfig | None:
         """The last config read or written; ``None`` when the device has none."""
         return self._cached
+
+    def _adopt(self, config: GlobalConfig) -> None:
+        """Take a config the caller kept from an earlier connection, as if it had been read."""
+        self._device.legacy._adopt_config(config)  # pylint: disable=protected-access
+        self._cached = config
 
     async def read(self) -> GlobalConfig:
         """Read the stored config from the device.
@@ -501,8 +525,15 @@ class Device:
             has none) or the previous capabilities; ``config.cached`` and ``profile`` are current.
     """
 
-    def __init__(self, legacy: OpenDisplayDevice, security: SecurityView | None = None) -> None:
+    def __init__(
+        self,
+        legacy: OpenDisplayDevice,
+        security: SecurityView | None = None,
+        *,
+        known_config: GlobalConfig | None = None,
+    ) -> None:
         self.legacy = legacy
+        self._known_config = known_config
         self.security = security if security is not None else SecurityView(legacy)
         self.config = ConfigView(self)
         self.display = DisplayView(self)
@@ -538,6 +569,20 @@ class Device:
         except NoStoredConfigError:
             return None
 
+    async def _config_on_entry(self, ident: DeviceIdent | None) -> GlobalConfig | None:
+        """The config handed to ``connect()``, on the first entry only and if it still fits; else read.
+
+        Used once: any later entry (``update()`` reconnecting after the reboot, a caller entering
+        again) reads the config, since the library may have changed it in between.
+        """
+        known, self._known_config = self._known_config, None
+        if known is not None:
+            if _known_config_matches(known, ident):
+                self.config._adopt(known)  # pylint: disable=protected-access
+                return known
+            _LOGGER.debug("%s: the kept config no longer fits READ_IDENT; reading it", self.legacy.mac_address)
+        return await self._read_config()
+
     async def _read_ident(self, firmware: FirmwareVersion) -> tuple[DeviceIdent | None, bool]:
         """The identity, and whether a device that should answer READ_IDENT did not."""
         if firmware["major"] < IDENT_MIN_MAJOR:
@@ -571,7 +616,7 @@ class Device:
                 firmware = await self._first_read()
             ident, ident_missing = await self._read_ident(firmware)
             await self.security.establish(firmware["major"], ident)
-            config = await self._read_config()
+            config = await self._config_on_entry(ident)
             self._profile = build_profile(firmware, config, ident, ident_missing=ident_missing)
         except BaseException:
             with suppress(Exception):
@@ -597,6 +642,7 @@ def connect(  # pylint: disable=too-many-arguments
     timeout: float = 10.0,
     key_store: KeyStore | None = None,
     rotate_legacy_key: bool = True,
+    config: GlobalConfig | None = None,
 ) -> Device:
     """Describe a device to connect to. Use as ``async with opendisplay.connect(...) as dev``.
 
@@ -619,6 +665,12 @@ def connect(  # pylint: disable=too-many-arguments
             where a claim or a rotation keeps its new key. See ``opendisplay.sec2.keystore``.
         rotate_legacy_key: Rotate a key that a 3.0 device migrated from 2.x to a
             device-generated one after the first session (needs ``key_store``; default True).
+        config: The device's config as ``config.cached`` gave it on an earlier connection, to
+            use instead of reading it again: a config read is a long burst of notifications, of
+            which a Bluetooth proxy can lose some. Used on entering only if the displays
+            READ_IDENT reports still match it, and only on the first entry. The caller decides
+            when it is stale: drop it when the device advertises its reboot flag, which firmware
+            raises after a reboot and, on most targets, after a config change.
 
     Raises:
         ValueError: If not exactly one addressing mode is given, as for ``OpenDisplayDevice``.
@@ -639,4 +691,4 @@ def connect(  # pylint: disable=too-many-arguments
         auto_authenticate=False,
     )
     security = SecurityView(legacy, credential=encryption_key, key_store=key_store, rotate_legacy_key=rotate_legacy_key)
-    return Device(legacy, security)
+    return Device(legacy, security, known_config=config)
