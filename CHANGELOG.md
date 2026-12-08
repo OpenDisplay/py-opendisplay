@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.11.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.10.2...v8.11.0) (2026-12-08)
+
+
+### Features
+
+* **device:** let connect() reuse a config kept from an earlier connection ([c103bf2](https://github.com/OpenDisplay/py-opendisplay/commit/c103bf2be4e27cd85579e8b18bba6b1b2b4d9b76))
+
 ## [8.10.2](https://github.com/OpenDisplay/py-opendisplay/compare/v8.10.1...v8.10.2) (2026-12-08)
 
 
