@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.10.2](https://github.com/OpenDisplay/py-opendisplay/compare/v8.10.1...v8.10.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **firmware:** let a claimed nRF's next link find SMP after the unlock ([73688f2](https://github.com/OpenDisplay/py-opendisplay/commit/73688f247166f00a36aa26cfdf54a08735bab4d6))
+
 ## [8.10.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.10.0...v8.10.1) (2026-12-07)
 
 
