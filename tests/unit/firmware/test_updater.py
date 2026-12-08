@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 
 from opendisplay import redraw
-from opendisplay.exceptions import BLEConnectionError, OTAError
+from opendisplay.exceptions import BLEConnectionError, OpenDisplayError, OTAError
 from opendisplay.firmware import UpdateOutcome, UpdateRefusedError, smp, update, updater
 from opendisplay.models.enums import ICType
 from opendisplay.models.ident import FirmwareTarget
@@ -240,6 +241,74 @@ async def test_a_claimed_device_is_unlocked_again_after_the_reboot_to_read_its_s
     assert after_reboot[:3] == ["read_ident", "enter_dfu", "disconnect"]  # confirm, then unlock
 
 
+async def test_a_claimed_nrf_clears_the_gatt_cache_before_each_unlock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A claimed nRF hides SMP on every link but the one after ENTER_DFU (od_smp_lock.h), so a
+    # cached service table has no SMP. Cleared on the unlock link, the next link discovers the
+    # table while SMP is shown (Home_Assistant_Integration#196).
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    _Smp(monkeypatch, device, [_before(), [_slot(0, "3.3.2", NEW, active=True, confirmed=True)]])
+
+    result = await update(device, MCUBOOT_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    unlocks = [i for i, call in enumerate(device.calls) if call == "enter_dfu"]
+    assert len(unlocks) == 2  # the transfer, then the slot check after the reboot
+    assert all(device.calls[i - 1] == "clear_gatt_cache" for i in unlocks)
+
+
+async def test_a_failing_cache_clear_does_not_stop_the_nrf_unlock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from opendisplay.device.api import FirmwareView
+
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    device.legacy.clear_error = OpenDisplayError("not connected")
+
+    await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
+
+    assert device.calls == ["clear_gatt_cache", "enter_dfu"]
+
+
+async def test_a_claimed_nrf_is_unlocked_again_before_resuming_a_stalled_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    fake = _Smp(monkeypatch, device, [_before(), [_slot(0, "3.3.2", NEW, active=True, confirmed=True)]])
+    fake.upload_errors = [smp.SmpStallError("Upload stopped at 1000 of 2000 bytes: link lost", 1000)]
+
+    result = await update(device, MCUBOOT_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    first_upload = device.calls.index("upload")
+    assert device.calls[first_upload : first_upload + 6] == [
+        "upload",
+        "connect",
+        "clear_gatt_cache",
+        "enter_dfu",
+        "disconnect",
+        "smp_session:OD4064C9:burst8",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target", "state", "image", "ic_type"),
+    [
+        (FirmwareTarget.ESP32, SecState.CLAIMED, ESP32_S3_IMAGE, ICType.ESP32_S3),  # unlocked until it reboots
+        (FirmwareTarget.NRF52840, SecState.UNCLAIMED, MCUBOOT_IMAGE, 0),  # SMP always shown
+    ],
+)
+async def test_only_a_claimed_nrf_needs_an_unlock_per_link(
+    monkeypatch: pytest.MonkeyPatch, target: FirmwareTarget, state: SecState, image: bytes, ic_type: int
+) -> None:
+    device = _Device(target=target, state=state, ic_type=ic_type)
+    fake = _Smp(monkeypatch, device, [_before(), [_slot(0, "3.0.2", NEW, active=True, confirmed=True)]])
+    fake.upload_errors = [smp.SmpStallError("Upload stopped at 1000 of 2000 bytes: link lost", 1000)]
+
+    await update(device, image, find_device=_find_app)  # type: ignore[arg-type]
+
+    first_upload = device.calls.index("upload")
+    assert device.calls[first_upload : first_upload + 2] == ["upload", "smp_session:OD4064C9:burst8"]
+    assert "clear_gatt_cache" not in device.calls
+
+
 async def test_a_failure_marking_the_image_is_not_updated_and_the_device_is_reconnected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -287,7 +356,7 @@ async def test_a_display_without_an_smp_link_is_not_updated_and_the_device_is_re
 ) -> None:
     device = _Device()
     fake = _Smp(monkeypatch, device, [])
-    fake.session_errors = [smp.SmpError("The display has no SMP service; updates over Bluetooth need firmware 3.x")]
+    fake.session_errors = [smp.SmpError("The display offers no SMP service")]
 
     result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
 
@@ -612,6 +681,84 @@ async def test_enable_ota_unlocks_only_where_the_firmware_needs_it() -> None:
         await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
 
     assert (unclaimed.calls, claimed.calls, bg22.calls) == ([], ["enter_dfu"], ["clear_gatt_cache", "enter_dfu"])
+
+
+class _Link:
+    """Stands in for the BLE link: the display drops it after ``drop_after`` polls of ``is_connected``."""
+
+    def __init__(self, calls: list[str], drop_after: int | None) -> None:
+        self.calls = calls
+        self._left = drop_after
+
+    @property
+    def is_connected(self) -> bool:
+        if self._left is None:
+            return True
+        if self._left == 0:
+            if "dropped" not in self.calls:
+                self.calls.append("dropped")
+            return False
+        self._left -= 1
+        return True
+
+
+async def test_a_claimed_nrf_keeps_the_link_until_the_display_drops_it_after_enter_dfu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # SMP is registered 500 ms after ENTER_DFU and the display then drops the link. A link opened
+    # before that has no SMP: through a proxy with a cached table, "Invalid handle" (issue #196).
+    from opendisplay.device.api import FirmwareView
+
+    monkeypatch.setattr(updater, "_UNLOCK_DROP_POLL_S", 0)
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    device.legacy._connection = _Link(device.calls, drop_after=3)
+
+    await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
+
+    assert device.calls == ["clear_gatt_cache", "enter_dfu", "dropped"]
+
+
+async def test_a_claimed_nrf_that_keeps_the_link_is_given_up_on_after_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opendisplay.device.api import FirmwareView
+
+    monkeypatch.setattr(updater, "_UNLOCK_DROP_POLL_S", 0.001)
+    monkeypatch.setattr(updater, "_UNLOCK_DROP_TIMEOUT_S", 0.02)
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    device.legacy._connection = _Link(device.calls, drop_after=None)
+
+    await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
+
+    assert device.calls == ["clear_gatt_cache", "enter_dfu"]
+
+
+async def test_a_claimed_esp32_does_not_wait_for_a_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A claimed ESP32 stays unlocked until it reboots and keeps the link: nothing to wait for.
+    from opendisplay.device.api import FirmwareView
+
+    monkeypatch.setattr(updater, "_UNLOCK_DROP_TIMEOUT_S", 60)
+    device = _Device(state=SecState.CLAIMED)
+    link = _Link(device.calls, drop_after=None)
+    device.legacy._connection = link
+
+    await asyncio.wait_for(FirmwareView(device).enable_ota(), 1)  # type: ignore[arg-type]
+
+    assert device.calls == ["enter_dfu"]
+
+
+async def test_the_unlock_for_a_further_smp_link_waits_for_the_drop_before_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(updater, "_UNLOCK_DROP_POLL_S", 0)
+    device = _Device(target=FirmwareTarget.NRF52840, version="3.3.1", state=SecState.CLAIMED, ic_type=0)
+    device.legacy._connection = _Link(device.calls, drop_after=2)
+    unlock = updater._unlocker(device)  # type: ignore[arg-type]
+    assert unlock is not None
+
+    await unlock()
+
+    assert device.calls[-3:] == ["enter_dfu", "dropped", "disconnect"]
 
 
 async def test_enable_ota_refuses_in_claim_mode() -> None:
