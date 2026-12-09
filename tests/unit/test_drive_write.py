@@ -870,3 +870,74 @@ def test_a_display_set_to_gray4_on_an_unlisted_panel_still_warns(caplog) -> None
         opendisplay.prepare_image(_image(), config=config, compress=False)
 
     assert "not a known 4-gray panel" in caplog.text
+
+
+# ── below a substitute window, a compressed START is refused for its size ────
+# Firmware_Unified od_cmd_drive.c: drive_begin() substitutes mode 0 outside the window, then
+# od_epd_cfg_stream_init() compares the declared size (passes x frame of the mode asked for) with
+# mode 0's and refuses 0x04. Without compression START declares no size and is answered with the
+# mode the device runs.
+
+
+def _substituting(config: GlobalConfig, policy: int = 1) -> GlobalConfig:
+    """``config`` with colour16's temperature policy set (1 = substitute, 2 = reject)."""
+    packets = []
+    for p in config.length_prefixed_packets:
+        if p.packet_type == 0xAE and p.body[2:10] == b"colour16":
+            body = bytearray(p.body)
+            body[18] = policy  # <BB12sBBbbB: instance, index, name, scheme, passes, min, max, policy
+            p = dataclasses.replace(p, body=bytes(body))
+        packets.append(p)
+    return dataclasses.replace(config, length_prefixed_packets=packets)
+
+
+REFUSED_SIZE = bytes([0xFF, 0x85, 0x04, 0x01])
+
+
+async def test_a_size_refusal_below_a_substitute_window_names_the_mode_the_device_runs(fake_transport) -> None:
+    config = _substituting(_streaming(ALPHA))
+    dev, fake = await _connected(fake_transport, config)
+    fake._responses.extend([REFUSED_SIZE, bytes.fromhex("0085000118")])  # noqa: SLF001
+
+    with pytest.raises(DriveModeSubstitutedError) as err:
+        await dev.display.show(_image(), mode="colour16")
+
+    assert (err.value.requested, err.value.actual, err.value.temp_c) == ("colour16", 0, 24)
+    assert len(fake.written) == 2  # the compressed START, then one without data: nothing else
+    assert fake.written[0][4] & 0x01  # COMPRESSED
+    assert fake.written[1] == bytes.fromhex("00850100000000")
+
+
+async def test_when_the_second_start_is_accepted_the_frames_go_uncompressed(fake_transport) -> None:
+    """The window can open between the two STARTs (the chip reading is refreshed every advert)."""
+    config = _substituting(_streaming(ALPHA))
+    dev, fake = await _connected(fake_transport, config)
+    frames = opendisplay.prepare_drive_mode(_image(), config, "colour16").frames
+    fake._responses.append(REFUSED_SIZE)  # noqa: SLF001
+    _script_transfer(dev, fake, bytes.fromhex("0085010319"), len(frames))
+
+    assert await dev.display.show(_image(), mode="colour16") == 25
+
+    assert fake.written[1] == bytes.fromhex("00850100000000")
+    assert b"".join(f[2:] for f in fake.written[2:] if f[:2] == b"\x00\x71") == frames
+
+
+@pytest.mark.parametrize("policy", [0, 2])
+async def test_a_size_refusal_without_a_substitute_window_is_reported(fake_transport, policy: int) -> None:
+    dev, fake = await _connected(fake_transport, _substituting(_streaming(ALPHA), policy))
+    fake._responses.append(REFUSED_SIZE)  # noqa: SLF001
+
+    with pytest.raises(InvalidResponseError, match="0x04"):
+        await dev.display.show(_image(), mode="colour16")
+
+    assert len(fake.written) == 1
+
+
+async def test_an_uncompressed_size_refusal_is_not_repeated(fake_transport) -> None:
+    dev, fake = await _connected(fake_transport, _substituting(ALPHA))  # BG22 here: no compression
+    fake._responses.append(REFUSED_SIZE)  # noqa: SLF001
+
+    with pytest.raises(InvalidResponseError, match="0x04"):
+        await dev.display.show(_image(), mode="colour16")
+
+    assert len(fake.written) == 1
