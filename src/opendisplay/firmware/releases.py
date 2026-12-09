@@ -47,6 +47,22 @@ class Artefact:
     offset: int | None
     size: int
     sha256: str
+    load_address: int | None = None  # where a serial DFU package's image starts in flash
+
+
+@dataclass(frozen=True)
+class FactoryConfigArea:
+    """Where a USB install may leave a config for the first boot (Firmware_Unified 3.4).
+
+    ``offset`` and ``size`` are the flash area; ``image_base`` is, for a serial DFU install
+    (nRF52840), where its image starts: the record rides at the end of that image. The record is
+    ``install_config.factory_config_record``; the first boot stores it and does not start claim
+    mode (Firmware_Unified docs/RELEASE_ARTEFACTS.md, ``factory_config``).
+    """
+
+    offset: int
+    size: int
+    image_base: int | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +83,7 @@ class BoardRelease:  # pylint: disable=too-many-instance-attributes
     from_2x_files: tuple[str, ...] = ()
     from_2x_protocol: str | None = None
     from_2x_erases_config: bool | None = None
+    usb_install_factory_config: FactoryConfigArea | None = None
 
 
 #: ``presets[].type`` of a drive database (``drive_presets*.json``).
@@ -89,6 +106,25 @@ class PresetsFile:
     size: int
     sha256: str
     type: str
+
+
+def _factory_area(flow: Mapping[str, Any], artefacts: Mapping[str, Mapping[str, Any]]) -> FactoryConfigArea | None:
+    """The usb-install flow's factory-config area, or ``None`` when it has none or a broken one."""
+    area = flow.get("factory_config")
+    if not isinstance(area, Mapping):
+        return None
+    offset, size = area.get("offset"), area.get("size")
+    if not (isinstance(offset, int) and offset > 0 and isinstance(size, int) and size > 8):
+        return None
+    base = area.get("image_base")
+    files = flow.get("files") or ()
+    if base is None and files:
+        last = artefacts.get(files[-1]) or {}
+        if last.get("type") == "nrfutil-dfu-zip":
+            base = last.get("load_address")
+    if base is not None and not (isinstance(base, int) and 0 <= base < offset):
+        return None
+    return FactoryConfigArea(offset=offset, size=size, image_base=base)
 
 
 def _flow(flows: Mapping[str, Any], name: str) -> tuple[tuple[str, ...], str | None, bool | None]:
@@ -122,6 +158,7 @@ class ReleaseManifest:
         doc = json.loads(data)
         if doc.get("schema") != SCHEMA:
             raise ValueError(f"Unsupported release manifest schema {doc.get('schema')!r} (expected {SCHEMA})")
+        by_file = {a["file"]: a for a in doc["artefacts"]}
         boards = []
         for entry in doc["boards"]:
             ota_files, ota_protocol, ota_erases = _flow(entry["flows"], "ble-ota")
@@ -142,6 +179,7 @@ class ReleaseManifest:
                     from_2x_files=from_2x_files,
                     from_2x_protocol=from_2x_protocol,
                     from_2x_erases_config=from_2x_erases,
+                    usb_install_factory_config=_factory_area(entry["flows"].get("usb-install") or {}, by_file),
                 )
             )
         artefacts = tuple(
@@ -152,6 +190,7 @@ class ReleaseManifest:
                 offset=a.get("offset"),
                 size=a["size"],
                 sha256=a["sha256"],
+                load_address=a.get("load_address"),
             )
             for a in doc["artefacts"]
         )

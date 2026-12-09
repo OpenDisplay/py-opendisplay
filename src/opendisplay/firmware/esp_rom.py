@@ -46,6 +46,7 @@ _CHECKSUM_SEED: Final = 0xEF
 _BLOCK: Final = 0x400  # the ROM loader's flash write block
 _ERASE_S_PER_MB: Final = 40.0  # the ROM erases the whole region up front, in FLASH_DEFL_BEGIN
 _MD5_S_PER_MB: Final = 8.0
+_ROM_ADDRESS_LIMIT: Final = 16 * 1024 * 1024  # the ROM loader's flash commands take 24-bit addresses
 
 # GET_SECURITY_INFO's chip id (ESP32-S3 ROM and later) and where each chip keeps its MAC.
 _CHIP_NAMES: Final = {9: "ESP32-S3", 5: "ESP32-C3", 13: "ESP32-C6"}
@@ -275,6 +276,11 @@ class EspRom:  # pylint: disable=too-many-instance-attributes
         """
         if self._chip is None:
             raise EspRomError("identify() first: the flash commands depend on the chip")
+        if offset + len(image) > _ROM_ADDRESS_LIMIT:
+            raise EspRomError(
+                f"Writing up to {offset + len(image):#x} needs 32-bit flash addresses, which the ROM "
+                "loader does not have: above 16 MB needs the flasher stub"
+            )
         await self._check(_SPI_ATTACH, struct.pack("<IBBBB", 0, 0, 0, 0, 0))
         packed = zlib.compress(image, 9)
         blocks = (len(packed) + _BLOCK - 1) // _BLOCK
