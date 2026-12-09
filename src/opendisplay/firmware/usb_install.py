@@ -1,0 +1,261 @@
+"""``install_over_usb()``: an nRF52840's USB install, from the app to the new firmware, unattended.
+
+The release's ``usb-install`` flow (protocol ``adafruit-serial-dfu``) is one or more Nordic DFU
+packages applied in order through the Adafruit bootloader's USB serial port. From a 2.x board that
+is two: one that erases the SoftDevice, then MCUboot with the 3.x app. Run on OD216205 (Seeed XIAO
+nRF52840, stock bootloader 0.9.2) on 2026-12-09, with no hands:
+
+1. A 1200-baud touch on the 2.x app's port: the app resets into the bootloader.
+2. The first package. The erase app it carries runs for about 16 s, showing the same USB ids as the
+   finished 3.x app, then resets; finding its application area empty, the bootloader stays in
+   serial DFU by itself.
+3. The second package; the board boots into the new firmware.
+
+The board is followed by its USB serial number, which stays the same in every mode (on OD216205 it
+is the device UID that 3.x reports), never by the port name, which may change when it re-enumerates.
+The bootloader is recognised as the ids it shows after the touch (or at the start, when the board is
+already there), not from a list. Before the next package the board must first leave the bootloader
+and then come back, so the erase app's ids are never taken for the finished install.
+
+A 3.x board has no touch: Zephyr's USB serial does not implement it. It reaches the bootloader only
+by a double reset, after which ``touch=False`` starts here.
+
+The ports come from the caller (:class:`UsbPorts`): :class:`SerialxPorts` lists and opens local ones;
+Home Assistant can hand in its own, including ports on an ESPHome USB serial proxy.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Final, Protocol
+
+from ..exceptions import OTAError
+
+_LOGGER = logging.getLogger(__name__)
+
+TOUCH_BAUDRATE: Final = 1200
+DFU_BAUDRATE: Final = 115200
+DEFAULT_TIMEOUT_S: Final = 90.0
+_POLL_S: Final = 0.25
+
+ProgressCallback = Callable[[float], None]
+Flash = Callable[[bytes, Any, Any, ProgressCallback], Awaitable[None]]
+
+
+class UsbInstallError(OTAError):
+    """The USB install could not start or did not finish."""
+
+
+@dataclass(frozen=True)
+class UsbPort:
+    """A serial port and the USB device behind it, where there is one."""
+
+    device: str  # a path (``/dev/ttyACM0``) or a URL (``esphome-hass://...``): what ``open`` takes
+    vid: int | None
+    pid: int | None
+    serial_number: str | None
+
+    @property
+    def ids(self) -> tuple[int | None, int | None]:
+        """The USB vendor and product id."""
+        return (self.vid, self.pid)
+
+
+class SerialWriter(Protocol):
+    """The writing half of an open port (``asyncio.StreamWriter`` fits)."""
+
+    def write(self, data: bytes) -> None:
+        """Queue ``data`` for sending."""
+
+    async def drain(self) -> None:
+        """Wait until the queued data has gone out."""
+
+    def close(self) -> None:
+        """Close the port."""
+
+    async def wait_closed(self) -> None:
+        """Wait until the port is closed."""
+
+
+class UsbPorts(Protocol):
+    """Where the install finds and opens ports."""
+
+    async def list_ports(self) -> Sequence[UsbPort]:
+        """Every serial port there is now."""
+        ...
+
+    async def open(self, device: str, baudrate: int) -> tuple[Any, SerialWriter]:
+        """Open ``device`` at ``baudrate``; return its reader and writer."""
+        ...
+
+
+class SerialxPorts:
+    """Local serial ports, through serialx (the ``usb`` extra)."""
+
+    async def list_ports(self) -> Sequence[UsbPort]:
+        """Every local serial port."""
+        serialx = _import_serialx()
+        found = await asyncio.to_thread(serialx.list_serial_ports)
+        return [UsbPort(device=p.device, vid=p.vid, pid=p.pid, serial_number=p.serial_number) for p in found]
+
+    async def open(self, device: str, baudrate: int) -> tuple[Any, SerialWriter]:
+        """Open a local port."""
+        serialx = _import_serialx()
+        reader, writer = await serialx.open_serial_connection(device, baudrate=baudrate)
+        return reader, writer
+
+
+def _import_serialx() -> Any:
+    try:
+        import serialx  # pylint: disable=import-outside-toplevel
+    except ImportError as exc:
+        raise UsbInstallError("serialx is required for a USB install; install opendisplay[usb]") from exc
+    return serialx
+
+
+async def _flash_with_nrf_ota(package: bytes, reader: Any, writer: Any, on_progress: ProgressCallback) -> None:
+    try:
+        # pylint: disable=import-outside-toplevel
+        from nrf_ota import perform_serial_dfu
+        from nrf_ota._zip import _parse_zip_bytes
+    except ImportError as exc:
+        raise UsbInstallError("nrf-ota 0.5.0 or later is required for a USB install; install opendisplay[usb]") from exc
+    await perform_serial_dfu(_parse_zip_bytes(package), reader, writer, on_progress=on_progress)
+
+
+def _debug(message: str) -> None:
+    _LOGGER.debug("%s", message)
+
+
+@dataclass
+class _Session:
+    """Follows one board by its USB serial number."""
+
+    ports: UsbPorts
+    serial: str
+    sleep: Callable[[float], Awaitable[None]]
+    timeout: float
+
+    async def find(self) -> UsbPort | None:
+        """The board's port now, or ``None`` while it is not enumerated."""
+        return next((p for p in await self.ports.list_ports() if p.serial_number == self.serial), None)
+
+    async def wait_for(self, done: Callable[[UsbPort | None], bool], what: str) -> UsbPort | None:
+        """Poll until ``done`` holds for the board's port (``None``: absent); then return it."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
+        while True:
+            port = await self.find()
+            if done(port):
+                return port
+            if loop.time() >= deadline:
+                raise UsbInstallError(f"Timed out after {self.timeout:.0f} s waiting for {what}")
+            await self.sleep(_POLL_S)
+
+    async def wait_present(self, done: Callable[[UsbPort], bool], what: str) -> UsbPort:
+        """Poll until the board is enumerated and ``done`` holds for its port."""
+        port = await self.wait_for(lambda p: p is not None and done(p), what)
+        assert port is not None
+        return port
+
+    @staticmethod
+    async def close(writer: SerialWriter) -> None:
+        """Close a port opened for the install, whose board may have reset under it.
+
+        The bootloader resets right after a package's last packet and the touched app right
+        after the touch, so the device can be gone by now (macOS: ``Errno 6``). That is expected,
+        and an error here must never hide one from the package itself.
+        """
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except OSError as err:
+            _LOGGER.debug("Port closed under the install (the board reset): %s", err)
+
+
+async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-locals
+    ports: UsbPorts,
+    *,
+    port: str,
+    packages: Sequence[bytes],
+    touch: bool = True,
+    flash: Flash | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    on_progress: ProgressCallback | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> str:
+    """Apply ``packages`` (Nordic DFU zips, in order) to the board on ``port`` through its bootloader.
+
+    Args:
+        ports: Where ports are listed and opened.
+        port: The board's port now (``UsbPort.device``).
+        packages: The release's ``usb-install`` files, in their order.
+        touch: Reset the app into the bootloader with a 1200-baud touch (a 2.x app). ``False``: the
+            board is in its bootloader already.
+        flash: Sends one package (for tests); by default nrf-ota's serial DFU.
+        sleep: The wait between polls (for tests).
+        timeout: How long each wait for the board to change may take.
+        on_progress: Called with the percentage (0-100) of all packages sent, weighted by size.
+        on_log: Called with human-readable status messages.
+
+    Returns:
+        The port of the new firmware's app, which may differ from ``port``.
+
+    Raises:
+        UsbInstallError: The port is not there or has no USB serial number to follow the board by,
+            the board did not reach or come back to its bootloader in time, or a package failed.
+    """
+    log = on_log or _debug
+    send = flash or _flash_with_nrf_ota
+    listed = await ports.list_ports()
+    start = next((p for p in listed if p.device == port), None)
+    if start is None:
+        raise UsbInstallError(f"Port {port} not found")
+    if not start.serial_number:
+        raise UsbInstallError(f"Port {port} has no USB serial number to follow the board by")
+    session = _Session(ports, start.serial_number, sleep, timeout)
+
+    if touch:
+        app_ids = start.ids
+        log(f"1200-baud touch on {start.device}")
+        _, writer = await ports.open(start.device, TOUCH_BAUDRATE)
+        await session.close(writer)
+        current = await session.wait_present(lambda p: p.ids != app_ids, "the bootloader after the 1200-baud touch")
+    else:
+        current = start
+    boot_ids = current.ids
+    log(f"Bootloader at {current.device} ({_ids(boot_ids)})")
+
+    total = sum(len(p) for p in packages) or 1
+    done_bytes = 0
+    for index, package in enumerate(packages):
+        if index:
+            await session.wait_for(lambda p: p is None or p.ids != boot_ids, "the board to leave its bootloader")
+            current = await session.wait_present(lambda p: p.ids == boot_ids, "the bootloader to come back")
+        log(f"Package {index + 1} of {len(packages)} ({len(package)} bytes) on {current.device}")
+        base = done_bytes
+
+        def progress(percent: float, base: int = base, size: int = len(package)) -> None:
+            if on_progress:
+                on_progress((base + size * percent / 100) / total * 100)
+
+        reader, writer = await ports.open(current.device, DFU_BAUDRATE)
+        try:
+            await send(package, reader, writer, progress)
+        finally:
+            await session.close(writer)
+        done_bytes += len(package)
+
+    await session.wait_for(lambda p: p is None or p.ids != boot_ids, "the board to leave its bootloader")
+    final = await session.wait_present(lambda p: p.ids != boot_ids, "the new firmware to start")
+    log(f"New firmware at {final.device} ({_ids(final.ids)})")
+    return final.device
+
+
+def _ids(ids: tuple[int | None, int | None]) -> str:
+    vid, pid = ids
+    return f"{vid or 0:04x}:{pid or 0:04x}"

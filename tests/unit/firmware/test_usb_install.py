@@ -1,0 +1,212 @@
+"""Tests for the USB install of an nRF52840 (Adafruit bootloader serial DFU), against a fake board."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import types
+from collections.abc import Callable
+
+import pytest
+
+from opendisplay.firmware.usb_install import SerialxPorts, UsbInstallError, UsbPort, install_over_usb
+
+SERIAL = "EE2162053AAD4FCE"
+APP_2X = (0x2886, 0x8045)
+BOOTLOADER = (0x2886, 0x0064)
+APP_3X = (0x2FE3, 0x0004)  # the SoftDevice-erase app enumerates with these ids too
+PORT = "/dev/cu.usbmodem1201"
+Ids = tuple[int, int] | None
+
+
+class FakeWriter:
+    def __init__(self, on_close: Callable[[], None]) -> None:
+        self._on_close = on_close
+        self.closed = False
+        self.gone = False  # the board reset under the open port, as the bootloader does after a package
+
+    def write(self, data: bytes) -> None:
+        pass
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+        self._on_close()
+
+    async def wait_closed(self) -> None:
+        if self.gone:
+            raise OSError(6, "Device not configured")
+
+
+class FakeBoard:
+    """A board seen through its USB ids, as OD216205 behaved (2026-12-09).
+
+    Each ``list_ports`` call takes the next state of ``timeline`` (``None``: not enumerated); the
+    last one stays. A touch, and every package flashed, replaces the timeline with what the board
+    does next.
+    """
+
+    def __init__(self, start: Ids = APP_2X, packages: int = 2, *, answers_touch: bool = True) -> None:
+        self.timeline: list[Ids] = [start]
+        self.packages = packages
+        self.answers_touch = answers_touch
+        self.opened: list[tuple[str, int, Ids]] = []
+        self.flashed: list[bytes] = []
+
+    @property
+    def now(self) -> Ids:
+        return self.timeline[0]
+
+    async def list_ports(self) -> list[UsbPort]:
+        ids = self.timeline.pop(0) if len(self.timeline) > 1 else self.timeline[0]
+        ports = [UsbPort(device="/dev/cu.Bluetooth-Incoming-Port", vid=None, pid=None, serial_number=None)]
+        if ids is not None:
+            ports.append(UsbPort(device=PORT, vid=ids[0], pid=ids[1], serial_number=SERIAL))
+        return ports
+
+    async def open(self, device: str, baudrate: int) -> tuple[asyncio.StreamReader, FakeWriter]:
+        assert device == PORT, f"opened {device}"
+        assert self.now is not None, "opened a port that is not there"
+        ids = self.now
+        self.opened.append((device, baudrate, ids))
+
+        def on_close() -> None:
+            if baudrate == 1200 and self.answers_touch and ids == APP_2X:
+                self.timeline = [APP_2X, None, None, BOOTLOADER]
+
+        return asyncio.StreamReader(), FakeWriter(on_close)
+
+    async def flash(self, package: bytes, reader: object, writer: FakeWriter, on_progress: object) -> None:
+        assert self.now == BOOTLOADER, f"flashed while the board shows {self.now}"
+        writer.gone = True  # the bootloader resets right after the last packet's ack
+        self.flashed.append(package)
+        if len(self.flashed) < self.packages:
+            # The SoftDevice-erase app runs (~16 s), then the bootloader comes back by itself.
+            self.timeline = [BOOTLOADER, None, APP_3X, APP_3X, APP_3X, None, BOOTLOADER]
+        else:
+            self.timeline = [BOOTLOADER, None, APP_3X]
+
+
+async def _no_sleep(_: float) -> None:
+    await asyncio.sleep(0)
+
+
+async def _install(board: FakeBoard, **kwargs: object) -> str:
+    defaults: dict[str, object] = {"port": PORT, "packages": [b"step-1", b"step-2"], "sleep": _no_sleep}
+    defaults.update(kwargs)
+    return await install_over_usb(board, flash=board.flash, **defaults)  # type: ignore[arg-type]
+
+
+async def test_moves_a_2x_board_to_3x_without_help() -> None:
+    board = FakeBoard()
+    final = await _install(board)
+
+    assert board.opened[0] == (PORT, 1200, APP_2X)  # the touch, on the app
+    assert board.flashed == [b"step-1", b"step-2"]
+    assert final == PORT
+    assert board.now == APP_3X
+
+
+async def test_flashes_the_second_package_only_in_the_bootloader() -> None:
+    # The erase app shows the 3.x app's ids; flashing then would hit FakeBoard's assertion.
+    board = FakeBoard()
+    await _install(board)
+
+    flash_opens = [ids for _, baud, ids in board.opened if baud != 1200]
+    assert flash_opens == [BOOTLOADER, BOOTLOADER]
+
+
+async def test_a_board_already_in_its_bootloader_is_not_touched() -> None:
+    board = FakeBoard(start=BOOTLOADER)
+    await _install(board, touch=False)
+
+    assert all(baud != 1200 for _, baud, _ in board.opened)
+    assert board.flashed == [b"step-1", b"step-2"]
+
+
+async def test_one_package_ends_in_the_new_app() -> None:
+    board = FakeBoard(start=BOOTLOADER, packages=1)
+    final = await _install(board, packages=[b"step-2"], touch=False)
+
+    assert board.flashed == [b"step-2"]
+    assert final == PORT
+
+
+async def test_a_failed_package_is_reported_not_the_port_closing_under_it() -> None:
+    board = FakeBoard()
+
+    async def flash(package: bytes, reader: object, writer: FakeWriter, on_progress: object) -> None:
+        writer.gone = True
+        raise RuntimeError("no acknowledgement from the bootloader")
+
+    with pytest.raises(RuntimeError, match="no acknowledgement"):
+        await install_over_usb(board, port=PORT, packages=[b"step-1"], flash=flash, sleep=_no_sleep)
+
+
+async def test_gives_up_when_the_bootloader_never_appears() -> None:
+    board = FakeBoard(answers_touch=False)
+    with pytest.raises(UsbInstallError, match="bootloader"):
+        await _install(board, timeout=0.05)
+    assert board.flashed == []
+
+
+async def test_refuses_a_port_it_cannot_follow() -> None:
+    board = FakeBoard()
+    with pytest.raises(UsbInstallError, match="serial number"):
+        await _install(board, port="/dev/cu.Bluetooth-Incoming-Port")
+
+
+async def test_refuses_a_port_that_is_not_there() -> None:
+    board = FakeBoard()
+    with pytest.raises(UsbInstallError, match="not found"):
+        await _install(board, port="/dev/cu.nothing")
+
+
+async def test_reports_progress_over_both_packages() -> None:
+    board = FakeBoard()
+    seen: list[float] = []
+
+    async def flash(package: bytes, reader: object, writer: object, on_progress: Callable[[float], None]) -> None:
+        await board.flash(package, reader, writer, on_progress)
+        on_progress(50.0)
+        on_progress(100.0)
+
+    await install_over_usb(
+        board, port=PORT, packages=[b"a" * 100, b"b" * 300], flash=flash, sleep=_no_sleep, on_progress=seen.append
+    )
+
+    assert seen == sorted(seen)
+    assert seen[-1] == 100.0
+    assert 12.0 < seen[0] < 13.0  # half of the first package, weighted by size (100 of 400 bytes)
+
+
+# ── SerialxPorts ─────────────────────────────────────────────────────────────────────────────
+
+
+async def test_serialx_ports_lists_and_opens_through_serialx(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[tuple[str, int]] = []
+
+    async def open_serial_connection(device: str, *, baudrate: int) -> tuple[str, str]:
+        opened.append((device, baudrate))
+        return "reader", "writer"
+
+    fake = types.SimpleNamespace(
+        list_serial_ports=lambda: [
+            types.SimpleNamespace(device=PORT, vid=0x2886, pid=0x0064, serial_number=SERIAL, product="XIAO"),
+        ],
+        open_serial_connection=open_serial_connection,
+    )
+    monkeypatch.setitem(sys.modules, "serialx", fake)
+
+    ports = SerialxPorts()
+    assert await ports.list_ports() == [UsbPort(device=PORT, vid=0x2886, pid=0x0064, serial_number=SERIAL)]
+    assert await ports.open(PORT, 115200) == ("reader", "writer")
+    assert opened == [(PORT, 115200)]
+
+
+async def test_serialx_ports_says_which_extra_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "serialx", None)
+    with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
+        await SerialxPorts().list_ports()

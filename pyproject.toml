@@ -48,6 +48,10 @@ nrf-ota = [
 silabs-ota = [
     "silabs-ble-ota>=0.1.0",
 ]
+usb = [
+    "nrf-ota>=0.5.0",
+    "serialx>=1.15.1",
+]
 
 [project.urls]
 Homepage = "https://opendisplay.org"

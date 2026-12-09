@@ -219,6 +219,7 @@ def _restart(run: SetupRun, **kw: Any) -> SetupRun:
         manifest=MANIFEST,
         fetch_image=kw.get("fetch"),
         find_device=kw.get("find"),
+        usb_ports=kw.get("usb_ports"),
     )
 
 
@@ -694,3 +695,165 @@ async def test_a_manifest_that_cannot_be_read_leaves_the_bundled_drive_data() ->
     run.answer(req, _config(displays=[_display(panel_ic_type=0x0037)]))
     await run.run_until_input(_factory(world))
     assert _DBS_USED and set(_DBS_USED) == {"bundled"}
+
+
+# ── a 2.x nRF52840 over USB ──────────────────────────────────────────────────
+
+
+USB_FILES = ("opendisplay-xiao_nrf52840-usb-1-sd-erase.zip", "opendisplay-xiao_nrf52840-usb-2-install.zip")
+USB_PACKAGES = {USB_FILES[0]: b"sd-erase" * 8, USB_FILES[1]: b"install" * 16}
+USB_PORT = "/dev/cu.usbmodem1201"
+
+
+def _usb_manifest() -> ReleaseManifest:
+    """The 3.0.2 manifest with the two nRF52840 USB packages standing for ``USB_PACKAGES``."""
+    artefacts = tuple(
+        dataclasses.replace(a, size=len(USB_PACKAGES[a.file]), sha256=hashlib.sha256(USB_PACKAGES[a.file]).hexdigest())
+        if a.file in USB_PACKAGES
+        else a
+        for a in MANIFEST.artefacts
+    )
+    return dataclasses.replace(MANIFEST, artefacts=artefacts)
+
+
+class _UsbPorts:
+    async def list_ports(self) -> list[Any]:
+        from opendisplay.firmware.usb_install import UsbPort  # pylint: disable=import-outside-toplevel
+
+        return [
+            UsbPort(device="/dev/cu.Bluetooth-Incoming-Port", vid=None, pid=None, serial_number=None),
+            UsbPort(device=USB_PORT, vid=0x2886, pid=0x8045, serial_number="EE2162053AAD4FCE"),
+        ]
+
+    async def open(self, device: str, baudrate: int) -> Any:
+        raise AssertionError("the runner opens no port itself")
+
+
+def _nrf52840_world() -> _World:
+    return _World(major=2, target=FirmwareTarget.NRF52840, config=_keyed(ic_type=ICType.NRF52840))
+
+
+def _usb_run(**kw: Any) -> SetupRun:
+    async def fetch(name: str) -> bytes:
+        return USB_PACKAGES[name]
+
+    return SetupRun.start(
+        want_key=False,
+        backup_sink=lambda b: None,
+        manifest=_usb_manifest(),
+        fetch_image=fetch,
+        usb_ports=kw.get("usb_ports", _UsbPorts()),
+    )
+
+
+def _script_install(monkeypatch: pytest.MonkeyPatch, world: _World, error: Exception | None = None) -> list[Any]:
+    installed: list[Any] = []
+
+    async def install_over_usb(ports: Any, *, port: str, packages: list[bytes], **kw: Any) -> str:
+        world.calls.append("usb_install")
+        if error is not None:
+            raise error
+        installed.append((port, list(packages)))
+        if kw.get("on_progress") is not None:
+            for percent in (10.0, 55.0, 100.0):
+                kw["on_progress"](percent)
+        world.major, world.claim_mode, world.fresh, world.config = 3, True, True, None  # erased
+        return port
+
+    monkeypatch.setattr(runner_mod, "install_over_usb", install_over_usb)
+    monkeypatch.setattr(runner_mod.redraw, "mark_redrawing", lambda *k, allowance: None)
+    return installed
+
+
+async def test_a_2x_nrf52840_is_asked_for_its_usb_port_then_installed_over_usb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = _nrf52840_world()
+    installed = _script_install(monkeypatch, world)
+    run = _usb_run()
+
+    req = await run.run_until_input(_factory(world))
+    assert isinstance(req, rq.NeedUsbPort)
+    assert req.board == "xiao_nrf52840" and req.erases_config
+    assert req.candidates == (USB_PORT,)  # only ports with a USB serial number to follow
+    run.answer(req, USB_PORT)
+
+    req = await run.run_until_input(_factory(world))
+
+    assert installed == [(USB_PORT, [USB_PACKAGES[USB_FILES[0]], USB_PACKAGES[USB_FILES[1]]])]
+    usb = world.calls.index("usb_install")
+    assert world.calls[usb - 1] == "disconnect"  # the Bluetooth link is closed before the board resets
+    assert "use_without_key" in world.calls  # and the run went on, on 3.0
+    assert not isinstance(req, rq.NeedUsbPort | rq.NeedWiredInstall)
+
+
+async def test_declining_the_usb_port_asks_for_the_wired_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _nrf52840_world()
+    _script_install(monkeypatch, world)
+    run = _usb_run()
+
+    run.answer(await run.run_until_input(_factory(world)), None)
+    req = await run.run_until_input(_factory(world))
+
+    assert isinstance(req, rq.NeedWiredInstall)
+    assert req.files == USB_FILES and req.protocol == "adafruit-serial-dfu"
+    assert "usb_install" not in world.calls
+
+
+async def test_without_usb_ports_a_2x_nrf52840_gets_the_wired_install_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _nrf52840_world()
+    _script_install(monkeypatch, world)
+    run = SetupRun.start(want_key=False, backup_sink=lambda b: None, manifest=_usb_manifest())
+
+    assert isinstance(await run.run_until_input(_factory(world)), rq.NeedWiredInstall)
+
+
+async def test_a_chosen_usb_port_survives_a_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _nrf52840_world()
+    installed = _script_install(monkeypatch, world)
+    run = _usb_run()
+    run.answer(await run.run_until_input(_factory(world)), USB_PORT)
+
+    async def fetch(name: str) -> bytes:
+        return USB_PACKAGES[name]
+
+    data = run.to_json()
+    run = SetupRun.from_json(
+        data, backup_sink=lambda b: None, manifest=_usb_manifest(), fetch_image=fetch, usb_ports=_UsbPorts()
+    )
+    await run.run_until_input(_factory(world))
+
+    assert [port for port, _ in installed] == [USB_PORT]
+
+
+async def test_a_failed_usb_install_is_a_setup_error_and_asks_for_the_port_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opendisplay.firmware.usb_install import UsbInstallError  # pylint: disable=import-outside-toplevel
+
+    world = _nrf52840_world()
+    _script_install(monkeypatch, world, error=UsbInstallError("Timed out after 90 s waiting for the bootloader"))
+    run = _usb_run()
+    run.answer(await run.run_until_input(_factory(world)), USB_PORT)
+
+    with pytest.raises(SetupError, match="USB install did not finish: Timed out"):
+        await run.run_until_input(_factory(world))
+    assert isinstance(await run.run_until_input(_factory(world)), rq.NeedUsbPort)
+
+
+def test_the_usb_port_request_saves_as_json() -> None:
+    request = rq.NeedUsbPort(board="xiao_nrf52840", candidates=(USB_PORT,), erases_config=True)
+    assert rq.from_dict(json.loads(json.dumps(rq.to_dict(request)))) == request
+
+
+async def test_the_usb_install_progress_reaches_on_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _nrf52840_world()
+    _script_install(monkeypatch, world)
+    run = _usb_run()
+    seen: list[float] = []
+    run.on_progress = seen.append
+    run.answer(await run.run_until_input(_factory(world)), USB_PORT)
+
+    await run.run_until_input(_factory(world))
+
+    assert seen == [10.0, 55.0, 100.0]
