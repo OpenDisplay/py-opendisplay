@@ -60,6 +60,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
     code: str = "123456"
     calls: list[str] = dataclasses.field(default_factory=list)
     on_wired_install: Any = None  # what the USB install leaves behind
+    untested: bool = False  # the move's drive data needs the user's confirmation
 
     def status(self) -> SecStatus | None:
         if self.major < 3:
@@ -857,3 +858,176 @@ async def test_the_usb_install_progress_reaches_on_progress(monkeypatch: pytest.
     await run.run_until_input(_factory(world))
 
     assert seen == [10.0, 55.0, 100.0]
+
+
+# ── the install-time config: the backup burned into a USB install ────────────
+
+
+NRF_AREA_OFFSET, NRF_IMAGE_BASE = 0x7B000, 0x1000
+
+
+def _step2_zip(image: bytes = b"\x5a" * 4096) -> bytes:
+    """A step-2 package as adafruit-nrfutil makes it: dfu 0.5, one SoftDevice id."""
+    import io  # pylint: disable=import-outside-toplevel
+    import struct  # pylint: disable=import-outside-toplevel
+    import zipfile  # pylint: disable=import-outside-toplevel
+
+    from opendisplay.firmware.install_config import _crc16  # pylint: disable=import-outside-toplevel
+
+    crc = _crc16(image)
+    manifest = {
+        "manifest": {
+            "application": {"bin_file": "a.bin", "dat_file": "a.dat", "init_packet_data": {"firmware_crc16": crc}}
+        }
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("manifest.json", json.dumps(manifest))
+        z.writestr("a.bin", image)
+        z.writestr("a.dat", struct.pack("<HHIHHH", 0x52, 0xFFFF, 0xFFFFFFFF, 1, 0xFFFE, crc))
+    return out.getvalue()
+
+
+STEP2 = _step2_zip()
+
+
+def _area_manifest(*, area: bool = True) -> ReleaseManifest:
+    """The USB manifest with a real step-2 package and, if ``area``, the factory-config area."""
+    from opendisplay.firmware.releases import FactoryConfigArea  # pylint: disable=import-outside-toplevel
+
+    packages = {USB_FILES[0]: USB_PACKAGES[USB_FILES[0]], USB_FILES[1]: STEP2}
+    artefacts = tuple(
+        dataclasses.replace(a, size=len(packages[a.file]), sha256=hashlib.sha256(packages[a.file]).hexdigest())
+        if a.file in packages
+        else a
+        for a in MANIFEST.artefacts
+    )
+    boards = tuple(
+        dataclasses.replace(
+            b, usb_install_factory_config=FactoryConfigArea(NRF_AREA_OFFSET, 8192, NRF_IMAGE_BASE) if area else None
+        )
+        if b.board == "xiao_nrf52840"
+        else b
+        for b in MANIFEST.boards
+    )
+    return dataclasses.replace(MANIFEST, artefacts=artefacts, boards=boards)
+
+
+def _burned_config(package: bytes) -> GlobalConfig | None:
+    """What the firmware's first boot imports from a step-2 package: the record's config, or None."""
+    import io  # pylint: disable=import-outside-toplevel
+    import struct  # pylint: disable=import-outside-toplevel
+    import zipfile  # pylint: disable=import-outside-toplevel
+
+    from opendisplay.firmware.install_config import FACTORY_CONFIG_MAGIC  # pylint: disable=import-outside-toplevel
+    from opendisplay.protocol.config_parser import parse_config_response  # pylint: disable=import-outside-toplevel
+
+    with zipfile.ZipFile(io.BytesIO(package)) as z:
+        image = z.read("a.bin")
+    record = image[NRF_AREA_OFFSET - NRF_IMAGE_BASE :]
+    if len(record) < 8 or struct.unpack("<I", record[:4])[0] != FACTORY_CONFIG_MAGIC:
+        return None
+    length = struct.unpack("<I", record[4:8])[0]
+    return parse_config_response(record[8 : 8 + length])
+
+
+def _script_firmware_install(monkeypatch: pytest.MonkeyPatch, world: _World) -> list[list[bytes]]:
+    """install_over_usb as the firmware behaves: a record in the last package is imported on first
+    boot (configured, no claim mode); without one the display comes up empty in claim mode."""
+    installed: list[list[bytes]] = []
+
+    async def install_over_usb(ports: Any, *, port: str, packages: list[bytes], **kw: Any) -> str:
+        world.calls.append("usb_install")
+        installed.append(list(packages))
+        burned = _burned_config(packages[-1])
+        world.major = 3
+        if burned is not None:
+            world.config, world.claim_mode, world.fresh = burned, False, False
+        else:
+            world.config, world.claim_mode, world.fresh = None, True, True
+        return port
+
+    def plan_move(config: Any, db: Any, **kw: Any) -> Any:
+        world.calls.append(f"plan_move:{kw['firmware']['major']}.{kw['firmware']['minor']}")
+        return SimpleNamespace(
+            needed=False, blocked=False, needs_confirmation=world.untested, reason="", panel_ic_type=0x37
+        )
+
+    monkeypatch.setattr(runner_mod, "install_over_usb", install_over_usb)
+    monkeypatch.setattr(runner_mod, "plan_move", plan_move)
+    monkeypatch.setattr(runner_mod.redraw, "mark_redrawing", lambda *k, allowance: None)
+    return installed
+
+
+def _area_run(*, want_key: bool | None = False, area: bool = True) -> SetupRun:
+    packages = {USB_FILES[0]: USB_PACKAGES[USB_FILES[0]], USB_FILES[1]: STEP2}
+
+    async def fetch(name: str) -> bytes:
+        return packages[name]
+
+    return SetupRun.start(
+        want_key=want_key,
+        backup_sink=lambda b: None,
+        manifest=_area_manifest(area=area),
+        fetch_image=fetch,
+        usb_ports=_UsbPorts(),
+    )
+
+
+async def _to_install(run: SetupRun, world: _World) -> rq.Request | None:
+    req = await run.run_until_input(_factory(world))
+    assert isinstance(req, rq.NeedUsbPort)
+    run.answer(req, USB_PORT)
+    return await run.run_until_input(_factory(world))
+
+
+async def test_the_backup_rides_in_the_usb_install_and_the_display_starts_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = _nrf52840_world()
+    world.untested = False
+    installed = _script_firmware_install(monkeypatch, world)
+
+    req = await _to_install(_area_run(), world)
+
+    burned = _burned_config(installed[0][-1])
+    assert burned is not None
+    assert burned.security_config is None or not any(burned.security_config.encryption_key)  # no secret
+    assert "plan_move:3.0" in world.calls  # planned for the release's firmware (manifest 3.0.2)
+    # Configured and out of claim mode by the install itself: nothing left to write or leave.
+    assert "config_write" not in world.calls and "use_without_key" not in world.calls
+    assert isinstance(req, rq.NeedConfirmation) and req.reason == "panel_ok"  # the run still checks it
+
+
+async def test_a_display_to_be_claimed_is_installed_without_its_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Claiming needs claim mode, which an install-time config skips."""
+    world = _nrf52840_world()
+    world.untested = False
+    installed = _script_firmware_install(monkeypatch, world)
+
+    await _to_install(_area_run(want_key=True), world)
+
+    assert installed[0][-1] == STEP2
+
+
+async def test_untested_drive_data_is_not_burned_in_unasked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Bluetooth configure step asks first; the install does not decide for the user."""
+    world = _nrf52840_world()
+    world.untested = True
+    installed = _script_firmware_install(monkeypatch, world)
+
+    req = await _to_install(_area_run(), world)
+
+    assert installed[0][-1] == STEP2
+    assert isinstance(req, rq.NeedConfirmation) and req.reason == "untested_panel"
+
+
+async def test_a_release_without_an_area_installs_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _nrf52840_world()
+    world.untested = False
+    installed = _script_firmware_install(monkeypatch, world)
+
+    await _to_install(_area_run(area=False), world)
+
+    assert installed[0][-1] == STEP2
+    assert "use_without_key" in world.calls  # came up in claim mode, as a plain install does

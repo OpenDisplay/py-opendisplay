@@ -30,14 +30,16 @@ from .. import redraw
 from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
 from ..firmware import smp
+from ..firmware.install_config import factory_config_record, nrf_package_with_record
 from ..firmware.releases import CHIP_BY_IC_TYPE, BoardRelease, ReleaseManifest
 from ..firmware.updater import enter_apploader, flash_apploader
 from ..firmware.usb_install import UsbInstallError, UsbPorts, install_over_usb
 from ..models.config import GlobalConfig
 from ..models.config_json import config_from_json, config_to_json
 from ..models.enums import ColorScheme
+from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
-from ..panels import PanelDatabase, apply_migration, plan_migration
+from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
 from ..sec2.errors import Sec2CodeMismatchError
 from . import requests as rq
@@ -58,6 +60,15 @@ DeviceFactory = Callable[[], AbstractAsyncContextManager[Any]]
 ManifestSource = ReleaseManifest | Callable[[], Awaitable[ReleaseManifest]]
 FetchImage = Callable[[str], Awaitable[bytes]]
 FindDevice = Callable[[str], Awaitable[Any]]
+
+
+def _release_firmware(version: str) -> FirmwareVersion | None:
+    """The firmware a release tag names (``3.4.0``), or ``None``."""
+    parts = version.lstrip("v").split(".")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts[:3]):
+        return None
+    major, minor, patch = (int(p) for p in (parts + ["0"])[:3])
+    return FirmwareVersion(major=major, minor=minor, patch=patch, sha="")
 
 
 class SetupError(OpenDisplayError):
@@ -468,6 +479,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 erases_config=board.usb_install_erases_config,
             )
         packages = [await self._image(name) for name in board.usb_install_files]
+        packages, burned = await self._with_install_config(board, packages)
         keys = dev.legacy._redraw_keys()  # pylint: disable=protected-access
         port, self._usb_port = self._usb_port, None  # a failed install asks for the port again
         await close()  # the board resets: no Bluetooth link to it is left open
@@ -475,8 +487,37 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             await install_over_usb(ports, port=port, packages=packages, on_progress=self.on_progress)
         except UsbInstallError as err:
             raise SetupError(f"The USB install did not finish: {err}") from err
+        self._verify_owed = self._verify_owed or burned  # the run wrote a config: check it on the panel
         redraw.mark_redrawing(*keys, allowance=_REBOOT_ALLOWANCE_S)
         return None
+
+    async def _with_install_config(self, board: BoardRelease, packages: list[bytes]) -> tuple[list[bytes], bool]:
+        """The packages with the backup burned into the last one, where it can be; and whether it is.
+
+        The first boot stores an install-time config and skips claim mode (Firmware_Unified 3.4,
+        ``factory_config``), so the display comes back configured. Only for a run that uses it
+        without a key (claiming needs claim mode), from the backup planned for the release's
+        firmware, and never with drive data the user has not accepted yet: then the install goes
+        without it and the 3.0 steps configure it over Bluetooth, as before.
+        """
+        area = board.usb_install_factory_config
+        firmware = _release_firmware(self._manifest.version) if self._manifest is not None else None
+        if area is None or area.image_base is None or self.want_key is not False or self._backup is None:
+            return packages, False
+        if firmware is None:
+            return packages, False
+        config = config_from_json(self._backup)
+        plan = plan_move(config, await self._panel_db(), panel_ic_type=self._panel, firmware=firmware)
+        subject = f"{plan.panel_ic_type:#06x}" if plan.panel_ic_type is not None else ""
+        if plan.blocked or (plan.needs_confirmation and f"untested_panel:{subject}" not in self._accepted):
+            return packages, False
+        config = config_for_firmware(apply_migration(config, plan) if plan.needed else config, firmware)
+        try:
+            last = nrf_package_with_record(packages[-1], area, factory_config_record(config, area.size))
+        except ValueError as err:
+            _LOGGER.warning("The config is not installed with the firmware (%s); it is written afterwards", err)
+            return packages, False
+        return [*packages[:-1], last], True
 
     async def _image(self, name: str) -> bytes:
         if self._fetch is None:
