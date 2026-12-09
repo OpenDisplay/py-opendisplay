@@ -132,6 +132,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.notes: tuple[str, ...] = ()
         #: Called with each step just before it runs (a step that pauses runs again on resume).
         self.on_step: Callable[[Step], None] | None = None
+        #: Called with the percentage (0-100) of an install over USB sent so far.
+        self.on_progress: Callable[[float], None] | None = None
 
     # ── making, saving, answering ────────────────────────────────────────────
 
@@ -470,7 +472,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         port, self._usb_port = self._usb_port, None  # a failed install asks for the port again
         await close()  # the board resets: no Bluetooth link to it is left open
         try:
-            await install_over_usb(ports, port=port, packages=packages)
+            await install_over_usb(ports, port=port, packages=packages, on_progress=self.on_progress)
         except UsbInstallError as err:
             raise SetupError(f"The USB install did not finish: {err}") from err
         redraw.mark_redrawing(*keys, allowance=_REBOOT_ALLOWANCE_S)

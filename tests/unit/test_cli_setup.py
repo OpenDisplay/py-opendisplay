@@ -322,4 +322,5 @@ async def test_an_upgrade_with_a_usb_port_installs_without_pausing(
     assert [port for port, _ in installed] == [USB_PORT]
     out = capsys.readouterr().err
     assert "run the same command again" not in out
+    assert "10%" in out and "50%" in out and "100%" in out  # in 10% steps: 55 shows as 50
     assert "set up" in out.lower()

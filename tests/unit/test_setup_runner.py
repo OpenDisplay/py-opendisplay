@@ -754,6 +754,9 @@ def _script_install(monkeypatch: pytest.MonkeyPatch, world: _World, error: Excep
         if error is not None:
             raise error
         installed.append((port, list(packages)))
+        if kw.get("on_progress") is not None:
+            for percent in (10.0, 55.0, 100.0):
+                kw["on_progress"](percent)
         world.major, world.claim_mode, world.fresh, world.config = 3, True, True, None  # erased
         return port
 
@@ -841,3 +844,16 @@ async def test_a_failed_usb_install_is_a_setup_error_and_asks_for_the_port_again
 def test_the_usb_port_request_saves_as_json() -> None:
     request = rq.NeedUsbPort(board="xiao_nrf52840", candidates=(USB_PORT,), erases_config=True)
     assert rq.from_dict(json.loads(json.dumps(rq.to_dict(request)))) == request
+
+
+async def test_the_usb_install_progress_reaches_on_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _nrf52840_world()
+    _script_install(monkeypatch, world)
+    run = _usb_run()
+    seen: list[float] = []
+    run.on_progress = seen.append
+    run.answer(await run.run_until_input(_factory(world)), USB_PORT)
+
+    await run.run_until_input(_factory(world))
+
+    assert seen == [10.0, 55.0, 100.0]

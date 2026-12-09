@@ -237,6 +237,15 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
             _console.print(_STEP_LINES.get(step, f"{step.value}..."))
 
     run.on_step = announce
+    shown = [-1]
+
+    def progress(percent: float) -> None:
+        tenth = int(percent) // 10
+        if tenth > shown[0]:  # one line per 10 %, as `update` prints
+            shown[0] = tenth
+            _console.print(f"  {tenth * 10}%")
+
+    run.on_progress = progress
 
     def save() -> None:
         if state is not None:
