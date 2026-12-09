@@ -21,7 +21,7 @@ from ..encoding import (
     fit_image,
     normalize_source_image,
 )
-from ..encoding.layout import normalize_split_scheme, resolve_layout, scheme_geometry
+from ..encoding.layout import FrameLayout, normalize_split_scheme, resolve_layout, scheme_geometry
 from ..encoding.multipass import SCHEME_BWRY16, encode_multipass, mode_palette, single_pass_palette
 from ..exceptions import ImageEncodingError
 from ..models.capabilities import DeviceCapabilities
@@ -432,16 +432,16 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
         The uncompressed frames, concatenated, and the dithered preview. Each pass frame is laid
         out by the display's frame layout before the frames are concatenated.
 
+    A multi-pass mode's pass frames are packed at the mode's scheme, or the display's when it
+    inherits. Two kinds are defined: BWRY16 (scheme 10) with 2-bit codes in 2 bpp frames, and
+    Spectra 6 (a BWGBRY display) with 3-bit codes in the display's own 4 bpp frames.
+
     Raises:
         FrameLayoutError: A frame layout the frames cannot take.
-        ImageEncodingError: A multi-pass mode without a 0xB0 calibration packet or with a scheme
-            other than BWRY16, or a single-pass mode whose scheme is not a known one.
+        ImageEncodingError: A multi-pass mode without a 0xB0 calibration packet, with cal_flags
+            this library does not know, or whose scheme and code width are not one of the two
+            kinds above; or a single-pass mode whose scheme is not a known one.
     """
-    if mode.passes > 1 and mode.color_scheme != SCHEME_BWRY16:
-        raise ImageEncodingError(
-            f"Drive mode '{mode.name}' has {mode.passes} passes with scheme {mode.color_scheme}; "
-            f"only scheme {SCHEME_BWRY16} (BWRY16) multi-pass frames can be encoded"
-        )
     calibration = next(
         (
             c
@@ -470,18 +470,47 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
             "packet for it, so its colours are unknown"
         )
     capabilities = _capabilities_from_config(config)
-    layout = capabilities.frame_layout
-    resolve_layout(layout, 2, capabilities.width, capabilities.height)
-    # Columns past the panel's edge get the BWRY white of the panel's code_map.
-    white = _bwry_codes(capabilities)[1]
+    bits, layout, white = _multipass_frame(mode, calibration, capabilities)
+    resolve_layout(layout, bits, capabilities.width, capabilities.height)
     image = _fit_for_display(image, capabilities, rotate, fit)
     dithered = dither_image(
         image,
         mode_palette(calibration),
         DitherOptions(mode=dither_mode, serpentine=serpentine, exposure=exposure, saturation=saturation),
     )
-    frames = encode_multipass(np.asarray(dithered), calibration, mode.passes, layout=layout, white=white)
+    frames = encode_multipass(np.asarray(dithered), calibration, mode.passes, bits=bits, layout=layout, white=white)
     return frames, dithered
+
+
+def _multipass_frame(
+    mode: DisplayMode, calibration: DisplayCalibration, capabilities: DeviceCapabilities
+) -> tuple[int, FrameLayout, int]:
+    """Bits per pixel, frame layout and edge white of a multi-pass mode's pass frames.
+
+    Raises:
+        ImageEncodingError: Unknown cal_flags, or a scheme and code width that are not BWRY16 with
+            2-bit codes or a BWGBRY display with 3-bit codes.
+    """
+    code_bits = calibration.code_bits
+    if code_bits is None:
+        raise ImageEncodingError(
+            f"Drive mode '{mode.name}' has a calibration with cal_flags 0x{calibration.flags:02x}, "
+            "which this library does not know; its palette must not be used"
+        )
+    inherits = mode.color_scheme == COLOR_SCHEME_INHERIT
+    frame_scheme = int(capabilities.color_scheme) if inherits else mode.color_scheme
+    # Scheme 8 (BWGBRY_SPLIT, firmware 3.0/3.1) packs as BWGBRY with frame_split HALVES.
+    scheme, layout = normalize_split_scheme(frame_scheme, capabilities.frame_layout)
+    if scheme == SCHEME_BWRY16 and code_bits == 2:
+        # Columns past the panel's edge get the BWRY white of the panel's code_map.
+        return 2, layout, _bwry_codes(capabilities)[1]
+    if scheme == ColorScheme.BWGBRY and code_bits == 3:
+        return 4, layout, 1  # BWGBRY white
+    raise ImageEncodingError(
+        f"Drive mode '{mode.name}' has {mode.passes} passes with {code_bits}-bit codes and frames of scheme "
+        f"{frame_scheme}; only BWRY16 (scheme {SCHEME_BWRY16}) with 2-bit codes and a Spectra 6 (BWGBRY) "
+        "display with 3-bit codes can be encoded"
+    )
 
 
 @dataclasses.dataclass(frozen=True)

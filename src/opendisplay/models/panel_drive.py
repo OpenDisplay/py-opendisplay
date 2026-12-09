@@ -293,17 +293,18 @@ class DisplayLut:
 class CalibrationEntry:
     """One renderable colour of a mode: the panel codes that produce it and its measured CIELAB."""
 
-    codes: int  # packed 2-bit panel codes, pass p in bits [2p+1:2p]
+    codes: int  # packed panel codes, pass p in bits [b*p+b-1:b*p], b = DisplayCalibration.code_bits
     lab_l: float
     lab_a: float
     lab_b: float
 
-    def code_for_pass(self, pass_index: int) -> int:
-        """The 2-bit panel code this colour uses in pass ``pass_index`` (0-based).
+    def code_for_pass(self, pass_index: int, code_bits: int = 2) -> int:
+        """The panel code this colour uses in pass ``pass_index`` (0-based), ``code_bits`` wide.
 
-        These are panel codes already; never apply ``DisplayPanel.code_map`` to them.
+        ``code_bits`` is the calibration's (``DisplayCalibration.code_bits``). These are panel
+        codes already; never apply ``DisplayPanel.code_map`` to them.
         """
-        return (self.codes >> (2 * pass_index)) & 0x03
+        return (self.codes >> (code_bits * pass_index)) & ((1 << code_bits) - 1)
 
 
 @dataclass(frozen=True)
@@ -319,11 +320,46 @@ class DisplayCalibration:
     # codes is unsigned; L*, a* and b* are signed int16 (x100), as the firmware header documents them.
     _ENTRY: ClassVar[struct.Struct] = struct.Struct("<Hhhh")
     _FLAG_MEASURED: ClassVar[int] = 0x01
+    _FLAG_CODES_3BIT: ClassVar[int] = 0x02  # structs 2.4: 3-bit codes (BWGBRY), at most 5 passes
+    _FLAG_CODES_4BIT: ClassVar[int] = 0x04  # structs 2.10: 4-bit codes (GRAY16), at most 4 passes
+    _FLAG_ABS_WHITE: ClassVar[int] = 0x08  # structs 2.13: the paper white's absolute Lab follows
+    _KNOWN_FLAGS: ClassVar[int] = _FLAG_MEASURED | _FLAG_CODES_3BIT | _FLAG_CODES_4BIT | _FLAG_ABS_WHITE
 
     @property
     def measured(self) -> bool:
         """True if the colours were measured on this unit; False if they are nominal placeholders."""
         return bool(self.flags & self._FLAG_MEASURED)
+
+    @property
+    def code_bits(self) -> int | None:
+        """How wide one pass's panel code is in each entry's ``codes``: 2, 3 or 4 bits.
+
+        ``None`` when the flags set a bit this library does not know, or both code widths: the
+        structs say a host that does not know a flag must not use the palette.
+        """
+        flags = self.flags
+        if flags & ~self._KNOWN_FLAGS or (flags & self._FLAG_CODES_3BIT and flags & self._FLAG_CODES_4BIT):
+            return None
+        if flags & self._FLAG_CODES_4BIT:
+            return 4
+        return 3 if flags & self._FLAG_CODES_3BIT else 2
+
+    @property
+    def max_passes(self) -> int:
+        """How many passes the 16-bit ``codes`` hold at this code width (0 when it is unknown)."""
+        bits = self.code_bits
+        return 0 if bits is None else 16 // bits
+
+    def codes_for_pass(self, pass_index: int) -> tuple[int, ...]:
+        """Each entry's panel code in pass ``pass_index``, in entry order.
+
+        Raises:
+            ValueError: The flags leave the code width unknown (see ``code_bits``).
+        """
+        bits = self.code_bits
+        if bits is None:
+            raise ValueError(f"cal_flags 0x{self.flags:02x} of mode {self.mode_index} leave the code width unknown")
+        return tuple(entry.code_for_pass(pass_index, bits) for entry in self.entries)
 
     @classmethod
     def from_body(cls, body: bytes) -> Self:
