@@ -20,6 +20,7 @@ from .cli_sec2 import _connect_kwargs, _input
 from .device import connect
 from .exceptions import OpenDisplayError
 from .firmware.download import ReleaseDownloader
+from .firmware.usb_install import SerialxPorts
 from .models.config_json import config_from_json
 from .setup import Step
 from .setup import requests as rq
@@ -82,6 +83,12 @@ def add_setup_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
         p.add_argument("--board", metavar="NAME", help="The board, when several share the chip (s3-n32r8, ...)")
         p.add_argument("--release", metavar="TAG", help="The Firmware_Unified release (default: the latest)")
         p.add_argument("--yes-untested", action="store_true", help="Do not ask before drive data not seen on a panel")
+        p.add_argument(
+            "--usb-port",
+            metavar="PORT",
+            help="Install 3.0 over this USB serial port where the board takes it (a 2.x nRF52840); "
+            "'auto' takes the only one, and asks when there are several",
+        )
         p.set_defaults(func=lambda args: _run(_setup(args)), upgrade=name == "upgrade")
 
     update = subparsers.add_parser("update", help="Send a firmware 3.x image to a 3.x display over Bluetooth")
@@ -167,11 +174,28 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     if isinstance(request, rq.NeedPanelChoice):
         _console.print(request.reason)
         return int(_input("Panel id (for example 0x0037): ").strip(), 0)
+    if isinstance(request, rq.NeedUsbPort):
+        return _usb_port(request, args)
     if isinstance(request, rq.NeedConfig):
         path = args.config or _input("A config JSON to start from (Config Builder export): ").strip()
         return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
     _wired_install(request)
     raise _Paused
+
+
+def _usb_port(request: rq.NeedUsbPort, args: argparse.Namespace) -> str | None:
+    """The port to install over: ``--usb-port``'s, the only one with ``auto``, else the one typed."""
+    if args.usb_port in request.candidates:
+        return str(args.usb_port)
+    if args.usb_port == "auto" and len(request.candidates) == 1:
+        return request.candidates[0]
+    _console.print(f"Connect board [bold]{request.board}[/bold] by USB to install firmware 3.0 through it.")
+    if request.erases_config:
+        _console.print("This erases the display's config; the backup restores it afterwards.")
+    if request.candidates:
+        _console.print("USB serial ports: " + ", ".join(request.candidates))
+    typed = _input("Port (Enter: no USB, install it another way): ").strip()
+    return typed or None
 
 
 def _wired_install(request: rq.NeedWiredInstall) -> None:
@@ -197,6 +221,7 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
         "manifest": releases.manifest,
         "fetch_image": releases.fetch,
         "find_device": _find,
+        "usb_ports": SerialxPorts() if args.usb_port else None,
     }
     if state is not None and state.exists():
         run = SetupRun.from_json(state.read_text(encoding="utf-8"), **common)

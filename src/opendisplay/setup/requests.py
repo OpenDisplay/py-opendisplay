@@ -88,6 +88,22 @@ class NeedWiredInstall:
 
 
 @dataclass(frozen=True)
+class NeedUsbPort:
+    """Plug the display in by USB; answer its port (``UsbPort.device``), or ``None`` for no USB.
+
+    The library then installs 3.0 through the board's bootloader by itself (``install_over_usb``).
+    ``candidates`` are the ports with a USB serial number to follow the board by. ``None`` asks for
+    the wired install (``NeedWiredInstall``) instead. The install erases the config when
+    ``erases_config``.
+    """
+
+    board: str
+    candidates: tuple[str, ...] = ()
+    erases_config: bool | None = None
+    kind: ClassVar[str] = "usb_port"
+
+
+@dataclass(frozen=True)
 class NeedConfig:
     """A config to start from: the display has none and no backup was taken. Answer a
     ``GlobalConfig`` (for example ``config_from_json()`` of a Config Builder export)."""
@@ -104,6 +120,7 @@ Request = (
     | NeedConfirmation
     | NeedBoardChoice
     | NeedWiredInstall
+    | NeedUsbPort
     | NeedConfig
 )
 
@@ -117,6 +134,7 @@ _KINDS: dict[str, type[Any]] = {
         NeedConfirmation,
         NeedBoardChoice,
         NeedWiredInstall,
+        NeedUsbPort,
         NeedConfig,
     )
 }

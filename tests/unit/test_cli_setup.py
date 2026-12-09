@@ -252,3 +252,74 @@ async def test_update_for_a_board_the_release_lacks_fails(
         await cli_setup._update(_args(["update", "--device", "OD1"]))
 
     assert not sent and "no Bluetooth image for board 'no-such-board'" in " ".join(capsys.readouterr().err.split())
+
+
+# ── --usb-port: a 2.x nRF52840 installed over USB by the run ─────────────────
+
+
+def test_the_usb_port_option() -> None:
+    assert _args(["upgrade", "--device", "OD1"]).usb_port is None
+    assert _args(["upgrade", "--device", "OD1", "--usb-port", "auto"]).usb_port == "auto"
+
+
+def _usb_request(*candidates: str) -> Any:
+    from opendisplay.setup import requests as rq  # pylint: disable=import-outside-toplevel
+
+    return rq.NeedUsbPort(board="xiao_nrf52840", candidates=candidates, erases_config=True)
+
+
+def test_a_given_usb_port_answers_the_port_request() -> None:
+    args = _args(["upgrade", "--device", "OD1", "--usb-port", "/dev/cu.usbmodem1"])
+    assert cli_setup._answer(_usb_request("/dev/cu.usbmodem1", "/dev/cu.usbmodem2"), args) == "/dev/cu.usbmodem1"
+
+
+def test_auto_takes_the_only_usb_port() -> None:
+    args = _args(["upgrade", "--device", "OD1", "--usb-port", "auto"])
+    assert cli_setup._answer(_usb_request("/dev/cu.usbmodem1"), args) == "/dev/cu.usbmodem1"
+
+
+def test_auto_asks_when_there_are_several_usb_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts = _answers(monkeypatch, "/dev/cu.usbmodem2")
+    args = _args(["upgrade", "--device", "OD1", "--usb-port", "auto"])
+    assert cli_setup._answer(_usb_request("/dev/cu.usbmodem1", "/dev/cu.usbmodem2"), args) == "/dev/cu.usbmodem2"
+    assert len(prompts) == 1
+
+
+def test_an_empty_answer_means_no_usb(monkeypatch: pytest.MonkeyPatch) -> None:
+    _answers(monkeypatch, "")
+    args = _args(["upgrade", "--device", "OD1", "--usb-port", "auto"])
+    assert cli_setup._answer(_usb_request(), args) is None
+
+
+async def test_an_upgrade_with_a_usb_port_installs_without_pausing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from test_setup_runner import (  # pylint: disable=import-outside-toplevel
+        USB_PACKAGES,
+        USB_PORT,
+        _nrf52840_world,
+        _script_install,
+        _usb_manifest,
+        _UsbPorts,
+    )
+
+    world = _nrf52840_world()
+    installed = _script_install(monkeypatch, world)
+    monkeypatch.setattr(cli_setup, "SerialxPorts", _UsbPorts)
+
+    class Releases:
+        async def manifest(self) -> Any:
+            return _usb_manifest()
+
+        async def fetch(self, name: str) -> bytes:
+            return USB_PACKAGES[name]
+
+    _answers(monkeypatch, "y")  # the panel check
+    argv = ["upgrade", "--device", "OD1", "--no-key", "--usb-port", "auto", "--backup", str(tmp_path / "b.json")]
+    argv += ["--state-file", str(tmp_path / "run.json"), "--yes-untested"]
+    await cli_setup._setup(_args(argv), open_device=_factory(world), releases=Releases())
+
+    assert [port for port, _ in installed] == [USB_PORT]
+    out = capsys.readouterr().err
+    assert "run the same command again" not in out
+    assert "set up" in out.lower()

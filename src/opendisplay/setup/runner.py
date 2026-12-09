@@ -32,6 +32,7 @@ from ..exceptions import OpenDisplayError
 from ..firmware import smp
 from ..firmware.releases import CHIP_BY_IC_TYPE, BoardRelease, ReleaseManifest
 from ..firmware.updater import enter_apploader, flash_apploader
+from ..firmware.usb_install import UsbInstallError, UsbPorts, install_over_usb
 from ..models.config import GlobalConfig
 from ..models.config_json import config_from_json, config_to_json
 from ..models.enums import ColorScheme
@@ -51,6 +52,7 @@ RELEASES_URL: Final = "https://github.com/OpenDisplay/Firmware_Unified/releases/
 _REBOOT_ALLOWANCE_S: Final = 180.0
 _MAX_STEPS: Final = 24
 _FORMAT: Final = 1
+_USB_SERIAL_DFU: Final = "adafruit-serial-dfu"
 _REMEMBERED: Final = frozenset({Step.BACK_UP, Step.CONFIRM_IMAGE, Step.VERIFY_PANEL, Step.SECRETS})
 DeviceFactory = Callable[[], AbstractAsyncContextManager[Any]]
 ManifestSource = ReleaseManifest | Callable[[], Awaitable[ReleaseManifest]]
@@ -96,6 +98,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         manifest: ManifestSource | None,
         fetch_image: FetchImage | None,
         find_device: FindDevice | None,
+        usb_ports: UsbPorts | None = None,
     ) -> None:
         self.want_key = want_key
         self.rotate_legacy_key = rotate_legacy_key
@@ -104,6 +107,9 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self._manifest: ReleaseManifest | None = manifest if isinstance(manifest, ReleaseManifest) else None
         self._fetch = fetch_image
         self._find = find_device
+        self._usb_ports = usb_ports
+        self._usb_port: str | None = None  # the answer to NeedUsbPort, until the install runs
+        self._usb_declined = False  # NeedUsbPort answered None: ask for the wired install instead
         self._db: PanelDatabase | None = None  # per run: read once, from the release when it can
         self._done: set[Step] = set()
         self._backup: dict[str, Any] | None = None  # without secrets
@@ -139,6 +145,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         fetch_image: FetchImage | None = None,
         find_device: FindDevice | None = None,
         rotate_legacy_key: bool = True,
+        usb_ports: UsbPorts | None = None,
     ) -> SetupRun:
         """A new run.
 
@@ -153,6 +160,9 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             find_device: Finds the display's ``BLEDevice`` by address (Home Assistant passes its
                 own); needed for an install over Bluetooth.
             rotate_legacy_key: Replace a 2.x key on a claimed device.
+            usb_ports: Where serial ports are found and opened (``SerialxPorts`` for local ones);
+                with it, a board whose 3.0 install is a USB serial DFU (2.x nRF52840) asks for
+                its port (``NeedUsbPort``) and is installed by the run, without the website.
         """
         return cls(
             want_key=want_key,
@@ -161,6 +171,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             manifest=manifest,
             fetch_image=fetch_image,
             find_device=find_device,
+            usb_ports=usb_ports,
         )
 
     def to_json(self) -> str:
@@ -180,6 +191,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 "stopped": self.stopped,
                 "stop_pending": self._stop_pending,
                 "verify_owed": self._verify_owed,
+                "usb_port": self._usb_port,
+                "usb_declined": self._usb_declined,
                 "finished": self.finished,
                 "notes": list(self.notes),
             }
@@ -194,6 +207,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         manifest: ManifestSource | None = None,
         fetch_image: FetchImage | None = None,
         find_device: FindDevice | None = None,
+        usb_ports: UsbPorts | None = None,
     ) -> SetupRun:
         """A run ``to_json`` saved; the callables are the caller's again.
 
@@ -210,6 +224,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             fetch_image=fetch_image,
             find_device=find_device,
             rotate_legacy_key=doc["rotate_legacy_key"],
+            usb_ports=usb_ports,
         )
         run._done = {Step(value) for value in doc["done"]}
         run._backup = doc["backup"]
@@ -221,6 +236,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         run.stopped = doc["stopped"]
         run._stop_pending = doc["stop_pending"]
         run._verify_owed = doc.get("verify_owed", False)
+        run._usb_port = doc.get("usb_port")
+        run._usb_declined = doc.get("usb_declined", False)
         run.finished = doc["finished"]
         run.notes = tuple(doc["notes"])
         return run
@@ -242,6 +259,11 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             self._panel = int(value)
         elif isinstance(request, rq.NeedClaimCode):
             self._claim_code = str(value)
+        elif isinstance(request, rq.NeedUsbPort):
+            if value is None:
+                self._usb_declined = True
+            else:
+                self._usb_port = str(value)
         elif isinstance(request, rq.NeedConfig):
             if not isinstance(value, GlobalConfig):
                 raise ValueError("NeedConfig takes a GlobalConfig")
@@ -398,6 +420,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             return board
         assert self._manifest is not None
         if not board.from_2x_files:
+            if self._usb_ports is not None and board.usb_install_protocol == _USB_SERIAL_DFU and not self._usb_declined:
+                return await self._install_over_usb(self._usb_ports, board, dev, close)
             return rq.NeedWiredInstall(
                 board=board.board,
                 files=board.usb_install_files,
@@ -430,9 +454,31 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         redraw.mark_redrawing(*keys, allowance=_REBOOT_ALLOWANCE_S)
         return None
 
+    async def _install_over_usb(
+        self, ports: UsbPorts, board: BoardRelease, dev: Any, close: Callable[[], Awaitable[None]]
+    ) -> rq.Request | None:
+        """Ask for the board's USB port, then install 3.0 through its bootloader (2.x app: touch first)."""
+        if self._usb_port is None:
+            found = await ports.list_ports()
+            return rq.NeedUsbPort(
+                board=board.board,
+                candidates=tuple(p.device for p in found if p.serial_number),
+                erases_config=board.usb_install_erases_config,
+            )
+        packages = [await self._image(name) for name in board.usb_install_files]
+        keys = dev.legacy._redraw_keys()  # pylint: disable=protected-access
+        port, self._usb_port = self._usb_port, None  # a failed install asks for the port again
+        await close()  # the board resets: no Bluetooth link to it is left open
+        try:
+            await install_over_usb(ports, port=port, packages=packages)
+        except UsbInstallError as err:
+            raise SetupError(f"The USB install did not finish: {err}") from err
+        redraw.mark_redrawing(*keys, allowance=_REBOOT_ALLOWANCE_S)
+        return None
+
     async def _image(self, name: str) -> bytes:
         if self._fetch is None:
-            raise SetupError("Installing over Bluetooth needs fetch_image (SetupRun.start(fetch_image=...))")
+            raise SetupError("Installing 3.0 needs fetch_image (SetupRun.start(fetch_image=...))")
         image = await self._fetch(name)
         artefact = self._manifest.artefact(name) if self._manifest is not None else None
         if artefact is not None and hashlib.sha256(image).hexdigest() != artefact.sha256:
