@@ -19,11 +19,26 @@ PORT = "/dev/cu.usbmodem1201"
 Ids = tuple[int, int] | None
 
 
+class FakeTransport:
+    """The modem lines of a port. On an ESPHome USB serial proxy, closing the port leaves DTR
+    as it is, so only an explicit drop ends the 1200-baud touch."""
+
+    def __init__(self) -> None:
+        self.dtr = True
+        self.pins: list[tuple[bool | None, bool | None]] = []
+
+    async def set_modem_pins(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        self.pins.append((dtr, rts))
+        if dtr is not None:
+            self.dtr = dtr
+
+
 class FakeWriter:
     def __init__(self, on_close: Callable[[], None]) -> None:
         self._on_close = on_close
         self.closed = False
         self.gone = False  # the board reset under the open port, as the bootloader does after a package
+        self.transport = FakeTransport()
 
     def write(self, data: bytes) -> None:
         pass
@@ -54,6 +69,7 @@ class FakeBoard:
         self.answers_touch = answers_touch
         self.opened: list[tuple[str, int, Ids]] = []
         self.flashed: list[bytes] = []
+        self.writers: list[FakeWriter] = []
 
     @property
     def now(self) -> Ids:
@@ -73,10 +89,13 @@ class FakeBoard:
         self.opened.append((device, baudrate, ids))
 
         def on_close() -> None:
-            if baudrate == 1200 and self.answers_touch and ids == APP_2X:
+            # The 2.x core resets into its bootloader when DTR drops at 1200 baud.
+            if baudrate == 1200 and self.answers_touch and ids == APP_2X and not writer.transport.dtr:
                 self.timeline = [APP_2X, None, None, BOOTLOADER]
 
-        return asyncio.StreamReader(), FakeWriter(on_close)
+        writer = FakeWriter(on_close)
+        self.writers.append(writer)
+        return asyncio.StreamReader(), writer
 
     async def flash(self, package: bytes, reader: object, writer: FakeWriter, on_progress: object) -> None:
         assert self.now == BOOTLOADER, f"flashed while the board shows {self.now}"
@@ -94,7 +113,7 @@ async def _no_sleep(_: float) -> None:
 
 
 async def _install(board: FakeBoard, **kwargs: object) -> str:
-    defaults: dict[str, object] = {"port": PORT, "packages": [b"step-1", b"step-2"], "sleep": _no_sleep}
+    defaults: dict[str, object] = {"port": PORT, "packages": [b"step-1", b"step-2"], "sleep": _no_sleep, "timeout": 2.0}
     defaults.update(kwargs)
     return await install_over_usb(board, flash=board.flash, **defaults)  # type: ignore[arg-type]
 
@@ -107,6 +126,17 @@ async def test_moves_a_2x_board_to_3x_without_help() -> None:
     assert board.flashed == [b"step-1", b"step-2"]
     assert final == PORT
     assert board.now == APP_3X
+
+
+async def test_the_touch_drops_dtr_itself() -> None:
+    """Closing a local port drops DTR; closing one on an ESPHome USB serial proxy does not, so
+    the touch drops it before it closes (seen on OD216205 behind an ESP32-S3 proxy)."""
+    board = FakeBoard()
+    await _install(board)
+
+    touch = board.writers[0]
+    assert (False, False) in touch.transport.pins
+    assert board.flashed == [b"step-1", b"step-2"]
 
 
 async def test_flashes_the_second_package_only_in_the_bootloader() -> None:

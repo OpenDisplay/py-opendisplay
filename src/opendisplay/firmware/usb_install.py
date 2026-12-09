@@ -223,6 +223,7 @@ async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-local
         app_ids = start.ids
         log(f"1200-baud touch on {start.device}")
         _, writer = await ports.open(start.device, TOUCH_BAUDRATE)
+        await _drop_modem_lines(writer)
         await session.close(writer)
         current = await session.wait_present(lambda p: p.ids != app_ids, "the bootloader after the 1200-baud touch")
     else:
@@ -254,6 +255,24 @@ async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-local
     final = await session.wait_present(lambda p: p.ids != boot_ids, "the new firmware to start")
     log(f"New firmware at {final.device} ({_ids(final.ids)})")
     return final.device
+
+
+async def _drop_modem_lines(writer: Any) -> None:
+    """End the 1200-baud touch: drop DTR (and RTS) while the port is open at 1200 baud.
+
+    The 2.x Arduino core resets into its bootloader when DTR drops at 1200 baud. Closing a local
+    port drops it by itself; closing a port on an ESPHome USB serial proxy does not (the proxy
+    keeps the lines it set when the device attached), so the touch drops them itself. Seen on
+    OD216205 behind an ESP32-S3 proxy, 2026-12-09.
+    """
+    transport = getattr(writer, "transport", None)
+    set_modem_pins = getattr(transport, "set_modem_pins", None)
+    if set_modem_pins is None:
+        return
+    try:
+        await set_modem_pins(dtr=False, rts=False)
+    except OSError as err:  # the board may already be resetting
+        _LOGGER.debug("Could not drop DTR for the touch: %s", err)
 
 
 def _ids(ids: tuple[int | None, int | None]) -> str:
