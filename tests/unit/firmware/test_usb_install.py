@@ -8,8 +8,15 @@ import types
 from collections.abc import Callable
 
 import pytest
+from test_esp_rom import FakeRom
 
-from opendisplay.firmware.usb_install import SerialxPorts, UsbInstallError, UsbPort, install_over_usb
+from opendisplay.firmware.usb_install import (
+    SerialxPorts,
+    UsbInstallError,
+    UsbPort,
+    install_esp_over_usb,
+    install_over_usb,
+)
 
 SERIAL = "EE2162053AAD4FCE"
 APP_2X = (0x2886, 0x8045)
@@ -210,3 +217,107 @@ async def test_serialx_ports_says_which_extra_is_missing(monkeypatch: pytest.Mon
     monkeypatch.setitem(sys.modules, "serialx", None)
     with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
         await SerialxPorts().list_ports()
+
+
+# ── ESP32: install_esp_over_usb ──────────────────────────────────────────────
+
+
+BRIDGE_PORT = "/dev/cu.wchusbserial120"
+
+
+class FakeEspPorts:
+    """One ESP32 board behind a port: a CH340 bridge (no serial number) unless ``native``."""
+
+    def __init__(self, rom: FakeRom, *, native: bool = False) -> None:
+        self.rom = rom
+        self.native = native
+        self.opened: list[tuple[str, int]] = []
+
+    async def list_ports(self) -> list[UsbPort]:
+        ids = (0x303A, 0x1001) if self.native else (0x1A86, 0x7523)
+        return [UsbPort(device=BRIDGE_PORT, vid=ids[0], pid=ids[1], serial_number=None)]
+
+    async def open(self, device: str, baudrate: int) -> tuple[asyncio.StreamReader, FakeRom]:
+        self.opened.append((device, baudrate))
+        return self.rom.reader, self.rom
+
+
+async def test_esp_install_checks_the_chip_then_writes_and_restarts() -> None:
+    rom = FakeRom()
+    ports = FakeEspPorts(rom)
+    image = bytes(range(256)) * 16
+
+    chip = await install_esp_over_usb(ports, port=BRIDGE_PORT, writes=[(0x0, image)], chip_id="4064C9", sleep=_no_sleep)
+
+    assert chip.chip_id == "4064C9"
+    assert bytes(rom.flash[: len(image)]) == image
+    assert not rom.in_bootloader  # reset into the new firmware
+
+
+async def test_esp_install_refuses_another_display_and_writes_nothing() -> None:
+    rom = FakeRom()
+
+    with pytest.raises(UsbInstallError, match="OD4064C9.*not OD216205"):
+        await install_esp_over_usb(
+            FakeEspPorts(rom), port=BRIDGE_PORT, writes=[(0x0, b"x" * 100)], chip_id="216205", sleep=_no_sleep
+        )
+
+    assert 0x10 not in rom.commands  # no FLASH_DEFL_BEGIN
+    assert not rom.in_bootloader  # back in its application
+
+
+async def test_esp_install_writes_every_part_at_its_offset() -> None:
+    rom = FakeRom()
+    parts = [(0x0, b"\x01" * 3000), (0x8000, b"\x02" * 1000), (0x10000, b"\x03" * 5000)]
+    seen: list[float] = []
+
+    await install_esp_over_usb(
+        FakeEspPorts(rom), port=BRIDGE_PORT, writes=parts, chip_id=None, sleep=_no_sleep, on_progress=seen.append
+    )
+
+    for offset, data in parts:
+        assert bytes(rom.flash[offset : offset + len(data)]) == data
+    assert seen == sorted(seen) and seen[-1] == 100.0
+
+
+async def test_a_native_usb_port_gets_the_usb_jtag_reset() -> None:
+    rom = FakeRom()
+    rom.transport = UsbJtagTransport(rom)
+
+    await install_esp_over_usb(
+        FakeEspPorts(rom, native=True), port=BRIDGE_PORT, writes=[(0x0, b"x" * 10)], chip_id=None, sleep=_no_sleep
+    )
+
+    assert rom.pins[0] == (False, False)  # USB-Serial-JTAG sequence starts idle
+
+
+async def test_an_esp_that_never_reaches_its_loader_is_a_usb_install_error() -> None:
+    rom = FakeRom()
+    rom.transport = DeafTransport(rom)
+
+    with pytest.raises(UsbInstallError, match="bootloader"):
+        await install_esp_over_usb(
+            FakeEspPorts(rom), port=BRIDGE_PORT, writes=[(0x0, b"x")], chip_id=None, sleep=_no_sleep, timeout=0.05
+        )
+
+
+class UsbJtagTransport:
+    """The USB-Serial-JTAG peripheral: reaches the loader on its own sequence's (IO0, EN) steps."""
+
+    def __init__(self, rom: FakeRom) -> None:
+        self.rom = rom
+
+    async def set_modem_pins(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        self.rom.pins.append((dtr, rts))
+        if (dtr, rts) == (False, True):
+            self.rom.in_bootloader = self.rom.pins[-2] == (True, False) or self.rom.in_bootloader
+            if self.rom.pins[-2] != (True, False):
+                self.rom.in_bootloader = False
+
+
+class DeafTransport:
+    def __init__(self, rom: FakeRom) -> None:
+        self.rom = rom
+
+    async def set_modem_pins(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        self.rom.pins.append((dtr, rts))

@@ -33,10 +33,13 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from ..exceptions import OTAError
+from .esp_rom import EspChip, EspRom, EspRomError
 
 _LOGGER = logging.getLogger(__name__)
 
 TOUCH_BAUDRATE: Final = 1200
+ESP_BAUDRATE: Final = 115200  # the ROM loader's own rate; it never changes it unasked
+ESPRESSIF_VID: Final = 0x303A  # the chip's own USB-Serial-JTAG (S3, C3, C6), not a bridge
 DFU_BAUDRATE: Final = 115200
 DEFAULT_TIMEOUT_S: Final = 90.0
 _POLL_S: Final = 0.25
@@ -259,3 +262,75 @@ async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-local
 def _ids(ids: tuple[int | None, int | None]) -> str:
     vid, pid = ids
     return f"{vid or 0:04x}:{pid or 0:04x}"
+
+
+async def install_esp_over_usb(  # pylint: disable=too-many-arguments,too-many-locals
+    ports: UsbPorts,
+    *,
+    port: str,
+    writes: Sequence[tuple[int, bytes]],
+    chip_id: str | None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    timeout: float = 3.0,
+    on_progress: ProgressCallback | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> EspChip:
+    """Write ``writes`` (``(offset, image)`` pairs) to the ESP32 on ``port`` through its ROM loader.
+
+    The chip is reset into the loader with DTR/RTS: the USB-Serial-JTAG sequence on its own USB
+    port (vendor 0x303A), the auto-reset circuit's otherwise. Before anything is written, its MAC
+    must give ``chip_id`` (the id a 2.x display is named by, ``OD`` + it): a USB-UART bridge has no
+    serial number to tell displays apart by, so the chip itself is asked. Each image is written
+    compressed and checked by MD5; the chip is then reset into its new firmware.
+
+    Args:
+        ports: Where the port is opened.
+        port: The board's port (``UsbPort.device``).
+        writes: The release's files and their flash offsets, in order: ``usb-install``'s merged
+            image at 0, or ``usb-update``'s parts, then any install-time config record.
+        chip_id: The chip id the display must have; ``None`` writes to whatever answers.
+        sleep: The waits of the reset sequences (for tests).
+        timeout: How long a loader command may take to answer, unless it needs longer.
+        on_progress: Called with the percentage (0-100) of all images written, weighted by size.
+        on_log: Called with human-readable status messages.
+
+    Returns:
+        The chip that was written.
+
+    Raises:
+        UsbInstallError: The port is not there, the loader did not answer, the chip is another
+            display's, or a write failed or does not match its image.
+    """
+    log = on_log or _debug
+    start = next((p for p in await ports.list_ports() if p.device == port), None)
+    if start is None:
+        raise UsbInstallError(f"Port {port} not found")
+    reader, writer = await ports.open(start.device, ESP_BAUDRATE)
+    esp = EspRom(reader, writer, usb_jtag=start.vid == ESPRESSIF_VID, sleep=sleep, timeout=timeout)
+    total = sum(len(image) for _, image in writes) or 1
+    try:
+        try:
+            await esp.connect()
+            chip = await esp.identify()
+            log(f"{chip.name} with MAC {chip.mac.hex(':')} (OD{chip.chip_id}) on {start.device}")
+            if chip_id is not None and chip.chip_id != chip_id.upper():
+                await esp.hard_reset()
+                raise UsbInstallError(f"The board on {start.device} is OD{chip.chip_id}, not OD{chip_id.upper()}")
+            done = 0
+            for offset, image in writes:
+                base = done
+
+                def progress(percent: float, base: int = base, size: int = len(image)) -> None:
+                    if on_progress:
+                        on_progress((base + size * percent / 100) / total * 100)
+
+                log(f"Writing {len(image)} bytes at {offset:#x}")
+                await esp.flash(offset, image, on_progress=progress)
+                done += len(image)
+            await esp.hard_reset()
+        except EspRomError as err:
+            raise UsbInstallError(str(err)) from err
+    finally:
+        await _Session.close(writer)
+    log(f"OD{chip.chip_id} restarted into its new firmware")
+    return chip
