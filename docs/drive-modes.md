@@ -13,6 +13,13 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
 Without `mode`, `show()` is `upload_image()` with the same options. If the device runs a different
 mode than the one asked for, `DriveModeSubstitutedError` is raised and nothing is uploaded.
 
+A multi-pass mode is dithered to the colours its calibration packet (0xB0) measured, and each
+pass sends every colour's panel code for that pass. Two kinds are encoded: BWRY16 (`colour16`,
+2-bit codes, 2 bpp pass frames) and Spectra 6 modes such as `colour24` (3-bit codes, each pass an
+ordinary BWGBRY frame of the display, split into halves on dual-controller panels). Any other
+combination, 4-bit codes, or calibration flags this library does not know raise
+`ImageEncodingError` before anything is sent.
+
 A single-pass mode is encoded at its own colour scheme, or the display's when it inherits one. The
 reTerminal E1003's display is 1-bit, and its `gray16` and `gl16` modes still get 16-gray frames.
 When the mode carries its own palette (packet 0xB0) whose entries are exactly the frame's codes

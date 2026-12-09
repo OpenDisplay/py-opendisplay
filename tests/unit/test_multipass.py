@@ -273,3 +273,180 @@ def test_code_map_applies_to_a_single_pass_mode_but_never_to_multi_pass_codes() 
     c16_plain, _ = prepare_multipass(red_yellow, plain, COLOUR16, dither_mode=DitherMode.NONE)
     c16_swapped, _ = prepare_multipass(red_yellow, swapped, COLOUR16, dither_mode=DitherMode.NONE)
     assert c16_plain == c16_swapped  # multi-pass codes are panel codes: code_map never applies
+
+
+# ── Spectra 6: 3-bit codes (structs 2.4 cal_flags bit1), each pass a BWGBRY frame ──────────────
+# Firmware_Unified docs/REFRESH_MODES.md "Multi-pass Spectra 6": pass frames are ordinary frames of
+# the display's scheme (mode color_scheme 0xFF), codes K0 W1 Y2 R3 B5 G6, 4 and 7 hold.
+
+import dataclasses  # noqa: E402
+import struct  # noqa: E402
+
+from opendisplay.encoding.layout import SPLIT_LAYOUT  # noqa: E402
+from opendisplay.models.config import FrameLayout  # noqa: E402
+from opendisplay.models.panel_drive import LengthPrefixedPacket  # noqa: E402
+
+FLAG_3BIT, FLAG_4BIT = 0x02, 0x04
+
+
+def _s6(codes: tuple[int, ...], lab: tuple[float, float, float]) -> CalibrationEntry:
+    return CalibrationEntry(
+        codes=sum(c << (3 * p) for p, c in enumerate(codes)), lab_l=lab[0], lab_a=lab[1], lab_b=lab[2]
+    )
+
+
+# Entry 0 = K then hold, 1 = W then B, 2 = Y then G, 3 = R then hold.
+S6 = DisplayCalibration(
+    instance_number=0,
+    mode_index=1,
+    flags=FLAG_3BIT,
+    entries=(
+        _s6((0, 4), (12.0, 9.0, -6.0)),
+        _s6((1, 5), (45.0, 5.0, -30.0)),
+        _s6((2, 6), (60.0, -20.0, 40.0)),
+        _s6((3, 4), (35.0, 40.0, 25.0)),
+    ),
+)
+S6_INDICES = np.array([[0, 1, 2, 3], [3, 2, 1, 0]], dtype=np.uint8)
+
+
+@pytest.mark.parametrize(("flags", "bits"), [(0, 2), (0x01, 2), (FLAG_3BIT, 3), (FLAG_4BIT, 4), (0x08 | FLAG_3BIT, 3)])
+def test_the_flags_name_the_code_width(flags: int, bits: int) -> None:
+    calibration = dataclasses.replace(S6, flags=flags)
+
+    assert calibration.code_bits == bits
+    assert calibration.max_passes == 16 // bits
+
+
+@pytest.mark.parametrize("flags", [FLAG_3BIT | FLAG_4BIT, 0x10, 0x80 | FLAG_3BIT])
+def test_flags_this_library_does_not_know_leave_no_code_width(flags: int) -> None:
+    """Structs: a host that does not know a cal_flags bit MUST NOT use the palette."""
+    calibration = dataclasses.replace(S6, flags=flags)
+
+    assert calibration.code_bits is None
+    with pytest.raises(ImageEncodingError, match="flags"):
+        encode_multipass(S6_INDICES, calibration, passes=2, bits=4)
+
+
+def test_three_bit_codes_read_three_bits_per_pass() -> None:
+    entry = _s6((6, 5, 7), (50.0, 0.0, 0.0))
+
+    assert [entry.code_for_pass(p, code_bits=3) for p in range(3)] == [6, 5, 7]
+
+
+def test_a_parsed_three_bit_calibration_reads_its_codes() -> None:
+    body = bytes([0, 5, FLAG_3BIT | 0x01, 1]) + struct.pack("<Hhhh", 2 | (6 << 3), 6000, -2000, 4000)
+
+    calibration = DisplayCalibration.from_body(body)
+
+    assert calibration.code_bits == 3 and calibration.measured
+    assert calibration.codes_for_pass(0) == (2,) and calibration.codes_for_pass(1) == (6,)
+
+
+def test_exact_bytes_of_a_two_pass_spectra_frame() -> None:
+    data = encode_multipass(S6_INDICES, S6, passes=2, bits=4, white=1)
+
+    # Per pass, 4 bpp nibbles, first pixel in the high nibble, rows one after the other.
+    assert data == bytes([0x01, 0x23, 0x32, 0x10]) + bytes([0x45, 0x64, 0x46, 0x54])
+
+
+def test_a_split_layout_sends_each_pass_as_two_halves() -> None:
+    data = encode_multipass(S6_INDICES, S6, passes=2, bits=4, layout=SPLIT_LAYOUT, white=1)
+
+    # Per pass: the left halves of both rows, then the right halves.
+    assert data == bytes([0x01, 0x32, 0x23, 0x10]) + bytes([0x45, 0x46, 0x64, 0x54])
+
+
+def test_three_bit_codes_hold_at_most_five_passes() -> None:
+    with pytest.raises(ImageEncodingError, match="1 to 5 passes"):
+        encode_multipass(np.zeros((1, 2), dtype=np.uint8), S6, passes=6, bits=4)
+
+
+def test_codes_wider_than_the_frame_pixel_are_refused() -> None:
+    with pytest.raises(ImageEncodingError, match="3-bit"):
+        encode_multipass(S6_INDICES, S6, passes=2, bits=2)
+
+
+def _spectra_config(
+    scheme: int = 4, mode_scheme: int = 0xFF, flags: int = FLAG_3BIT, layout: FrameLayout | None = None
+):  # noqa: ANN202
+    """The alpha fixture as a Spectra 6 panel whose mode 1 is a 2-pass mode with S6's palette."""
+    display = dataclasses.replace(ALPHA.displays[0], color_scheme=scheme)
+    if layout is not None:
+        display = dataclasses.replace(display, **{f.name: getattr(layout, f.name) for f in dataclasses.fields(layout)})
+    packets = []
+    for p in ALPHA.length_prefixed_packets:
+        body = p.body
+        if p.packet_type == 0xAE and body[1] == COLOUR16.mode_index:
+            body = body[:14] + bytes([mode_scheme, 2]) + body[16:]
+        if p.packet_type == 0xB0 and body[1] == COLOUR16.mode_index:
+            entries = b"".join(
+                struct.pack("<Hhhh", e.codes, round(e.lab_l * 100), round(e.lab_a * 100), round(e.lab_b * 100))
+                for e in S6.entries
+            )
+            body = bytes([body[0], body[1], flags, len(S6.entries)]) + entries
+        packets.append(LengthPrefixedPacket(number=p.number, packet_type=p.packet_type, body=body))
+    config = dataclasses.replace(ALPHA, displays=[display], length_prefixed_packets=packets)
+    return config, next(m for m in config.display_modes if m.mode_index == COLOUR16.mode_index)
+
+
+def _codes(data: bytes) -> set[int]:
+    return {b >> 4 for b in data} | {b & 15 for b in data}
+
+
+def test_a_spectra_mode_encodes_one_bwgbry_frame_per_pass() -> None:
+    config, mode = _spectra_config()
+
+    data, preview = prepare_multipass(_photo(), config, mode)
+
+    assert mode.passes == 2
+    assert len(data) == 2 * 360 * 92  # 184 px at 2 px per byte
+    assert _codes(data) <= {0, 1, 2, 3, 4, 5, 6}
+    assert preview.size == (184, 360)
+
+
+@pytest.mark.parametrize(
+    ("scheme", "layout"),
+    [(8, None), (4, SPLIT_LAYOUT)],
+    ids=["scheme-8 (firmware 3.0/3.1)", "scheme-4 + HALVES (structs 2.5)"],
+)
+def test_a_dual_controller_spectra_mode_sends_halves(scheme: int, layout: FrameLayout | None) -> None:
+    config, mode = _spectra_config(scheme=scheme, layout=layout)
+    plain_config, plain_mode = _spectra_config()
+
+    data, _ = prepare_multipass(_photo(), config, mode, dither_mode=DitherMode.NONE)
+    plain, _ = prepare_multipass(_photo(), plain_config, plain_mode, dither_mode=DitherMode.NONE)
+
+    assert len(data) == len(plain) and data != plain
+    rows, row_bytes = 360, 92
+    for pass_index in range(2):
+        frame = plain[pass_index * rows * row_bytes : (pass_index + 1) * rows * row_bytes]
+        left = b"".join(frame[r * row_bytes : r * row_bytes + 46] for r in range(rows))
+        right = b"".join(frame[r * row_bytes + 46 : (r + 1) * row_bytes] for r in range(rows))
+        assert data[pass_index * rows * row_bytes : (pass_index + 1) * rows * row_bytes] == left + right
+
+
+def test_a_spectra_mode_naming_the_display_scheme_is_the_same_as_inheriting_it() -> None:
+    inherit_config, inherit = _spectra_config()
+    named_config, named = _spectra_config(mode_scheme=4)
+
+    assert (
+        prepare_multipass(_photo(), inherit_config, inherit, dither_mode=DitherMode.NONE)[0]
+        == prepare_multipass(_photo(), named_config, named, dither_mode=DitherMode.NONE)[0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"flags": 0}, "2-bit codes"),  # a Spectra panel's pass frames need 3-bit codes
+        ({"scheme": 3}, "3-bit codes"),  # a BWRY panel cannot take 3-bit codes
+        ({"flags": FLAG_4BIT}, "4-bit codes"),  # 4-bit codes are single-pass palettes
+        ({"flags": FLAG_3BIT | 0x20}, "flags"),  # a cal_flags bit this library does not know
+    ],
+)
+def test_a_multi_pass_mode_the_spec_does_not_define_is_refused(kwargs: dict, match: str) -> None:
+    config, mode = _spectra_config(**kwargs)
+
+    with pytest.raises(ImageEncodingError, match=match):
+        prepare_multipass(_photo(), config, mode)
