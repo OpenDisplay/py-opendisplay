@@ -14,11 +14,16 @@ from .config import FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY, DisplayConfig
 from .enums import ColorScheme, ICType
 from .firmware import FirmwareVersion
 from .ident import DeviceIdent, FirmwareTarget
-from .panel_drive import COLOR_SCHEME_INHERIT, NATIVE_LOAD_STATE
+from .panel_drive import COLOR_SCHEME_INHERIT, NATIVE_LOAD_STATE, DisplayMode
 from .permissions import OPEN, Permissions, flags_apply, permissions_for
 
 DEFAULT_MAX_CONFIG: Final = 4096  # config size limit assumed when the identity does not state one
 PARTIAL_MODE_NAME: Final = "partial"  # reserved mode name that enables partial updates on 3.0
+# Modes a caller does not name: each is reached another way.
+_RESERVED_MODES: Final = {
+    "fast": "'fast' is reached with refresh_mode=RefreshMode.FAST",
+    PARTIAL_MODE_NAME: "'partial' is reached with a PartialState (partial updates)",
+}
 
 # The 3.0 partial rules below mirror Firmware_Unified f6d3a83 (2026-11-15); re-check them there.
 _PARTIAL_GEOMETRY_SCHEMES: Final = frozenset({ColorScheme.MONO})  # shared/core/od_color.c direct geometry
@@ -174,6 +179,28 @@ def _drive_modes(config: GlobalConfig | None, display: DisplayConfig | None) -> 
         scheme = None if mode.color_scheme == COLOR_SCHEME_INHERIT else mode.color_scheme
         first[mode.mode_index] = ProfileMode(mode.mode_index, mode.name, scheme, mode.passes)
     return tuple(first[index] for index in sorted(first))
+
+
+def find_drive_mode(config: GlobalConfig | None, name: str) -> DisplayMode:
+    """Display 0's drive mode called ``name`` (case-insensitive), as ``config`` declares it. No I/O.
+
+    The modes are those of ``DeviceProfile.drive_modes`` built from the same config.
+
+    Raises:
+        ValueError: ``name`` is "fast" or "partial" (reached through the refresh mode or a
+            PartialState), or a name the config does not declare.
+    """
+    key = name.lower()
+    if key in _RESERVED_MODES:
+        raise ValueError(f"{_RESERVED_MODES[key]}; mode= names a drive mode such as 'colour16'")
+    display = config.displays[0] if config is not None and config.displays else None
+    modes = _drive_modes(config, display)
+    known = {m.name.lower(): m for m in modes}
+    if config is None or display is None or key not in known:
+        names = ", ".join(m.name for m in modes) or "none"
+        raise ValueError(f"Unknown drive mode '{name}'; the device has: {names}")
+    index, instance = known[key].mode_index, display.instance_number
+    return next(m for m in config.display_modes if m.mode_index == index and m.instance_number == instance)
 
 
 def _native_controller(config: GlobalConfig, display: DisplayConfig) -> bool:

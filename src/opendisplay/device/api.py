@@ -36,7 +36,7 @@ from ..firmware.releases import can_roll_back
 from ..models.enums import FitMode, RefreshMode, Rotation
 from ..models.ident import IDENT_MIN_MAJOR
 from ..models.permissions import config_for_write
-from ..models.profile import DeviceProfile, build_profile
+from ..models.profile import DeviceProfile, build_profile, find_drive_mode
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
@@ -53,7 +53,7 @@ from .drive_write import (
     region_rect,
 )
 from .facade import OpenDisplayDevice
-from .imaging import prepare_multipass
+from .imaging import DriveModeImage, prepare_drive_mode
 from .security import SecurityView
 
 if TYPE_CHECKING:
@@ -205,12 +205,6 @@ class ConfigView:
         await self._device.refresh()
 
 
-_RESERVED_MODES = {
-    "fast": "'fast' is reached with refresh_mode=RefreshMode.FAST",
-    "partial": "'partial' is reached with a PartialState (partial updates)",
-}
-
-
 class DisplayView:
     """Drawing on the device's display."""
 
@@ -224,18 +218,7 @@ class DisplayView:
             ValueError: ``name`` is "fast" or "partial" (reached through the refresh mode or a
                 PartialState), or a name the device's config does not declare.
         """
-        key = name.lower()
-        if key in _RESERVED_MODES:
-            raise ValueError(f"{_RESERVED_MODES[key]}; mode= names a drive mode such as 'colour16'")
-        profile = self._device.profile
-        known = {m.name.lower(): m for m in profile.drive_modes}
-        if key not in known:
-            names = ", ".join(profile.drive_mode_names) or "none"
-            raise ValueError(f"Unknown drive mode '{name}'; the device has: {names}")
-        config = self._device.config.cached
-        assert config is not None and config.displays  # drive_modes come from display 0 of the cached config
-        index, instance = known[key].mode_index, config.displays[0].instance_number
-        return next(m for m in config.display_modes if m.mode_index == index and m.instance_number == instance)
+        return find_drive_mode(self._device.config.cached, name)
 
     def nominal_colours(self, mode: DisplayMode) -> bool:
         """Whether a multi-pass mode's palette is nominal rather than measured on this unit."""
@@ -322,30 +305,74 @@ class DisplayView:
                 progress_callback=progress_callback,
             )
             return None
-        drive_mode = self.drive_mode(mode)
         config = self._device.config.cached
-        assert config is not None and config.displays
-        area = region_rect(region, config.displays[0]) if isinstance(region, tuple) else None
+        self.drive_mode(mode)  # an unknown name, before the region and the (slow) encode
+        if isinstance(region, tuple):
+            assert config is not None and config.displays  # drive_mode() found display 0
+            region_rect(region, config.displays[0])
+        assert config is not None
+        prepared = await asyncio.to_thread(
+            prepare_drive_mode,
+            image,
+            config,
+            mode,
+            use_measured_palettes=use_measured_palettes,
+            dither_mode=dither_mode,
+            serpentine=serpentine,
+            exposure=exposure,
+            saturation=saturation,
+            fit=fit,
+            rotate=rotate,
+        )
+        return await self.show_prepared(
+            prepared,
+            refresh_mode=refresh_mode,
+            compress=compress,
+            state=state,
+            region=region,
+            progress_callback=progress_callback,
+        )
 
-        def encode() -> bytes:
-            frames, _ = prepare_multipass(
-                image,
-                config,
-                drive_mode,
-                use_measured_palettes=use_measured_palettes,
-                dither_mode=dither_mode,
-                serpentine=serpentine,
-                exposure=exposure,
-                saturation=saturation,
-                fit=fit,
-                rotate=rotate,
+    async def show_prepared(  # pylint: disable=too-many-arguments
+        self,
+        prepared: DriveModeImage,
+        *,
+        refresh_mode: RefreshMode = RefreshMode.FULL,
+        compress: bool = True,
+        state: PartialState | None = None,
+        region: Literal["auto"] | tuple[int, int, int, int] | None = "auto",
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> int | None:
+        """Send an image ``prepare_drive_mode`` encoded, in its drive mode.
+
+        The sending half of ``show(mode=...)``, with the same ``refresh_mode``, ``compress``,
+        ``state``, ``region`` and ``progress_callback``. The frames may have been encoded from a
+        config kept from an earlier connection: the mode is looked up again in the config read on
+        this one, and frames for a mode it no longer declares, or declares differently, are refused.
+
+        Returns:
+            The panel temperature the device reported (``None`` when unknown).
+
+        Raises:
+            ValueError: The device has no such mode now, or defines it differently, so the frames
+                must be prepared again; or ``region`` is outside the panel or on a display whose
+                frame layout is not linear. Raised before any I/O.
+            PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
+                before any I/O.
+            DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
+        """
+        mode = self.drive_mode(prepared.mode.name)
+        if mode != prepared.mode:
+            raise ValueError(
+                f"The frames were encoded for another definition of drive mode '{mode.name}' than the "
+                "device has now; prepare them again"
             )
-            return frames
-
-        frames = await asyncio.to_thread(encode)
+        config = self._device.config.cached
+        assert config is not None and config.displays  # drive_mode() found display 0
+        area = region_rect(region, config.displays[0]) if isinstance(region, tuple) else None
         return await self._write_mode(
-            drive_mode,
-            frames,
+            mode,
+            prepared.frames,
             state,
             refresh=refresh_mode,
             compress=compress,

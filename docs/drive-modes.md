@@ -19,6 +19,32 @@ When the mode carries its own palette (packet 0xB0) whose entries are exactly th
 in order (1-bit black and white, or 16-gray levels 0 to 15), the image is dithered to that
 palette. `use_measured_palettes=False` uses the built-in one instead.
 
+A mode that renders 4-gray on a panel without a 4-gray display variant (Firmware_Unified's
+`gray4` on the 7.5" GEN2, panel 0x003B) is encoded without the 2.x "not a known 4-gray panel"
+warning: the config declaring the mode is the authority. The warning remains for a display whose
+own colour scheme is 4-gray.
+
+### Encoding apart from sending
+
+`show(mode=...)` encodes and sends in one call. To encode once, without a connection, and send
+later (a queue for a tag that sleeps, a preview before sending), split it in two:
+
+```python
+from opendisplay import prepare_drive_mode, preview_image
+
+prepared = prepare_drive_mode(image, config, "colour16")   # no I/O: config is a GlobalConfig
+preview = preview_image(prepared.processed, config=config)  # what the glass will show
+
+async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
+    await dev.display.show_prepared(prepared)
+```
+
+`prepare_drive_mode` takes the encoding options of `show()` and returns a `DriveModeImage` (the
+mode, its frames and the dithered image). `show_prepared` takes the sending options
+(`refresh_mode`, `compress`, `state`, `region`, `progress_callback`). It looks the mode up again
+in the config read on connect and raises `ValueError` before any I/O when the device no longer
+declares the mode, or declares it differently: encode it again from the new config.
+
 `dev.display.drive_mode(name)` returns the mode as the config declares it. Its `ext` is the mode's
 tail (protocol structs 2.9), or `None` when it has none. The tail says whether the mode is
 experimental (`ext.experimental`) and whether it can draw on a rectangle (`ext.takes_rect`, from
