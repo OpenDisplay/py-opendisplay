@@ -482,6 +482,11 @@ _DRIVE_NACK_NAMES = {
 _TEMP_UNKNOWN = 0x7F
 
 
+def is_drive_size_refusal(data: bytes) -> bool:
+    """Whether ``data`` refuses a CMD_DRIVE_WRITE_START (0x0085) for its declared size (0x04)."""
+    return len(data) >= 3 and data[0] == 0xFF and data[1] == 0x85 and data[2] == DRIVE_NACK_BAD_SIZE
+
+
 def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
     """Parse the answer to CMD_DRIVE_WRITE_START (0x0085).
 

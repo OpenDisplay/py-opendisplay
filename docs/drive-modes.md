@@ -11,7 +11,10 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF") as dev:
 ```
 
 Without `mode`, `show()` is `upload_image()` with the same options. If the device runs a different
-mode than the one asked for, `DriveModeSubstitutedError` is raised and nothing is uploaded.
+mode than the one asked for, `DriveModeSubstitutedError` is raised and nothing is uploaded. This
+is what happens below or above a mode's temperature window when its policy is "substitute": the
+device runs mode 0. A compressed upload is refused for its size in that case, before the device
+can say so, so the library asks again without compression to get the mode and the temperature.
 
 A multi-pass mode is dithered to the colours its calibration packet (0xB0) measured, and each
 pass sends every colour's panel code for that pass. Two kinds are encoded: BWRY16 (`colour16`,

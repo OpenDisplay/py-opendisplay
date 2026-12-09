@@ -18,14 +18,20 @@ from ..encoding.rect import Rect, changed_rect, crop_rect, paste_rect
 from ..exceptions import DriveModeSubstitutedError, DriveModeTemperatureError, InvalidResponseError
 from ..models.config import DisplayConfig
 from ..models.enums import RefreshMode
-from ..models.panel_drive import COLOR_SCHEME_INHERIT, NATIVE_LOAD_STATE, DisplayMode, DriveModeFlags
+from ..models.panel_drive import (
+    COLOR_SCHEME_INHERIT,
+    NATIVE_LOAD_STATE,
+    TEMP_POLICY_SUBSTITUTE,
+    DisplayMode,
+    DriveModeFlags,
+)
 from ..protocol import CommandCode, validate_ack_response
 from ..protocol.commands import (
     build_direct_write_end_command,
     build_direct_write_end_with_etag,
     build_drive_write_start,
 )
-from ..protocol.responses import parse_drive_write_start
+from ..protocol.responses import is_drive_size_refusal, parse_drive_write_start
 from .channel import SecureChannel
 from .upload import Uploader
 
@@ -214,6 +220,8 @@ async def drive_write(  # pylint: disable=too-many-arguments
         DriveEtagMismatchError: The panel does not show the frame ``old_etag`` names; nothing
             was drawn.
         DriveModeSubstitutedError: The device runs another mode; nothing was sent after START.
+            Also when a compressed START is refused for its size outside the mode's substitute
+            window: a second START without the size asks which mode the device runs.
         DriveModeTemperatureError, DriveSequenceUnsupportedError, PanelBusyError,
         NeedsMigrationError: The device refused the START.
         InvalidResponseError: Another refusal, or the device expects another pass count.
@@ -247,6 +255,19 @@ async def drive_write(  # pylint: disable=too-many-arguments
     answer = await channel.read(
         start_timeout(mode.passes, inline_data=compressed, first_chunk=Uploader.TIMEOUT_FIRST_CHUNK)
     )
+    if compressed and mode.temp_policy == TEMP_POLICY_SUBSTITUTE and is_drive_size_refusal(answer):
+        # A compressed START declares passes x frame of the mode asked for. Outside the mode's
+        # window the device runs mode 0 instead and refuses that size (0x04) before it can say
+        # so (Firmware_Unified od_cmd_drive.c). A START without the size is answered with the
+        # mode it runs; the frames then go uncompressed if the window has opened meanwhile.
+        _LOGGER.info("'%s' was refused for its size; asking again without compression", mode.name)
+        compressed = False
+        start = build_drive_write_start(mode.mode_index, refresh.value, old_etag=old_etag, rect=rect)
+        remaining = frames
+        await channel.write(start)
+        answer = await channel.read(
+            start_timeout(mode.passes, inline_data=False, first_chunk=Uploader.TIMEOUT_FIRST_CHUNK)
+        )
     try:
         actual, passes, temp_c = parse_drive_write_start(answer)
     except DriveModeTemperatureError as err:

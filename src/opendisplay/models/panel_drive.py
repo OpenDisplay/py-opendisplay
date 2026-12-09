@@ -31,7 +31,7 @@ import struct
 import zlib
 from dataclasses import dataclass
 from enum import IntFlag
-from typing import ClassVar, Self
+from typing import ClassVar, Final, Self
 
 from .enums import ColorScheme
 
@@ -193,6 +193,9 @@ class DriveModeExt:
             held_k_code=None if held_k in (None, cls._NONE) else held_k,
             rect_align=align or DRIVE_MODE_RECT_ALIGN_DEFAULT,
         )
+
+
+TEMP_POLICY_SUBSTITUTE: Final = 1  # DisplayMode.temp_policy: outside the window the device runs mode 0
 
 
 @dataclass(frozen=True)
