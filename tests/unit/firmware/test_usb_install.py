@@ -9,7 +9,13 @@ from collections.abc import Callable
 
 import pytest
 
-from opendisplay.firmware.usb_install import SerialxPorts, UsbInstallError, UsbPort, install_over_usb
+from opendisplay.firmware.usb_install import (
+    SerialxPorts,
+    UsbInstallError,
+    UsbPort,
+    _flash_with_nrf_ota,
+    install_over_usb,
+)
 
 SERIAL = "EE2162053AAD4FCE"
 APP_2X = (0x2886, 0x8045)
@@ -240,3 +246,59 @@ async def test_serialx_ports_says_which_extra_is_missing(monkeypatch: pytest.Mon
     monkeypatch.setitem(sys.modules, "serialx", None)
     with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
         await SerialxPorts().list_ports()
+
+
+# ── the default flash: nrf-ota's serial DFU ──────────────────────────────────
+
+
+PACKAGE_ZIP = b"PK fake zip"
+
+
+@pytest.fixture
+def nrf_ota_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """nrf-ota's perform_serial_dfu, recording how it is called."""
+    import nrf_ota  # pylint: disable=import-outside-toplevel
+    from nrf_ota import _zip  # pylint: disable=import-outside-toplevel
+
+    calls: list[dict[str, object]] = []
+
+    async def perform_serial_dfu(info: object, reader: object, writer: object, **kw: object) -> None:
+        calls.append(kw)
+        if kw.get("fail"):
+            raise RuntimeError("not reached")
+
+    monkeypatch.setattr(nrf_ota, "perform_serial_dfu", perform_serial_dfu)
+    monkeypatch.setattr(_zip, "_parse_zip_bytes", lambda data: "info")
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("device", "chunk"),
+    [
+        ("/dev/cu.usbmodem1201", 512),
+        ("esphome-hass://esphome/01M9EE6FWR4FBBSZKQWV1YZ63W?port_udev_id=usb-x", 64),
+        ("esphome://11.0.8.50:6053/?port_name=nRF52840+bootloader", 64),
+    ],
+)
+async def test_a_port_on_an_esphome_proxy_gets_small_dfu_packets(
+    nrf_ota_calls: list[dict[str, object]], device: str, chunk: int
+) -> None:
+    """An ESPHome USB serial proxy passes about 256 bytes per write and drops the rest."""
+    await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device=device)
+
+    assert nrf_ota_calls[0]["chunk_size"] == chunk
+
+
+async def test_a_dfu_failure_is_a_usb_install_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nrf_ota  # pylint: disable=import-outside-toplevel
+    from nrf_ota import _zip  # pylint: disable=import-outside-toplevel
+    from nrf_ota._const import DFUError  # pylint: disable=import-outside-toplevel
+
+    async def perform_serial_dfu(*args: object, **kw: object) -> None:
+        raise DFUError("no acknowledgement from the bootloader after 4 attempts")
+
+    monkeypatch.setattr(nrf_ota, "perform_serial_dfu", perform_serial_dfu)
+    monkeypatch.setattr(_zip, "_parse_zip_bytes", lambda data: "info")
+
+    with pytest.raises(UsbInstallError, match="no acknowledgement"):
+        await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device="/dev/cu.usbmodem1201")

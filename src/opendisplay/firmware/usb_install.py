@@ -116,14 +116,37 @@ def _import_serialx() -> Any:
     return serialx
 
 
-async def _flash_with_nrf_ota(package: bytes, reader: Any, writer: Any, on_progress: ProgressCallback) -> None:
+_PROXY_SCHEMES: Final = ("esphome://", "esphome-hass://")
+# An ESPHome USB serial proxy passes about 256 bytes per write and drops the rest ("Output pool
+# full"); a 64-byte DFU data packet stays under that even fully SLIP-escaped. 64 also divides the
+# 4 KiB flash page like the default 512: with 112 the Adafruit bootloader (0.9.2 on a XIAO) took
+# every packet but did not activate the image.
+_PROXY_DFU_CHUNK: Final = 64
+_DFU_CHUNK: Final = 512
+
+
+async def _flash_with_nrf_ota(
+    package: bytes, reader: Any, writer: Any, on_progress: ProgressCallback, *, device: str = ""
+) -> None:
+    """Send one package with nrf-ota's serial DFU, in packets the port can carry."""
     try:
         # pylint: disable=import-outside-toplevel
-        from nrf_ota import perform_serial_dfu
-        from nrf_ota._zip import _parse_zip_bytes
+        import nrf_ota
+        from nrf_ota import _zip
+        from nrf_ota._const import DFUError
     except ImportError as exc:
-        raise UsbInstallError("nrf-ota 0.5.0 or later is required for a USB install; install opendisplay[usb]") from exc
-    await perform_serial_dfu(_parse_zip_bytes(package), reader, writer, on_progress=on_progress)
+        raise UsbInstallError("nrf-ota 0.6.0 or later is required for a USB install; install opendisplay[usb]") from exc
+    chunk = _PROXY_DFU_CHUNK if device.startswith(_PROXY_SCHEMES) else _DFU_CHUNK
+    try:
+        await nrf_ota.perform_serial_dfu(
+            _zip._parse_zip_bytes(package),  # pylint: disable=protected-access
+            reader,
+            writer,
+            on_progress=on_progress,
+            chunk_size=chunk,
+        )
+    except (DFUError, OSError) as err:
+        raise UsbInstallError(f"The package did not go through: {err}") from err
 
 
 def _debug(message: str) -> None:
@@ -210,7 +233,6 @@ async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-local
             the board did not reach or come back to its bootloader in time, or a package failed.
     """
     log = on_log or _debug
-    send = flash or _flash_with_nrf_ota
     listed = await ports.list_ports()
     start = next((p for p in listed if p.device == port), None)
     if start is None:
@@ -246,7 +268,10 @@ async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-local
 
         reader, writer = await ports.open(current.device, DFU_BAUDRATE)
         try:
-            await send(package, reader, writer, progress)
+            if flash is not None:
+                await flash(package, reader, writer, progress)
+            else:
+                await _flash_with_nrf_ota(package, reader, writer, progress, device=current.device)
         finally:
             await session.close(writer)
         done_bytes += len(package)

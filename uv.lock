@@ -782,14 +782,14 @@ wheels = [
 
 [[package]]
 name = "nrf-ota"
-version = "0.5.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bleak" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e2/fa/a0b5c9c5c4fd7a90354503a68b994bccf31a20586de53e639ad4f7b6ca92/nrf_ota-0.5.0.tar.gz", hash = "sha256:fbb52520b7b5bf5ab570aa2ecbc639ddab677279edbf5fad75977b1c3f432549", size = 85117, upload-time = "2026-12-09T19:20:02.281Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9a/28/9a3d494c92ea07315f309e919b853492f946898a11633a4d88f052964823/nrf_ota-0.6.0.tar.gz", hash = "sha256:86dc1d01b5048590498b3d4a55fb72c6ed9fd1404c0fa79d7eae278b0932bd1c", size = 86057, upload-time = "2026-12-09T23:19:28.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/c3/7d933396a55325abbfa6f1f02cb6b516ab47dcb09c95893b95881d5477d0/nrf_ota-0.5.0-py3-none-any.whl", hash = "sha256:9e0a0cdad518774b7d71b9dbd5781d72dff31592ebd0f4addf22158cd97034ba", size = 26874, upload-time = "2026-12-09T19:20:01.206Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/07/cd7b301864c7216ae186d12aa613e01b30544e469e98cdcd6bcf9e2ac9d2/nrf_ota-0.6.0-py3-none-any.whl", hash = "sha256:3a1a8ca3fadcbc72b73aaebc928475032ac46a549ec57be6a8e9d8c6f2ab114c", size = 27386, upload-time = "2026-12-09T23:19:27.284Z" },
 ]
 
 [[package]]
@@ -1028,7 +1028,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=41.0.0" },
     { name = "epaper-dithering", specifier = ">=7.1.0,<8" },
     { name = "nrf-ota", marker = "extra == 'nrf-ota'", specifier = ">=0.4.0" },
-    { name = "nrf-ota", marker = "extra == 'usb'", specifier = ">=0.5.0" },
+    { name = "nrf-ota", marker = "extra == 'usb'", specifier = ">=0.6.0" },
     { name = "numpy", specifier = ">=1.24.0,!=2.4.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0.0" },
