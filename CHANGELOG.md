@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.12.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.11.0...v8.12.0) (2026-12-09)
+
+
+### Features
+
+* encode a drive-mode image apart from sending it ([2cc86fe](https://github.com/OpenDisplay/py-opendisplay/commit/2cc86fe2fc4f5f8d1f92d18d3f9ba53bef1cbc20))
+
+
+### Bug Fixes
+
+* stop warning about 4-gray on a panel whose drive mode declares it ([7f507d0](https://github.com/OpenDisplay/py-opendisplay/commit/7f507d0bb397ffa3b180e3ab77dc1daeda958d40))
+
 ## [8.11.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.10.2...v8.11.0) (2026-12-08)
 
 
