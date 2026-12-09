@@ -302,3 +302,54 @@ async def test_a_dfu_failure_is_a_usb_install_error(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(UsbInstallError, match="no acknowledgement"):
         await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device="/dev/cu.usbmodem1201")
+
+
+async def test_without_a_flash_the_install_sends_through_nrf_ota_on_the_boards_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default: each package goes to _flash_with_nrf_ota with the port it is written on."""
+    from opendisplay.firmware import usb_install  # pylint: disable=import-outside-toplevel
+
+    board = FakeBoard()
+    devices: list[str] = []
+
+    async def flash_with_nrf_ota(
+        package: bytes, reader: object, writer: FakeWriter, progress: object, *, device: str
+    ) -> None:
+        devices.append(device)
+        await board.flash(package, reader, writer, progress)
+
+    monkeypatch.setattr(usb_install, "_flash_with_nrf_ota", flash_with_nrf_ota)
+
+    await install_over_usb(board, port=PORT, packages=[b"step-1", b"step-2"], sleep=_no_sleep, timeout=2.0)
+
+    assert devices == [PORT, PORT]
+    assert board.flashed == [b"step-1", b"step-2"]
+
+
+async def test_without_nrf_ota_the_install_says_which_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setitem(sys.modules, "nrf_ota", None)
+    with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
+        await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device=PORT)
+
+
+async def test_dropping_dtr_needs_a_port_that_has_the_lines() -> None:
+    """A writer without modem lines (a plain stream) is closed as it is."""
+    from opendisplay.firmware.usb_install import _drop_modem_lines  # pylint: disable=import-outside-toplevel
+
+    await _drop_modem_lines(object())  # nothing to drop, no error
+
+
+async def test_a_board_resetting_while_dtr_drops_is_not_an_error() -> None:
+    from opendisplay.firmware.usb_install import _drop_modem_lines  # pylint: disable=import-outside-toplevel
+
+    class Gone:
+        async def set_modem_pins(self, **kw: object) -> None:
+            raise OSError(6, "Device not configured")
+
+    class Writer:
+        transport = Gone()
+
+    await _drop_modem_lines(Writer())  # logged, not raised
