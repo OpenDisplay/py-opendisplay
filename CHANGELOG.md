@@ -1,5 +1,14 @@
 # Changelog
 
+## [8.14.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.13.1...v8.14.0) (2026-12-09)
+
+
+### Features
+
+* install firmware over USB on an nRF52840 through its bootloader ([95ca95a](https://github.com/OpenDisplay/py-opendisplay/commit/95ca95ad1dc66c28713db0f5748740ce5899d1eb))
+* show the USB install's progress in the setup run ([c159f80](https://github.com/OpenDisplay/py-opendisplay/commit/c159f80c6e15f698224d7d62ef6e7ded7d90020c))
+* the setup run installs 3.0 over USB on a 2.x nRF52840 ([9124276](https://github.com/OpenDisplay/py-opendisplay/commit/9124276f1637234d786e51450fd86b06eb4fd58c))
+
 ## [8.13.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.13.0...v8.13.1) (2026-12-09)
 
 
