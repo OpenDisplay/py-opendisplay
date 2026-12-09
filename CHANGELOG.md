@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.13.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.12.0...v8.13.0) (2026-12-09)
+
+
+### Features
+
+* draw Spectra 6 multi-pass modes such as colour24 ([eaeb81a](https://github.com/OpenDisplay/py-opendisplay/commit/eaeb81aa54441bb2ec27b49b6355082813f3fabf))
+
 ## [8.12.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.11.0...v8.12.0) (2026-12-09)
 
 
