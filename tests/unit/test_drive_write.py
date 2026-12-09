@@ -276,7 +276,7 @@ async def test_encoding_and_compression_run_off_the_event_loop(fake_transport, m
     config = _streaming(ALPHA)
     dev, fake = await _connected(fake_transport, config)
     threads: dict[str, threading.Thread] = {}
-    real_prepare, real_compress = api.prepare_multipass, api.compress_image_data
+    real_prepare, real_compress = api.prepare_drive_mode, api.compress_image_data
 
     def prepare(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         threads["prepare"] = threading.current_thread()
@@ -286,9 +286,9 @@ async def test_encoding_and_compression_run_off_the_event_loop(fake_transport, m
         threads["compress"] = threading.current_thread()
         return real_compress(*args, **kwargs)
 
-    monkeypatch.setattr(api, "prepare_multipass", prepare)
+    monkeypatch.setattr(api, "prepare_drive_mode", prepare)
     monkeypatch.setattr(api, "compress_image_data", compress)
-    frames, _ = real_prepare(_image(), config, next(m for m in config.display_modes if m.name == "colour16"))
+    frames = real_prepare(_image(), config, "colour16").frames
     from opendisplay.encoding import compress_image_data
 
     _script_transfer(
@@ -768,3 +768,71 @@ async def test_a_region_on_a_display_whose_frame_is_not_linear_is_refused_before
 
     assert fake.written == []
     assert state.last_image == white and state.etag == etag  # the panel still shows it
+
+
+# ── encoding and sending apart (prepare_drive_mode / show_prepared) ──────────
+
+
+def test_prepare_drive_mode_encodes_the_named_mode_without_a_device() -> None:
+    mode = next(m for m in ALPHA.display_modes if m.name == "colour16")
+    frames, processed = prepare_multipass(_image(), ALPHA, mode)
+
+    prepared = opendisplay.prepare_drive_mode(_image(), ALPHA, "Colour16")
+
+    assert prepared.mode == mode
+    assert prepared.frames == frames
+    assert prepared.processed.tobytes() == processed.tobytes()
+
+
+@pytest.mark.parametrize(("name", "match"), [("fast", "refresh"), ("partial", "partial"), ("sepia", "full, colour16")])
+def test_prepare_drive_mode_refuses_a_name_it_cannot_draw(name: str, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        opendisplay.prepare_drive_mode(_image(), ALPHA, name)
+
+
+@pytest.mark.parametrize("rotate", list(opendisplay.Rotation))
+def test_a_prepared_frame_previews_like_a_normal_upload(rotate: opendisplay.Rotation) -> None:
+    """``preview_image`` turns a drive-mode frame back to face the source, as it does a normal one."""
+    _, _, normal = opendisplay.prepare_image(_image(), config=ALPHA, compress=False, rotate=rotate)
+
+    prepared = opendisplay.prepare_drive_mode(_image(), ALPHA, "colour16", rotate=rotate)
+    preview = opendisplay.preview_image(prepared.processed, config=ALPHA, rotate=rotate)
+
+    assert prepared.processed.size == normal.size
+    assert preview.mode == "RGB"
+    assert preview.size == opendisplay.preview_image(normal, config=ALPHA, rotate=rotate).size
+
+
+async def test_show_prepared_sends_the_prepared_frames(fake_transport) -> None:
+    dev, fake = await _connected(fake_transport)
+    prepared = opendisplay.prepare_drive_mode(_image(), ALPHA, "colour16")
+    _script_transfer(dev, fake, bytes.fromhex("0085010319"), len(prepared.frames))
+
+    temp_c = await dev.display.show_prepared(prepared)
+
+    assert temp_c == 25
+    assert fake.written[0] == bytes.fromhex("00850100000000")
+    assert b"".join(frame[2:] for frame in fake.written[1:-1]) == prepared.frames
+
+
+async def test_show_prepared_refuses_frames_for_a_mode_the_device_defines_differently(fake_transport) -> None:
+    dev, fake = await _connected(fake_transport)
+    mode = next(m for m in ALPHA.display_modes if m.name == "colour16")
+    stale = dataclasses.replace(mode, passes=2)
+    prepared = opendisplay.DriveModeImage(mode=stale, frames=b"\x00" * 16, processed=_image())
+
+    with pytest.raises(ValueError, match="prepare"):
+        await dev.display.show_prepared(prepared)
+
+    assert fake.written == []
+
+
+async def test_show_prepared_refuses_a_mode_the_device_no_longer_has(fake_transport) -> None:
+    dev, fake = await _connected(fake_transport)
+    gone = dataclasses.replace(ALPHA.display_modes[1], name="sepia")
+    prepared = opendisplay.DriveModeImage(mode=gone, frames=b"\x00" * 16, processed=_image())
+
+    with pytest.raises(ValueError, match="sepia"):
+        await dev.display.show_prepared(prepared)
+
+    assert fake.written == []

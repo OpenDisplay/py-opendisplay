@@ -236,3 +236,6 @@ frame_bytes, mask, processed = prepare_image(image, config=config)   # bytes rea
 preview = preview_image(processed, config=config)                    # what the glass will show
 preview.save("preview.png")
 ```
+
+For a drive mode, `prepare_drive_mode()` is the same step; see
+[drive-modes.md](drive-modes.md#encoding-apart-from-sending).

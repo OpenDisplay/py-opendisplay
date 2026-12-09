@@ -29,6 +29,7 @@ from ..models.config import DisplayConfig, GlobalConfig
 from ..models.enums import ColorScheme, FitMode, Rotation
 from ..models.firmware import FirmwareVersion
 from ..models.panel_drive import COLOR_SCHEME_INHERIT, DisplayCalibration, DisplayMode
+from ..models.profile import find_drive_mode
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -472,3 +473,59 @@ def prepare_multipass(  # pylint: disable=too-many-arguments
     )
     frames = encode_multipass(np.asarray(dithered), calibration, mode.passes, layout=layout, white=white)
     return frames, dithered
+
+
+@dataclasses.dataclass(frozen=True)
+class DriveModeImage:
+    """An image encoded for one drive mode, ready for ``DisplayView.show_prepared``.
+
+    Attributes:
+        mode: The drive mode the frames are encoded for, as the config declared it.
+        frames: The uncompressed frames, one per pass, concatenated.
+        processed: The dithered image in the panel's orientation; ``preview_image`` turns it into
+            a preview, given the same config and ``rotate``.
+    """
+
+    mode: DisplayMode
+    frames: bytes
+    processed: Image.Image
+
+
+def prepare_drive_mode(  # pylint: disable=too-many-arguments
+    image: Image.Image,
+    config: GlobalConfig,
+    mode: str,
+    *,
+    use_measured_palettes: bool = True,
+    dither_mode: DitherMode = DitherMode.BURKES,
+    serpentine: bool = True,
+    exposure: float = 1.0,
+    saturation: float = 1.0,
+    fit: FitMode = FitMode.CONTAIN,
+    rotate: Rotation = Rotation.ROTATE_0,
+) -> DriveModeImage:
+    """Encode an image for the drive mode ``config`` declares as ``mode`` (case-insensitive). No I/O.
+
+    The encoding half of ``DisplayView.show(mode=...)``, for a caller that encodes once and sends
+    later, or on another thread: ``DisplayView.show_prepared`` sends the result. See
+    ``prepare_multipass`` for how each kind of mode is encoded.
+
+    Raises:
+        ValueError: ``mode`` is "fast" or "partial", or a name the config does not declare.
+        FrameLayoutError: A frame layout the frames cannot take.
+        ImageEncodingError: A mode whose frames cannot be encoded (see ``prepare_multipass``).
+    """
+    drive_mode = find_drive_mode(config, mode)
+    frames, processed = prepare_multipass(
+        image,
+        config,
+        drive_mode,
+        use_measured_palettes=use_measured_palettes,
+        dither_mode=dither_mode,
+        serpentine=serpentine,
+        exposure=exposure,
+        saturation=saturation,
+        fit=fit,
+        rotate=rotate,
+    )
+    return DriveModeImage(drive_mode, frames, processed)

@@ -13,9 +13,11 @@ from .device import (
     ConfigView,
     Device,
     DisplayView,
+    DriveModeImage,
     OpenDisplayDevice,
     SecurityView,
     connect,
+    prepare_drive_mode,
     prepare_image,
     preview_image,
 )
@@ -173,6 +175,8 @@ __all__ = [
     "IpDeviceInfo",
     "prepare_image",
     "preview_image",
+    "prepare_drive_mode",
+    "DriveModeImage",
     "PartialState",
     # Transports
     "Transport",
