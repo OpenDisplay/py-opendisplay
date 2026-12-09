@@ -9,7 +9,13 @@ from collections.abc import Callable
 
 import pytest
 
-from opendisplay.firmware.usb_install import SerialxPorts, UsbInstallError, UsbPort, install_over_usb
+from opendisplay.firmware.usb_install import (
+    SerialxPorts,
+    UsbInstallError,
+    UsbPort,
+    _flash_with_nrf_ota,
+    install_over_usb,
+)
 
 SERIAL = "EE2162053AAD4FCE"
 APP_2X = (0x2886, 0x8045)
@@ -19,11 +25,26 @@ PORT = "/dev/cu.usbmodem1201"
 Ids = tuple[int, int] | None
 
 
+class FakeTransport:
+    """The modem lines of a port. On an ESPHome USB serial proxy, closing the port leaves DTR
+    as it is, so only an explicit drop ends the 1200-baud touch."""
+
+    def __init__(self) -> None:
+        self.dtr = True
+        self.pins: list[tuple[bool | None, bool | None]] = []
+
+    async def set_modem_pins(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        self.pins.append((dtr, rts))
+        if dtr is not None:
+            self.dtr = dtr
+
+
 class FakeWriter:
     def __init__(self, on_close: Callable[[], None]) -> None:
         self._on_close = on_close
         self.closed = False
         self.gone = False  # the board reset under the open port, as the bootloader does after a package
+        self.transport = FakeTransport()
 
     def write(self, data: bytes) -> None:
         pass
@@ -54,6 +75,7 @@ class FakeBoard:
         self.answers_touch = answers_touch
         self.opened: list[tuple[str, int, Ids]] = []
         self.flashed: list[bytes] = []
+        self.writers: list[FakeWriter] = []
 
     @property
     def now(self) -> Ids:
@@ -73,10 +95,13 @@ class FakeBoard:
         self.opened.append((device, baudrate, ids))
 
         def on_close() -> None:
-            if baudrate == 1200 and self.answers_touch and ids == APP_2X:
+            # The 2.x core resets into its bootloader when DTR drops at 1200 baud.
+            if baudrate == 1200 and self.answers_touch and ids == APP_2X and not writer.transport.dtr:
                 self.timeline = [APP_2X, None, None, BOOTLOADER]
 
-        return asyncio.StreamReader(), FakeWriter(on_close)
+        writer = FakeWriter(on_close)
+        self.writers.append(writer)
+        return asyncio.StreamReader(), writer
 
     async def flash(self, package: bytes, reader: object, writer: FakeWriter, on_progress: object) -> None:
         assert self.now == BOOTLOADER, f"flashed while the board shows {self.now}"
@@ -94,7 +119,7 @@ async def _no_sleep(_: float) -> None:
 
 
 async def _install(board: FakeBoard, **kwargs: object) -> str:
-    defaults: dict[str, object] = {"port": PORT, "packages": [b"step-1", b"step-2"], "sleep": _no_sleep}
+    defaults: dict[str, object] = {"port": PORT, "packages": [b"step-1", b"step-2"], "sleep": _no_sleep, "timeout": 2.0}
     defaults.update(kwargs)
     return await install_over_usb(board, flash=board.flash, **defaults)  # type: ignore[arg-type]
 
@@ -107,6 +132,17 @@ async def test_moves_a_2x_board_to_3x_without_help() -> None:
     assert board.flashed == [b"step-1", b"step-2"]
     assert final == PORT
     assert board.now == APP_3X
+
+
+async def test_the_touch_drops_dtr_itself() -> None:
+    """Closing a local port drops DTR; closing one on an ESPHome USB serial proxy does not, so
+    the touch drops it before it closes (seen on OD216205 behind an ESP32-S3 proxy)."""
+    board = FakeBoard()
+    await _install(board)
+
+    touch = board.writers[0]
+    assert (False, False) in touch.transport.pins
+    assert board.flashed == [b"step-1", b"step-2"]
 
 
 async def test_flashes_the_second_package_only_in_the_bootloader() -> None:
@@ -210,3 +246,110 @@ async def test_serialx_ports_says_which_extra_is_missing(monkeypatch: pytest.Mon
     monkeypatch.setitem(sys.modules, "serialx", None)
     with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
         await SerialxPorts().list_ports()
+
+
+# ── the default flash: nrf-ota's serial DFU ──────────────────────────────────
+
+
+PACKAGE_ZIP = b"PK fake zip"
+
+
+@pytest.fixture
+def nrf_ota_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """nrf-ota's perform_serial_dfu, recording how it is called."""
+    import nrf_ota  # pylint: disable=import-outside-toplevel
+    from nrf_ota import _zip  # pylint: disable=import-outside-toplevel
+
+    calls: list[dict[str, object]] = []
+
+    async def perform_serial_dfu(info: object, reader: object, writer: object, **kw: object) -> None:
+        calls.append(kw)
+        if kw.get("fail"):
+            raise RuntimeError("not reached")
+
+    monkeypatch.setattr(nrf_ota, "perform_serial_dfu", perform_serial_dfu)
+    monkeypatch.setattr(_zip, "_parse_zip_bytes", lambda data: "info")
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("device", "chunk"),
+    [
+        ("/dev/cu.usbmodem1201", 512),
+        ("esphome-hass://esphome/01M9EE6FWR4FBBSZKQWV1YZ63W?port_udev_id=usb-x", 64),
+        ("esphome://11.0.8.50:6053/?port_name=nRF52840+bootloader", 64),
+    ],
+)
+async def test_a_port_on_an_esphome_proxy_gets_small_dfu_packets(
+    nrf_ota_calls: list[dict[str, object]], device: str, chunk: int
+) -> None:
+    """An ESPHome USB serial proxy passes about 256 bytes per write and drops the rest."""
+    await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device=device)
+
+    assert nrf_ota_calls[0]["chunk_size"] == chunk
+
+
+async def test_a_dfu_failure_is_a_usb_install_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nrf_ota  # pylint: disable=import-outside-toplevel
+    from nrf_ota import _zip  # pylint: disable=import-outside-toplevel
+    from nrf_ota._const import DFUError  # pylint: disable=import-outside-toplevel
+
+    async def perform_serial_dfu(*args: object, **kw: object) -> None:
+        raise DFUError("no acknowledgement from the bootloader after 4 attempts")
+
+    monkeypatch.setattr(nrf_ota, "perform_serial_dfu", perform_serial_dfu)
+    monkeypatch.setattr(_zip, "_parse_zip_bytes", lambda data: "info")
+
+    with pytest.raises(UsbInstallError, match="no acknowledgement"):
+        await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device="/dev/cu.usbmodem1201")
+
+
+async def test_without_a_flash_the_install_sends_through_nrf_ota_on_the_boards_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default: each package goes to _flash_with_nrf_ota with the port it is written on."""
+    from opendisplay.firmware import usb_install  # pylint: disable=import-outside-toplevel
+
+    board = FakeBoard()
+    devices: list[str] = []
+
+    async def flash_with_nrf_ota(
+        package: bytes, reader: object, writer: FakeWriter, progress: object, *, device: str
+    ) -> None:
+        devices.append(device)
+        await board.flash(package, reader, writer, progress)
+
+    monkeypatch.setattr(usb_install, "_flash_with_nrf_ota", flash_with_nrf_ota)
+
+    await install_over_usb(board, port=PORT, packages=[b"step-1", b"step-2"], sleep=_no_sleep, timeout=2.0)
+
+    assert devices == [PORT, PORT]
+    assert board.flashed == [b"step-1", b"step-2"]
+
+
+async def test_without_nrf_ota_the_install_says_which_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setitem(sys.modules, "nrf_ota", None)
+    with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
+        await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device=PORT)
+
+
+async def test_dropping_dtr_needs_a_port_that_has_the_lines() -> None:
+    """A writer without modem lines (a plain stream) is closed as it is."""
+    from opendisplay.firmware.usb_install import _drop_modem_lines  # pylint: disable=import-outside-toplevel
+
+    await _drop_modem_lines(object())  # nothing to drop, no error
+
+
+async def test_a_board_resetting_while_dtr_drops_is_not_an_error() -> None:
+    from opendisplay.firmware.usb_install import _drop_modem_lines  # pylint: disable=import-outside-toplevel
+
+    class Gone:
+        async def set_modem_pins(self, **kw: object) -> None:
+            raise OSError(6, "Device not configured")
+
+    class Writer:
+        transport = Gone()
+
+    await _drop_modem_lines(Writer())  # logged, not raised
