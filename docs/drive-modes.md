@@ -19,6 +19,11 @@ When the mode carries its own palette (packet 0xB0) whose entries are exactly th
 in order (1-bit black and white, or 16-gray levels 0 to 15), the image is dithered to that
 palette. `use_measured_palettes=False` uses the built-in one instead.
 
+A mode that renders 4-gray on a panel without a 4-gray display variant (Firmware_Unified's
+`gray4` on the 7.5" GEN2, panel 0x003B) is encoded without the 2.x "not a known 4-gray panel"
+warning: the config declaring the mode is the authority. The warning remains for a display whose
+own colour scheme is 4-gray.
+
 ### Encoding apart from sending
 
 `show(mode=...)` encodes and sends in one call. To encode once, without a connection, and send

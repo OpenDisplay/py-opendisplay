@@ -836,3 +836,37 @@ async def test_show_prepared_refuses_a_mode_the_device_no_longer_has(fake_transp
         await dev.display.show_prepared(prepared)
 
     assert fake.written == []
+
+
+# ── a 4-gray drive mode on a panel the 2.x list does not name ────────────────
+
+
+def _with_gray4_mode(config: GlobalConfig) -> GlobalConfig:
+    """``config`` plus a single-pass 4-gray mode, as Firmware_Unified's 0x003B preset declares one."""
+    full = next(p for p in config.length_prefixed_packets if p.packet_type == 0xAE and p.body[1] == 0)
+    body = bytearray(full.body)  # <BB12sBB...: instance, mode index, name, colour scheme, passes
+    body[1] = 2
+    body[2:14] = b"gray4".ljust(12, b"\x00")
+    body[14] = opendisplay.ColorScheme.GRAYSCALE_4
+    gray4 = dataclasses.replace(full, body=bytes(body))
+    return dataclasses.replace(config, length_prefixed_packets=[*config.length_prefixed_packets, gray4])
+
+
+def test_a_declared_gray4_mode_is_not_checked_against_the_2x_panel_list(caplog) -> None:  # noqa: ANN001
+    config = _with_gray4_mode(ALPHA)
+    assert config.displays[0].panel_ic_type not in opendisplay.display_palettes.PANELS_4GRAY
+
+    with caplog.at_level("WARNING"):
+        opendisplay.prepare_drive_mode(_image(), config, "gray4")
+
+    assert "4-gray" not in caplog.text
+
+
+def test_a_display_set_to_gray4_on_an_unlisted_panel_still_warns(caplog) -> None:  # noqa: ANN001
+    display = dataclasses.replace(ALPHA.displays[0], color_scheme=opendisplay.ColorScheme.GRAYSCALE_4)
+    config = dataclasses.replace(ALPHA, displays=[display])
+
+    with caplog.at_level("WARNING"):
+        opendisplay.prepare_image(_image(), config=config, compress=False)
+
+    assert "not a known 4-gray panel" in caplog.text

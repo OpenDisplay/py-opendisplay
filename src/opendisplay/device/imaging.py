@@ -284,7 +284,16 @@ def prepare_image(
     scheme_geometry(layout, color_scheme, capabilities.width, capabilities.height)
     image = _fit_for_display(image, capabilities, rotate, fit)
 
-    if color_scheme == ColorScheme.GRAYSCALE_4 and panel_ic_type is not None and panel_ic_type not in PANELS_4GRAY:
+    # PANELS_4GRAY is 2.x's list of panels whose display can be set to 4-gray. A drive mode that
+    # renders 4-gray on another panel (Firmware_Unified's gray4 on 0x003B) is the config's own
+    # declaration, so only a 4-gray scheme that is the display's is checked against it.
+    display_scheme = config.displays[0].color_scheme if config is not None and config.displays else None
+    if (
+        color_scheme == ColorScheme.GRAYSCALE_4
+        and panel_ic_type is not None
+        and panel_ic_type not in PANELS_4GRAY
+        and display_scheme in (None, ColorScheme.GRAYSCALE_4)
+    ):
         _LOGGER.warning(
             "Panel IC 0x%04x is not a known 4-gray panel. GRAYSCALE_4 encoding may not display correctly.",
             panel_ic_type,
