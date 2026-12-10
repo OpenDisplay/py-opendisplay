@@ -126,6 +126,9 @@ _PROXY_SCHEMES: Final = ("esphome://", "esphome-hass://")
 # every packet but did not activate the image.
 _PROXY_DFU_CHUNK: Final = 64
 _DFU_CHUNK: Final = 512
+# The ESP32 ROM loader's flash data frame is SLIP(8-byte header, 16-byte block header, block): 96
+# keeps it under the proxy's 256 bytes even fully escaped (2 + 2 * (24 + 96) = 242).
+_PROXY_ESP_BLOCK: Final = 96
 
 
 async def _flash_with_nrf_ota(
@@ -350,7 +353,15 @@ async def install_esp_over_usb(  # pylint: disable=too-many-arguments,too-many-l
     if start is None:
         raise UsbInstallError(f"Port {port} not found")
     reader, writer = await ports.open(start.device, ESP_BAUDRATE)
-    esp = EspRom(reader, writer, usb_jtag=start.vid == ESPRESSIF_VID, sleep=sleep, timeout=timeout)
+    on_proxy = start.device.startswith(_PROXY_SCHEMES)
+    esp = EspRom(
+        reader,
+        writer,
+        usb_jtag=start.vid == ESPRESSIF_VID,
+        sleep=sleep,
+        timeout=timeout,
+        block_size=_PROXY_ESP_BLOCK if on_proxy else 0x400,
+    )
     total = sum(len(image) for _, image in writes) or 1
     try:
         try:

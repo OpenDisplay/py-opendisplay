@@ -69,6 +69,9 @@ class FakeRom:
         self._defl_offset = 0
         self._defl_written = 0
         self.begin_params: bytes = b""
+        self.block_size = 0x400
+        self.frame_sizes: list[int] = []
+        self._last_frame_size = 0
 
     def write(self, data: bytes) -> None:
         self._buf += data
@@ -77,6 +80,7 @@ class FakeRom:
             end = self._buf.find(b"\xc0", start + 1)
             if start < 0 or end < 0:
                 return
+            self._last_frame_size = end - start + 1  # as on the wire, both 0xC0 included
             frame = _unslip(bytes(self._buf[start + 1 : end]))
             del self._buf[: end + 1]
             if frame:
@@ -120,13 +124,15 @@ class FakeRom:
         elif op == 0x10:  # FLASH_DEFL_BEGIN
             self.begin_params = data
             _write_size, _blocks, block_size, offset = struct.unpack("<IIII", data[:16])
-            assert block_size == 0x400
+            self.block_size = block_size
             self._defl = zlib.decompressobj()
             self._defl_offset, self._defl_written = offset, 0
             self._reply(op)
         elif op == 0x11:  # FLASH_DEFL_DATA
             length, _seq, _, _ = struct.unpack("<IIII", data[:16])
             block = data[16 : 16 + length]
+            assert length <= self.block_size, "a block larger than announced"
+            self.frame_sizes.append(self._last_frame_size)
             check = 0xEF
             for byte in block:
                 check ^= byte
@@ -233,3 +239,18 @@ class FakeTransportIgnoringPins(FakeTransport):
 
     async def set_modem_pins(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
         self.rom.pins.append((dtr, rts))
+
+
+async def test_flashing_in_small_blocks_keeps_every_frame_within_a_proxys_write() -> None:
+    """An ESPHome USB serial proxy passes about 256 bytes per write: blocks of 96 stay under it."""
+    rom = FakeRom()
+    esp = EspRom(rom.reader, rom, sleep=_no_sleep, timeout=0.2, block_size=96)
+    await esp.connect()
+    image = random.Random(2).randbytes(3000)
+
+    await esp.identify()
+    await esp.flash(0x0, image)
+
+    assert rom.block_size == 96
+    assert bytes(rom.flash[: len(image)]) == image
+    assert max(rom.frame_sizes) <= 256

@@ -109,6 +109,9 @@ class EspRom:  # pylint: disable=too-many-instance-attributes
         sleep: The waits of the reset sequences (for tests).
         timeout: How long a command may take to answer, unless it needs longer.
         attempts: Resets tried before giving up on reaching the loader.
+        block_size: Compressed bytes per flash data block: 1024 as esptool sends the ROM loader.
+            A port on an ESPHome USB serial proxy passes about 256 bytes per write, so it needs
+            blocks whose frame stays under that even fully SLIP-escaped: 96.
     """
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -120,6 +123,7 @@ class EspRom:  # pylint: disable=too-many-instance-attributes
         sleep: Sleep = asyncio.sleep,
         timeout: float = 3.0,
         attempts: int = 5,
+        block_size: int = _BLOCK,
     ) -> None:
         self._reader = reader
         self._writer = writer
@@ -127,6 +131,7 @@ class EspRom:  # pylint: disable=too-many-instance-attributes
         self._sleep = sleep
         self._timeout = timeout
         self._attempts = attempts
+        self._block = block_size
         self._frames: list[bytes] = []
         self._buf = bytearray()
         self._chip: EspChip | None = None
@@ -283,16 +288,16 @@ class EspRom:  # pylint: disable=too-many-instance-attributes
             )
         await self._check(_SPI_ATTACH, struct.pack("<IBBBB", 0, 0, 0, 0, 0))
         packed = zlib.compress(image, 9)
-        blocks = (len(packed) + _BLOCK - 1) // _BLOCK
+        blocks = (len(packed) + self._block - 1) // self._block
         erase_size = (len(image) + _BLOCK - 1) // _BLOCK * _BLOCK
-        params = struct.pack("<IIII", erase_size, blocks, _BLOCK, offset)
+        params = struct.pack("<IIII", erase_size, blocks, self._block, offset)
         if self._chip.name != "ESP32":
             params += struct.pack("<I", 0)  # not an encrypted write
         await self._check(
             _FLASH_DEFL_BEGIN, params, timeout=_timeout_per_mb(_ERASE_S_PER_MB, erase_size, self._timeout)
         )
         for seq in range(blocks):
-            block = packed[seq * _BLOCK : (seq + 1) * _BLOCK]
+            block = packed[seq * self._block : (seq + 1) * self._block]
             await self._check(_FLASH_DEFL_DATA, struct.pack("<IIII", len(block), seq, 0, 0) + block, _checksum(block))
             if on_progress:
                 on_progress((seq + 1) / blocks * 100)

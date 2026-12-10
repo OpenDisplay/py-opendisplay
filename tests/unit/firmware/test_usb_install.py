@@ -264,9 +264,11 @@ class FakeEspPorts:
         self.native = native
         self.opened: list[tuple[str, int]] = []
 
+    device = BRIDGE_PORT
+
     async def list_ports(self) -> list[UsbPort]:
         ids = (0x303A, 0x1001) if self.native else (0x1A86, 0x7523)
-        return [UsbPort(device=BRIDGE_PORT, vid=ids[0], pid=ids[1], serial_number=None)]
+        return [UsbPort(device=self.device, vid=ids[0], pid=ids[1], serial_number=None)]
 
     async def open(self, device: str, baudrate: int) -> tuple[asyncio.StreamReader, FakeRom]:
         self.opened.append((device, baudrate))
@@ -459,3 +461,17 @@ async def test_a_board_resetting_while_dtr_drops_is_not_an_error() -> None:
         transport = Gone()
 
     await _drop_modem_lines(Writer())  # logged, not raised
+
+
+@pytest.mark.parametrize(
+    ("device", "block"),
+    [(BRIDGE_PORT, 0x400), ("esphome-hass://esphome/01M9EE6FWR4FBBSZKQWV1YZ63W?port_udev_id=usb-x", 96)],
+)
+async def test_an_esp_on_a_proxy_gets_small_flash_blocks(device: str, block: int) -> None:
+    rom = FakeRom()
+    ports = FakeEspPorts(rom)
+    ports.device = device
+
+    await install_esp_over_usb(ports, port=device, writes=[(0x0, b"x" * 2000)], chip_id=None, sleep=_no_sleep)
+
+    assert rom.block_size == block
