@@ -1,5 +1,13 @@
 # Changelog
 
+## [8.14.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.14.0...v8.14.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* drop DTR for the 1200-baud touch, so it works through an ESPHome proxy ([c954f30](https://github.com/OpenDisplay/py-opendisplay/commit/c954f304d50431cb83132bc55877060f8901baad))
+* send DFU packets an ESPHome proxy can carry, and report a failed package ([d7564ad](https://github.com/OpenDisplay/py-opendisplay/commit/d7564add3072e64a39b499ff2f531d2e92bf2289))
+
 ## [8.14.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.13.1...v8.14.0) (2026-12-09)
 
 
