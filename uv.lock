@@ -972,7 +972,7 @@ wheels = [
 
 [[package]]
 name = "py-opendisplay"
-version = "8.14.1"
+version = "8.15.0"
 source = { editable = "." }
 dependencies = [
     { name = "bleak" },

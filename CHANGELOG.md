@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.15.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.14.1...v8.15.0) (2026-12-10)
+
+
+### Features
+
+* flash an ESP32 through an ESPHome proxy in blocks it can carry ([20c3863](https://github.com/OpenDisplay/py-opendisplay/commit/20c3863fa7e134eae57af72a15a8af422c34ed66))
+
 ## [8.14.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.14.0...v8.14.1) (2026-12-09)
 
 
