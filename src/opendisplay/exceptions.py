@@ -215,6 +215,14 @@ class PanelBusyError(ProtocolError):
         super().__init__(message)
 
 
+class SlotStoreNotSupportedError(ProtocolError):
+    """The device does not implement the requested image slot store feature."""
+
+
+class SlotStoreStartError(ProtocolError):
+    """An armed START could not open its slot or spent an invalidated arm."""
+
+
 class DriveModeSubstitutedError(ProtocolError):
     """The device runs another drive mode than the one asked for, so the encoded frames do not fit.
 

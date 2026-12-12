@@ -67,6 +67,7 @@ from .panel_drive import (
     LengthPrefixedPacket,
 )
 from .profile import DeviceProfile, Generation, ProfileMode, build_profile
+from .slots import FlashInfo, FlashSlot, FlashSlotState
 
 __all__ = [
     "AdvertisementData",
@@ -113,6 +114,9 @@ __all__ = [
     "FitMode",
     "FlashConfig",
     "FlashIcType",
+    "FlashInfo",
+    "FlashSlot",
+    "FlashSlotState",
     "GlobalConfig",
     "ICType",
     "LedConfig",

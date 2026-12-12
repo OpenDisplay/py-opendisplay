@@ -24,6 +24,7 @@ from ..exceptions import (
     PanelBusyError,
     ProtocolError,
     Sec2RequiredError,
+    SlotStoreStartError,
 )
 from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.firmware import FirmwareVersion
@@ -381,6 +382,9 @@ def parse_firmware_version(data: bytes) -> FirmwareVersion:
 # The same two values are free in the DIRECT_WRITE, partial and PIPE START error sets.
 UPLOAD_START_NACK_NEEDS_MIGRATION = 0x08
 UPLOAD_START_NACK_PANEL_BUSY = 0x09
+
+# Full-frame START only, after taking the PRELOAD arm.
+UPLOAD_START_NACK_STORE_FAILED = 0x0A
 # Config write refusal (section 4g): nothing was stored, a display pass was reading the config.
 CONFIG_WRITE_NACK_BUSY = 0x01
 # Firmware 3.0 security refusals (SECURITY_V2.md § 10.3/10.4). Provisional: defined in
@@ -398,16 +402,18 @@ _UPLOAD_START_OPCODES = (
 )
 
 
-def raise_for_upload_start_refusal(opcode: int, err: int) -> None:
+def raise_for_upload_start_refusal(opcode: int, err: int, *, stored: bool = False) -> None:
     """Raise the typed error for an upload START refusal that names its reason.
 
     Args:
         opcode: Low byte of the refused START (0x70, 0x76 or 0x80)
         err: Error byte of the NACK
+        stored: The START was armed for a stored upload.
 
     Raises:
         NeedsMigrationError: err 0x08
         PanelBusyError: err 0x09 (PIPE never sends it: it ACKs before the panel comes up)
+        SlotStoreStartError: err 0x0A on a full-frame Direct or PIPE START
 
     Any other combination returns, so the caller's existing handling applies.
     """
@@ -417,6 +423,8 @@ def raise_for_upload_start_refusal(opcode: int, err: int) -> None:
         raise NeedsMigrationError()
     if err == UPLOAD_START_NACK_PANEL_BUSY and opcode != CommandCode.PIPE_WRITE_START & 0xFF:
         raise PanelBusyError()
+    if stored and err == UPLOAD_START_NACK_STORE_FAILED and opcode != CommandCode.DIRECT_WRITE_PARTIAL_START:
+        raise SlotStoreStartError("Armed START could not open the slot or its PRELOAD arm was invalidated")
 
 
 _CONFIG_WRITE_REFUSALS: dict[int, type[ProtocolError]] = {

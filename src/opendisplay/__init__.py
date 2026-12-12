@@ -62,6 +62,8 @@ from .exceptions import (
     ProtocolError,
     RefreshTimeoutError,
     Sec2RequiredError,
+    SlotStoreNotSupportedError,
+    SlotStoreStartError,
     TruncatedConfigError,
 )
 from .landing import (
@@ -145,6 +147,7 @@ from .models.panel_drive import (
     LengthPrefixedPacket,
 )
 from .models.profile import DeviceProfile, Generation, ProfileMode, build_profile
+from .models.slots import FlashInfo, FlashSlot, FlashSlotState
 from .ota import find_nrf_dfu_device, perform_nrf_dfu, perform_silabs_ota
 from .partial import PartialState
 from .protocol import MANUFACTURER_ID, SERVICE_UUID
@@ -178,6 +181,9 @@ __all__ = [
     "prepare_drive_mode",
     "DriveModeImage",
     "PartialState",
+    "FlashInfo",
+    "FlashSlot",
+    "FlashSlotState",
     # Transports
     "Transport",
     "TcpTransport",
@@ -222,6 +228,8 @@ __all__ = [
     "NeedsMigrationError",
     "NfcNotSupportedError",
     "PanelBusyError",
+    "SlotStoreNotSupportedError",
+    "SlotStoreStartError",
     "IdentNotSupportedError",
     "DeviceIdent",
     "DeviceProfile",
