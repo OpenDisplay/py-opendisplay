@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
-from typing import TYPE_CHECKING, TypeVar
+from collections.abc import Callable
+from contextlib import suppress
+from typing import TYPE_CHECKING
 
 from epaper_dithering import DbsParams, DitherMode
 from PIL import Image
@@ -73,9 +72,11 @@ from ..sensors import SensorReading, read_sensor_values
 from ..transport import BLEConnection, TcpTransport, Transport
 from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
-from .imaging import _capabilities_from_config, _warn_firmware_upload_limitations, prepare_image
+from .imaging import _capabilities_from_config
 from .nfc import write_nfc_record
 from .sleep import deep_sleep_cycle, deep_sleep_short, power_off, require_deep_sleep_cycle
+from .slots import SlotStore, SlotStoreCommands
+from .transaction import serialized as _serialized
 from .upload import Uploader, UploadTarget
 
 if TYPE_CHECKING:
@@ -85,33 +86,7 @@ _LOGGER = logging.getLogger(__name__)
 _RECONNECT_WAIT_S = 2.0  # between BLE connect attempts while the display is noted redrawing
 
 
-_T = TypeVar("_T")
-
-
-def _serialized(
-    func: Callable[..., Awaitable[_T]],
-) -> Callable[..., Awaitable[_T]]:
-    """Serialize a device command against all other commands on the same device.
-
-    Holds the per-device command lock across the whole call so that no two
-    command round-trips interleave — this prevents AES-CCM nonce reuse and
-    notification-queue response mixups under concurrency. The lock is reentrant
-    within a single task, so a command that internally triggers another
-    ``@_serialized`` call (e.g. an upload re-authenticating mid-stream) does not
-    deadlock.
-    """
-
-    @functools.wraps(func)
-    async def wrapper(self: OpenDisplayDevice, *args: object, **kwargs: object) -> _T:
-        # This decorator is part of OpenDisplayDevice's own machinery; the
-        # "protected" transaction helper is intentionally used here.
-        async with self._transaction():  # pylint: disable=protected-access
-            return await func(self, *args, **kwargs)
-
-    return wrapper
-
-
-class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
+class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance-attributes
     """OpenDisplay BLE e-paper device.
 
     Main API for communicating with OpenDisplay BLE tags.
@@ -217,6 +192,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         Raises:
             ValueError: If not exactly one addressing mode is provided
         """
+        super().__init__()
         # Validation: exactly one addressing mode (explicit transport, TCP host,
         # or a BLE address). These groups are mutually exclusive.
         ble_addressed = bool(mac_address or device_name)
@@ -261,10 +237,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         self._encryption_key = encryption_key
         self._attached_channel: SecureChannel | None = None  # created with the transport, in _attach()
         self._attached_uploader: Uploader | None = None  # created with the channel, in _attach()
-
-        # Serializes command round-trips (see _serialized / _transaction).
-        self._command_lock = asyncio.Lock()
-        self._lock_owner: asyncio.Task[object] | None = None
+        self._attached_slots: SlotStore | None = None
 
         # Sliding-window (PIPE_WRITE) tuning + per-connection capability cache.
         self._blocks_per_ack = blocks_per_ack
@@ -423,6 +396,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             reauth_key=self._encryption_key,
             session_timeout=self._session_timeout_seconds,
         )
+        self._attached_slots = SlotStore(self._attached_channel)
         previous = self._attached_uploader
         self._attached_uploader = Uploader(
             self._attached_channel,
@@ -451,6 +425,13 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         if self._attached_uploader is None:
             raise RuntimeError("Device not connected")
         return self._attached_uploader
+
+    @property
+    def _slots(self) -> SlotStore:
+        """Return the slot store controller for the active connection."""
+        if self._attached_slots is None:
+            raise RuntimeError("Device not connected")
+        return self._attached_slots
 
     def _upload_target(self) -> UploadTarget:
         """What the uploader needs to know about this device right now."""
@@ -492,25 +473,6 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             return 0
         return self._config.security_config.session_timeout_seconds
 
-    @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[None]:
-        """Hold the command lock for the duration of a command round-trip.
-
-        Reentrant per task: if the current task already owns the lock (e.g. a
-        re-authentication triggered from within an upload), the nested call runs
-        without re-acquiring instead of deadlocking.
-        """
-        current = asyncio.current_task()
-        if self._lock_owner is current:
-            yield
-            return
-        async with self._command_lock:
-            self._lock_owner = current
-            try:
-                yield
-            finally:
-                self._lock_owner = None
-
     def _on_disconnect(self) -> None:
         """Handle an unexpected link drop: forget the (now-dead) session and pipe state."""
         _LOGGER.debug("Link to %s dropped; clearing session state", self.mac_address)
@@ -535,19 +497,6 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         """
         _LOGGER.debug("Authenticating with device %s", self.mac_address)
         await self._channel.authenticate(key)
-
-    def _ensure_capabilities(self) -> DeviceCapabilities:
-        """Ensure device capabilities are available.
-
-        Returns:
-            DeviceCapabilities instance
-
-        Raises:
-            RuntimeError: If device not interrogated/configured
-        """
-        if not self._capabilities:
-            raise RuntimeError("Device capabilities unknown - interrogate first or provide config/capabilities")
-        return self._capabilities
 
     def _require_config(self) -> GlobalConfig:
         """Return the device config, raising RuntimeError if it is not known yet."""
@@ -1306,46 +1255,6 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         _LOGGER.info("Imported config from %s", file_path)
         return config_from_json(data)
 
-    def _prepare_image(
-        self,
-        image: Image.Image,
-        dither_mode: DitherMode,
-        compress: bool,
-        serpentine: bool = True,
-        exposure: float = 1.0,
-        saturation: float = 1.0,
-        shadows: float = 0.0,
-        highlights: float = 0.0,
-        tone: float = 0.0,
-        gamut: float = 0.0,
-        fit: FitMode = FitMode.CONTAIN,
-        rotate: Rotation = Rotation.ROTATE_0,
-        dbs: DbsParams | bool | None = None,
-    ) -> tuple[bytes, bytes | None, Image.Image]:
-        """Prepare image for upload. Internal wrapper for the module-level prepare_image()."""
-        capabilities = self._ensure_capabilities()
-        # A third-party display's 0x0043 is its own version: the 2.x upload bugs say nothing about it.
-        firmware = None if self._third_party else self._fw_version
-        _warn_firmware_upload_limitations(capabilities.color_scheme, capabilities.width, firmware)
-        return prepare_image(
-            image,
-            config=self._config,
-            capabilities=capabilities,
-            use_measured_palettes=self._use_measured_palettes,
-            dither_mode=dither_mode,
-            compress=compress,
-            serpentine=serpentine,
-            exposure=exposure,
-            saturation=saturation,
-            shadows=shadows,
-            highlights=highlights,
-            tone=tone,
-            gamut=gamut,
-            fit=fit,
-            rotate=rotate,
-            dbs=dbs,
-        )
-
     @_serialized
     async def upload_image(
         self,
@@ -1439,6 +1348,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             dbs=dbs,
         )
 
+        await self._confirm_panel_upload_disarmed()
         await self._uploader.upload_prepared(
             image_data, compressed_data, processed_image, refresh_mode, compress, progress_callback, state
         )
@@ -1472,6 +1382,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         """
         image_data, compressed_data, processed_image = prepared_data
         await self._learn_frame_layout_support()
+        await self._confirm_panel_upload_disarmed()
         await self._uploader.upload_prepared(
             image_data, compressed_data, processed_image, refresh_mode, compress, progress_callback, state
         )

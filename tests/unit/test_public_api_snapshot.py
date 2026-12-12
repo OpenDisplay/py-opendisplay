@@ -98,7 +98,7 @@ def _describe(member: object) -> str:
 def _current_api() -> dict[str, object]:
     members = {
         name: _describe(member)
-        for name, member in sorted(vars(OpenDisplayDevice).items())
+        for name, member in inspect.getmembers_static(OpenDisplayDevice)
         if not name.startswith("_") or name == "__init__"
     }
     return {

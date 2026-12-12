@@ -39,6 +39,7 @@ from ..protocol import (
     ENCRYPTED_CHUNK_SIZE,
     MAX_START_PAYLOAD,
     PIPE_FRAME_OVERHEAD,
+    CommandCode,
     build_authenticate_step1,
     build_authenticate_step2,
 )
@@ -47,8 +48,9 @@ from ..protocol.responses import (
     parse_authenticate_challenge,
     parse_authenticate_success,
 )
+from ..protocol.slots import FLASH_ERASE_ALL
 from ..sec2.errors import Sec2RecordError
-from ..sec2.session import Sec2Session
+from ..sec2.session import D2H_OVERHEAD, Sec2Session
 from ..sec2.wire import Refusal
 from ..transport import Transport
 
@@ -63,6 +65,7 @@ TIMEOUT_AUTH = 5.0
 # Frames a session may discard while one answer is awaited.
 _MAX_DISCARDED_FRAMES = 8
 _SEC2_RECORD_REFUSALS = (Refusal.ENGINE_FAULT, Refusal.RECORD, Refusal.REPLAY, Refusal.INTEGRITY)
+_FLASH_ERASE_ALL_ACK = bytes([0, CommandCode.FLASH_ERASE, FLASH_ERASE_ALL])
 
 
 class Session(Protocol):
@@ -339,6 +342,8 @@ class SecureChannel:
                     "Device requires an encryption key — pass encryption_key=bytes.fromhex('...') to OpenDisplayDevice"
                 )
             if code == 0xFF:
+                if raw == _FLASH_ERASE_ALL_ACK and self.session is None:
+                    return raw
                 raise IntegrityCheckError(
                     f"Device rejected command 0x{command:04x}: "
                     "decryption/integrity check failed (command not executed) — likely a dropped or corrupted packet"
@@ -386,6 +391,15 @@ class SecureChannel:
             if len(raw) >= 3 and raw[0] == 0xFF:
                 discarded_refusal = raw[:8]
         raise ProtocolError(f"More than {_MAX_DISCARDED_FRAMES} frames were discarded while waiting for an answer")
+
+    def response_overhead(self) -> int:
+        """Number of envelope bytes added to an encrypted application response."""
+        if isinstance(self.session, Sec2Session):
+            return D2H_OVERHEAD
+        if isinstance(self.session, LegacySession):
+            # Legacy CCM keeps the two-byte opcode and adds nonce, length and tag.
+            return LegacySession.ENCRYPTED_RESPONSE_MIN_LEN - 2
+        return 0
 
     def start_payload_limit(self) -> int:
         """The largest plaintext START command (opcode included) the current session can carry.

@@ -24,6 +24,11 @@ class CommandCode(IntEnum):
     READ_MSD = 0x0044  # Read the 16-byte manufacturer-specific data record
     CONFIG_CLEAR = 0x0045  # Erase the stored config (claimed: keeps the 0x27 reset-pin fields)
     READ_IDENT = 0x0046  # Read device identity (plaintext; 3.0 adds a tail)
+    FLASH_INFO = 0x0047
+    FLASH_LIST = 0x0048
+    FLASH_ERASE = 0x0049
+    FLASH_PRELOAD = 0x004A
+    FLASH_DISPLAY = 0x004B
     REBOOT = 0x000F  # Reboot device
 
     # Authentication command (firmware with encryption support)

@@ -96,6 +96,23 @@ class BLEConnection:
         """Disconnect from device (context manager exit)."""
         await self.disconnect()
 
+    async def get_att_mtu(self) -> int | None:
+        """Return the negotiated ATT MTU, or None if it is unknown."""
+        client = self._client
+        if client is None or not client.is_connected:
+            raise BLEConnectionError("Device not connected")
+        # BlueZ reports the default MTU until its backend explicitly reads the negotiated value.
+        backend = getattr(client, "_backend", None)
+        if (
+            backend is not None
+            and type(backend).__name__ == "BleakClientBlueZDBus"
+            and getattr(backend, "_mtu_size", None) is None
+        ):
+            if not hasattr(backend, "_acquire_mtu"):
+                return None
+            await backend._acquire_mtu()  # pylint: disable=protected-access
+        return client.mtu_size
+
     async def connect(self) -> None:
         """Establish BLE connection to device.
 
