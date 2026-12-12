@@ -10,10 +10,14 @@ from PIL import Image
 from opendisplay import OpenDisplayDevice
 from opendisplay.crypto import _DEVICE_ID, compute_server_proof, derive_session_key
 from opendisplay.device.channel import LegacySession, SecureChannel
+from opendisplay.exceptions import AuthenticationRequiredError, ClaimModeError, FrameTooLongError
 from opendisplay.models.capabilities import DeviceCapabilities
 from opendisplay.models.enums import ColorScheme
+from opendisplay.sec2.errors import Sec2RecordError
+from opendisplay.sec2.session import Sec2Session, seal_d2h
 
 _KEY = bytes(range(16))
+_DEVICE_TO_HOST_KEY = bytes(range(16, 32))
 _SERVER_NONCE = bytes(range(100, 116))
 _CLIENT_NONCE = bytes(range(200, 216))
 
@@ -43,6 +47,86 @@ def test_chunk_sizes_plain_ble(fake_transport) -> None:
 
 def test_chunk_sizes_large_frame_transport(fake_transport) -> None:
     assert SecureChannel(fake_transport(max_frame=4094)).direct_chunk_size() == 4092
+
+
+# ─── Response refusals ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["plaintext", "sec2"])
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [(b"\xff\x70\xfd", ClaimModeError), (b"\xff\x70\xfe", FrameTooLongError)],
+    ids=["claim-mode", "oversize"],
+)
+async def test_read_dispatcher_refusal(fake_transport, sealed: bool, reply: bytes, error: type[Exception]) -> None:
+    channel = _sec2_channel(fake_transport, reply) if sealed else SecureChannel(fake_transport([reply]))
+
+    with pytest.raises(error, match="0x0070"):
+        await channel.read(1.0)
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [(b"\xff\x43\xfe", FrameTooLongError), (b"\x00\x40\xfe", AuthenticationRequiredError)],
+    ids=["oversize-plaintext-opcode", "session-expired"],
+)
+async def test_read_plaintext_refusal_with_sec2_session(fake_transport, reply: bytes, error: type[Exception]) -> None:
+    channel = SecureChannel(fake_transport([reply]))
+    channel.session = Sec2Session(_KEY, _DEVICE_TO_HOST_KEY)
+
+    with pytest.raises(error):
+        await channel.read(1.0)
+
+
+@pytest.mark.parametrize("code", [0x00, 0xF1, 0xF2, 0xF3], ids=["engine-fault", "malformed", "replay", "integrity"])
+async def test_read_sealed_record_refusal(fake_transport, code: int) -> None:
+    channel = _sec2_channel(fake_transport, bytes([0xFF, 0x40, code]))
+
+    with pytest.raises(Sec2RecordError, match=f"0x0040.*0x{code:02x}"):
+        await channel.read(1.0)
+
+
+@pytest.mark.parametrize(
+    ("legacy_session", "sealed"),
+    [(False, False), (True, False), (True, True)],
+    ids=["plaintext", "legacy-plaintext", "legacy-opened"],
+)
+async def test_read_zero_code_nack_outside_sec2(fake_transport, legacy_session: bool, sealed: bool) -> None:
+    # Retired firmware sends this NACK in plaintext when it cannot encrypt a reply.
+    reply = b"\xff\x40\x00"
+    session = _session() if legacy_session else None
+    wire_reply = session.seal(reply) if session is not None and sealed else reply
+    channel = SecureChannel(fake_transport([wire_reply]))
+    channel.session = session
+
+    assert await channel.read(1.0) == reply
+
+
+async def test_read_sealed_config_read_nack_with_zero_error_byte(fake_transport) -> None:
+    # CONFIG_READ with no stored config has a four-byte application NACK.
+    reply = b"\xff\x40\x00\x00"
+    channel = _sec2_channel(fake_transport, reply)
+
+    assert await channel.read(1.0) == reply
+
+
+@pytest.mark.parametrize("legacy_session", [False, True], ids=["plaintext", "legacy"])
+async def test_read_non_ack_with_ff_suffix(fake_transport, legacy_session: bool) -> None:
+    # An unrecognized START NACK shape tests the boundary of the integrity marker.
+    reply = b"\xff\x70\xff"
+    channel = SecureChannel(fake_transport([reply]))
+    if legacy_session:
+        channel.session = _session()
+
+    assert await channel.read(1.0) == reply
+
+
+async def test_read_sealed_action_fire_ack_with_ff_data_byte(fake_transport) -> None:
+    # ACTION_FIRE echoes host_id, which can equal the legacy integrity marker.
+    reply = b"\x00\x4d\xff"
+    channel = _sec2_channel(fake_transport, reply)
+
+    assert await channel.read(1.0) == reply
 
 
 # ─── Legacy (2.x) session ────────────────────────────────────────────────────
@@ -158,6 +242,12 @@ async def test_manual_authenticate_uses_encrypted_chunk_size(fake_transport, mon
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
+
+
+def _sec2_channel(fake_transport, reply: bytes) -> SecureChannel:
+    channel = SecureChannel(fake_transport([seal_d2h(_DEVICE_TO_HOST_KEY, 1, reply)]))
+    channel.session = Sec2Session(_KEY, _DEVICE_TO_HOST_KEY)
+    return channel
 
 
 def _handshake_frames() -> list[bytes]:

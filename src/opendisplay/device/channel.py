@@ -46,9 +46,9 @@ from ..protocol.responses import (
     is_authenticate_challenge_frame,
     parse_authenticate_challenge,
     parse_authenticate_success,
-    unpack_command_code,
 )
 from ..sec2.errors import Sec2RecordError
+from ..sec2.session import Sec2Session
 from ..sec2.wire import Refusal
 from ..transport import Transport
 
@@ -62,6 +62,7 @@ TIMEOUT_AUTH = 5.0
 
 # Frames a session may discard while one answer is awaited.
 _MAX_DISCARDED_FRAMES = 8
+_SEC2_RECORD_REFUSALS = (Refusal.ENGINE_FAULT, Refusal.RECORD, Refusal.REPLAY, Refusal.INTEGRITY)
 
 
 class Session(Protocol):
@@ -313,34 +314,35 @@ class SecureChannel:
         """Read a response, decrypting it if an active session exists.
 
         Raises:
-            AuthenticationRequiredError: If device returns 0xFE (encryption required, no active session)
-            IntegrityCheckError: If device returns 0xFF (decrypt/integrity check failed, command not executed)
+            AuthenticationRequiredError: A plaintext reply reports that a session is required.
+            ClaimModeError: The device refused the command in claim mode.
+            FrameTooLongError: The device refused a frame over its limit.
+            IntegrityCheckError: A plaintext reply reports legacy decryption failure.
+            Sec2RecordError: A sealed SEC2 reply reports that the device rejected the command record.
         """
         raw, opened = await self._read_session_frame(timeout)
-        if opened:
+        if len(raw) != 3:
             return raw
-        # Three-byte refusals (opendisplay_protocol.h § 11.2(5), (12)), matched by exact length so a
-        # 4-byte [FF][cmd][err][00] NACK is never one: [00][cmd][FE] needs a session (2.x and 3.x),
-        # [FF][cmd][FD] is claim mode, [FF][cmd][FE] a frame over the display's limit.
-        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.CLAIM_MODE:
-            raise ClaimModeError(raw[1])
-        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.OVERSIZE:
-            raise FrameTooLongError(raw[1])
-        if len(raw) == 3 and raw[0] == 0x00 and raw[2] == 0xFE:
-            raise AuthenticationRequiredError(
-                "Device requires an encryption key — pass encryption_key=bytes.fromhex('...') to OpenDisplayDevice"
-            )
-        # Firmware returns [cmd_high, cmd_low, 0xFF] (3 bytes) when an encrypted
-        # command fails AES-GCM decryption / tag verification. The command was
-        # NOT executed, so it must not be treated as an ACK — the 2-byte echo
-        # otherwise matches the expected command code and passes validation.
-        # Distinct from the 2-byte {0xFF, 0xFF} compressed-failure frame and
-        # 4-byte NACK frames, which have different lengths.
-        if len(raw) == 3 and raw[2] == 0xFF:
-            raise IntegrityCheckError(
-                f"Device rejected command 0x{unpack_command_code(raw):04x}: "
-                "decryption/integrity check failed (command not executed) — likely a dropped or corrupted packet"
-            )
+        status, command, code = raw
+        if status == 0xFF:
+            # The dispatcher uses the same refusal bytes in plaintext and sealed replies (header § 10).
+            if code == Refusal.CLAIM_MODE:
+                raise ClaimModeError(command)
+            if code == Refusal.OVERSIZE:
+                raise FrameTooLongError(command)
+            if opened and isinstance(self.session, Sec2Session) and code in _SEC2_RECORD_REFUSALS:
+                raise Sec2RecordError(f"Device rejected sealed command 0x{command:04x}: record error 0x{code:02x}")
+        elif status == 0x00 and not opened:
+            # The session gate sends these ACK-shaped statuses in plaintext.
+            if code == 0xFE:
+                raise AuthenticationRequiredError(
+                    "Device requires an encryption key — pass encryption_key=bytes.fromhex('...') to OpenDisplayDevice"
+                )
+            if code == 0xFF:
+                raise IntegrityCheckError(
+                    f"Device rejected command 0x{command:04x}: "
+                    "decryption/integrity check failed (command not executed) — likely a dropped or corrupted packet"
+                )
         return raw
 
     async def _read_session_frame(self, timeout: float) -> tuple[bytes, bool]:

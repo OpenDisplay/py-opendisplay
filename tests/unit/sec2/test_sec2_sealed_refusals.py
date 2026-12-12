@@ -15,6 +15,7 @@ from refdevice import RefDevice
 
 import opendisplay
 from opendisplay.exceptions import (
+    ClaimModeError,
     ConfigKeyMismatchError,
     ConfigSecretNeedsClaimError,
     ConfigWriteBusyError,
@@ -49,6 +50,16 @@ async def test_a_sealed_config_write_refusal_raises_its_typed_error(err: int, er
     async with opendisplay.connect(transport=device, key_store=store) as dev:
         assert dev.security.sec2_session_open
         with pytest.raises(error):
+            await dev.legacy.write_config(CONFIG)
+
+
+async def test_a_sealed_claim_mode_refusal_raises_from_write_config() -> None:
+    device, store = _claimed()
+    device.refusals[WRITE_CONFIG] = b"\xff\x41\xfd"
+
+    async with opendisplay.connect(transport=device, key_store=store) as dev:
+        assert dev.security.sec2_session_open
+        with pytest.raises(ClaimModeError, match="0x0041"):
             await dev.legacy.write_config(CONFIG)
 
 
