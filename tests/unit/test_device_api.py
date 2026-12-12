@@ -17,11 +17,12 @@ from opendisplay.exceptions import (
     NoStoredConfigError,
     OpenDisplayTimeoutError,
 )
-from opendisplay.models.config import GlobalConfig
+from opendisplay.models.config import FlashConfig, GlobalConfig
 from opendisplay.models.enums import ICType
 from opendisplay.models.ident import FirmwareTarget
+from opendisplay.protocol.commands import build_write_config_command
 from opendisplay.protocol.config_parser import parse_config_response
-from opendisplay.protocol.config_serializer import serialize_config
+from opendisplay.protocol.config_serializer import calculate_config_crc, serialize_config
 
 BG22_CONFIG = parse_config_response(
     (Path(__file__).parent.parent / "fixtures" / "configs" / "bg22_alpha_drive_packets.bin").read_bytes()
@@ -55,6 +56,58 @@ def _config_reply(config: GlobalConfig) -> bytes:
 
 def _opcodes(written: list[bytes]) -> list[bytes]:
     return [frame[:2] for frame in written]
+
+
+def _blob_with_flash(config: GlobalConfig, flash_bodies: list[bytes]) -> bytes:
+    """Build expected wire bytes independently of the serializer's FlashConfig loop."""
+    body = serialize_config(config)[:-2] + b"".join(bytes([i, 0x2B]) + flash for i, flash in enumerate(flash_bodies))
+    return body + calculate_config_crc(body).to_bytes(2, "little")
+
+
+@pytest.mark.parametrize(
+    ("records", "expected_counts"),
+    [
+        ([(0, 1), (1, 0)], []),
+        ([(0, 1), (0, 1)], ["2 SD cards, but only one is supported"]),
+        ([(0, 1), (1, 1)], ["2 SD cards, but only one is supported"]),
+        ([(0, 0), (1, 0), (2, 0)], ["3 flash and SD card records (maximum 2)"]),
+        (
+            [(0, 1), (1, 1), (2, 0)],
+            ["3 flash and SD card records (maximum 2)", "2 SD cards, but only one is supported"],
+        ),
+        ([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], ["5 flash and SD card records (maximum 2)"]),
+    ],
+    ids=["nor-and-sd", "identical-sd", "two-sd", "three-nor", "both-limits", "five-nor"],
+)
+async def test_read_modify_write_warns_for_flash_counts_and_preserves_frames(
+    records: list[tuple[int, int]], expected_counts: list[str], fake_transport, caplog: pytest.LogCaptureFixture
+) -> None:
+    base = dataclasses.replace(
+        ESP32_CONFIG, flash_configs=[], data_extended=None, nfc_configs=[], findmy_config_raw=None, unparsed_tail=b""
+    )
+    flash_bodies = [
+        bytes([instance, kind, 0, int(kind == 0), 5 + instance, 6, 7, 0xFF, 0, 0, 0, 0, 8]) + bytes(19)
+        for instance, kind in records
+    ]
+    stored = _blob_with_flash(base, flash_bodies)
+    reply = READ_CONFIG + b"\x00\x00" + len(stored).to_bytes(2, "little") + stored
+    displays = [dataclasses.replace(base.displays[0], rotation=1)]
+    expected = _blob_with_flash(dataclasses.replace(base, displays=displays), flash_bodies[:4])
+    first, chunks = build_write_config_command(expected)
+    frames = [first, *chunks]
+    fake = fake_transport([reply, *_opcodes(frames)])
+
+    async with OpenDisplayDevice(transport=fake) as dev:
+        config = dev.config
+        assert config is not None
+        assert config.flash_configs == [FlashConfig.from_bytes(body) for body in flash_bodies]
+        assert not caplog.messages
+        await dev.write_config(dataclasses.replace(config, displays=displays))
+
+    assert fake.written == [READ_CONFIG, *frames]
+    assert len(caplog.messages) == len(expected_counts)
+    for message, count in zip(caplog.messages, expected_counts, strict=True):
+        assert count in message
 
 
 async def test_connect_to_a_2x_device_reads_version_and_config_but_not_identity(fake_transport) -> None:

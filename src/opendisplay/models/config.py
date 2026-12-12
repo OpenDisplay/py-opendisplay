@@ -1202,14 +1202,14 @@ class NfcConfig:
 
 @dataclass
 class FlashConfig:
-    """External flash configuration (TLV packet type 0x2b, repeatable max 4).
+    """External storage configuration (TLV packet type 0x2b).
 
-    Enables flash deep-sleep pin sequencing using SPI-like pins; ignored when disabled.
+    Writers should emit at most two records total, including at most one SD-card record.
 
     Size: 32 bytes (packed struct from firmware)
     """
 
-    instance_number: int  # uint8 (0-3)
+    instance_number: int  # uint8 (0-based flash-block index)
     flash_ic_type: int  # uint8
     bus_instance: int  # uint8 (reserved for future bus binding)
     flags: int  # uint8 bitfield (bit 0 = enabled)
@@ -1423,7 +1423,7 @@ class GlobalConfig:
     manufacturer: ManufacturerData
     power: PowerOption
 
-    # Optional repeatable packets (max 4 each)
+    # Optional repeatable packets (max 4 each; NFC and flash max 2)
     displays: list[DisplayConfig] = field(default_factory=list)
     leds: list[LedConfig] = field(default_factory=list)
     sensors: list[SensorData] = field(default_factory=list)
@@ -1434,7 +1434,7 @@ class GlobalConfig:
     touch_controllers: list[TouchController] = field(default_factory=list)
     buzzers: list[PassiveBuzzer] = field(default_factory=list)
     nfc_configs: list[NfcConfig] = field(default_factory=list)
-    flash_configs: list[FlashConfig] = field(default_factory=list)
+    flash_configs: list[FlashConfig] = field(default_factory=list)  # Write at most two, including at most one SD
     data_extended: DataExtended | None = None
 
     # The FindMy packet (legacy type 0x2D), which this library does not model: the whole

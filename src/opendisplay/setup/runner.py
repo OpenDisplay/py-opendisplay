@@ -27,6 +27,7 @@ from epaper_dithering import DitherMode
 from PIL import Image, ImageDraw
 
 from .. import redraw
+from ..device.config_write import warn_flash_config_counts
 from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
 from ..firmware import smp
@@ -517,6 +518,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         except ValueError as err:
             _LOGGER.warning("The config is not installed with the firmware (%s); it is written afterwards", err)
             return packages, False
+        warn_flash_config_counts(config)
         return [*packages[:-1], last], True
 
     async def _image(self, name: str) -> bytes:
