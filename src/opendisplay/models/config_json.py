@@ -5,6 +5,7 @@ Compatible with the Open Display Config Builder web tool format.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
@@ -27,6 +28,8 @@ from .config import (
     WifiConfig,
 )
 from .panel_drive import LENGTH_PREFIXED_MIN_TYPE, LengthPrefixedPacket
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _renamed(fields: dict[str, Any], name: str, old_name: str, default: str = "0") -> Any:
@@ -69,6 +72,50 @@ def _parse_hex_bytes(value: str | int, size: int) -> bytes:
         text = "0" + text
     raw = bytes.fromhex(text) if text else b""
     return raw[:size].ljust(size, b"\x00")
+
+
+def _system_config_from_json(fields: dict[str, Any]) -> SystemConfig:
+    """Read named hold fields or the Config Builder's original 15-byte blob."""
+    blob = _parse_hex_bytes(fields.get("reserved", "0x0"), 15)
+    raw_pins = fields.get("sleep_hold_pins", list(blob[:8]))
+    if not isinstance(raw_pins, list):
+        raise ValueError("sleep_hold_pins must be a list of GPIO slots")
+    system = SystemConfig(
+        ic_type=_parse_int(fields.get("ic_type", "0")),
+        communication_modes=_parse_int(fields.get("communication_modes", "0")),
+        device_flags=_parse_int(fields.get("device_flags", "0")),
+        pwr_pin=_parse_int(fields.get("pwr_pin", "0xff")),
+        reserved=blob[9:],
+        pwr_pin_2=_parse_int(fields.get("pwr_pin_2", "0xff")),
+        pwr_pin_3=_parse_int(fields.get("pwr_pin_3", "0xff")),
+        sleep_hold_pins=tuple(_parse_int(pin) for pin in raw_pins),
+        sleep_hold_high=_parse_int(fields.get("sleep_hold_high", blob[8])),
+    )
+    packed = system.pack_hold_and_reserved()
+    if any(blob) and packed[:9] != blob[:9]:
+        _LOGGER.warning("Ignoring hold bytes from system_config reserved blob in favor of named sleep hold fields")
+    return system
+
+
+def _system_config_to_json(system: SystemConfig) -> dict[str, Any]:
+    """Export system fields and include the Config Builder blob when populated."""
+    fields: dict[str, Any] = {
+        "ic_type": str(system.ic_type),
+        "communication_modes": f"0x{system.communication_modes:x}",
+        "device_flags": f"0x{system.device_flags:x}",
+        "pwr_pin": f"0x{system.pwr_pin:02x}",
+        "pwr_pin_2": f"0x{system.pwr_pin_2:02x}",
+        "pwr_pin_3": f"0x{system.pwr_pin_3:02x}",
+        "reserved": "0x0",
+    }
+    blob = system.pack_hold_and_reserved()
+    if any(blob):
+        pins = blob[:8] if len(system.reserved) > 6 else system.sleep_hold_pins
+        fields["sleep_hold_pins"] = list(pins)
+        fields["sleep_hold_high"] = blob[8]
+        # The Config Builder serializes the 15-byte field as unprefixed hex.
+        fields["reserved"] = blob.hex()
+    return fields
 
 
 _LAYOUT_FIELDS: tuple[str, ...] = (
@@ -171,20 +218,11 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
     packets = []
 
     # System config (packet type 0x01 = 1)
-    sys = config.system
     packets.append(
         {
             "id": "1",  # Decimal string
             "name": "system_config",
-            "fields": {
-                "ic_type": str(sys.ic_type),
-                "communication_modes": f"0x{sys.communication_modes:x}",
-                "device_flags": f"0x{sys.device_flags:x}",
-                "pwr_pin": f"0x{sys.pwr_pin:02x}",
-                "pwr_pin_2": f"0x{sys.pwr_pin_2:02x}",
-                "pwr_pin_3": f"0x{sys.pwr_pin_3:02x}",
-                "reserved": "0x0",
-            },
+            "fields": _system_config_to_json(config.system),
         }
     )
 
@@ -589,15 +627,7 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
         fields = packet.get("fields", {})
 
         if packet_id == 1:  # 0x01 = system_config
-            system = SystemConfig(
-                ic_type=_parse_int(fields.get("ic_type", "0")),
-                communication_modes=_parse_int(fields.get("communication_modes", "0")),
-                device_flags=_parse_int(fields.get("device_flags", "0")),
-                pwr_pin=_parse_int(fields.get("pwr_pin", "0xff")),
-                reserved=bytes(15),  # Fixed size
-                pwr_pin_2=_parse_int(fields.get("pwr_pin_2", "0xff")),
-                pwr_pin_3=_parse_int(fields.get("pwr_pin_3", "0xff")),
-            )
+            system = _system_config_from_json(fields)
 
         elif packet_id == 2:  # 0x02 = manufacturer_data
             manufacturer = ManufacturerData(

@@ -337,23 +337,10 @@ def _get_packet_size(packet_type: int) -> int | None:
 
 def _parse_system_config(data: bytes) -> SystemConfig:
     """Parse SystemConfig packet (0x01, 22 bytes)."""
-    if len(data) < 22:
+    if len(data) < SystemConfig.SIZE:
         raise ConfigParseError(f"SystemConfig too short: {len(data)} bytes (need 22)")
 
-    ic_type, comm_modes, dev_flags, pwr_pin = struct.unpack_from("<HBBB", data, 0)
-    reserved = data[5:20]
-    pwr_pin_2 = data[20]
-    pwr_pin_3 = data[21]
-
-    return SystemConfig(
-        ic_type=ic_type,
-        communication_modes=comm_modes,
-        device_flags=dev_flags,
-        pwr_pin=pwr_pin,
-        reserved=reserved,
-        pwr_pin_2=pwr_pin_2,
-        pwr_pin_3=pwr_pin_3,
-    )
+    return SystemConfig.from_bytes(data)
 
 
 def _parse_manufacturer_data(data: bytes) -> ManufacturerData:

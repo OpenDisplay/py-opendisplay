@@ -139,6 +139,12 @@ async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
 `import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
 JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
 
+`config.system.sleep_hold_pins` holds up to eight GPIO slots in wire order. Device reads return all eight slots,
+and writes zero-pad shorter tuples. Both `0` and `0xff` mark unused slots. Bit `i` of `config.system.sleep_hold_high`
+selects high when set and low when clear. The firmware ignores mask bits for unused slots, and the library preserves them.
+JSON includes both named fields and the Config Builder's 15-byte `reserved` hex blob when any of those bytes is nonzero.
+An all-zero blob exports as `"reserved": "0x0"`. On import, named fields override conflicting hold bytes and log a warning.
+
 The CLI equivalent is `opendisplay export-config` / `opendisplay write-config` (see [cli.md](cli.md));
 `export-config` keeps config packets this library does not recognise in an `unparsed_tail` field, so writing the file back restores them.
 

@@ -85,9 +85,11 @@ class SystemConfig:
     communication_modes: int  # uint8 bitfield
     device_flags: int  # uint8 bitfield
     pwr_pin: int  # uint8 (0xFF = none)
-    reserved: bytes = b""  # 15 bytes; empty = all zero
+    reserved: bytes = b""  # Bytes 14–19. Legacy 15-byte blobs split into pins, mask and tail with default hold fields.
     pwr_pin_2: int = 0xFF  # uint8 (0xFF = firmware default)
     pwr_pin_3: int = 0xFF  # uint8 (0xFF = firmware default)
+    sleep_hold_pins: tuple[int, ...] = ()  # Wire order. 0/0xFF unused. Reads yield 8 slots, short tuples pad on write.
+    sleep_hold_high: int = 0  # bit i selects high for slot i, clear selects low. Unused slots ignore their bits.
 
     @property
     def has_pwr_pin(self) -> bool:
@@ -154,10 +156,24 @@ class SystemConfig:
             communication_modes=data[2],
             device_flags=data[3],
             pwr_pin=data[4],
-            reserved=data[5:20],
+            reserved=data[14:20],
             pwr_pin_2=data[20],
             pwr_pin_3=data[21],
+            sleep_hold_pins=tuple(data[5:13]),
+            sleep_hold_high=data[13],
         )
+
+    def pack_hold_and_reserved(self) -> bytes:
+        """Pack the hold slots, mask and reserved tail into wire bytes 5–19."""
+        if len(self.reserved) > 6:
+            if self.sleep_hold_pins or self.sleep_hold_high != 0:
+                raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
+            return self.reserved[:15].ljust(15, b"\x00")
+        if len(self.sleep_hold_pins) > 8:
+            raise ValueError("sleep_hold_pins accepts at most 8 slots")
+        if not 0 <= (mask := self.sleep_hold_high) <= 0xFF:
+            raise ValueError("sleep_hold_high must be a uint8 mask")
+        return bytes(self.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask]) + self.reserved.ljust(6, b"\x00")
 
 
 @dataclass
