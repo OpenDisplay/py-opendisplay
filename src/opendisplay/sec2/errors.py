@@ -71,7 +71,7 @@ class Sec2MutualAuthError(Sec2Error):
 
 
 class Sec2RecordError(Sec2Error):
-    """A sealed frame from the device was refused (counter or integrity, § 9.5); it was discarded."""
+    """The device rejected a command record, or the client discarded an invalid device record (§ 9.5)."""
 
 
 class Sec2SessionLostError(Sec2Error):
