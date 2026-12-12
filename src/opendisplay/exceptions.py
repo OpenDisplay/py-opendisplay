@@ -223,6 +223,20 @@ class SlotStoreStartError(ProtocolError):
     """An armed START could not open its slot or spent an invalidated arm."""
 
 
+class DriveModeUnavailableError(InvalidResponseError):
+    """The requested mode index is absent from the device's active drive set (START code 0x03).
+
+    The stored config may have changed since the host read it.
+    """
+
+    def __init__(self, mode: str | int) -> None:
+        self.mode = mode
+        super().__init__(
+            f"The device has no drive mode '{mode}' for the fitted panel (0x03); "
+            "the stored config may have changed since it was read."
+        )
+
+
 class DriveModeSubstitutedError(ProtocolError):
     """The device runs another drive mode than the one asked for, so the encoded frames do not fit.
 

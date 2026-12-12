@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import struct
+import zlib
+from dataclasses import replace
 
 import pytest
 from PIL import Image
@@ -26,7 +28,9 @@ from opendisplay.exceptions import BLETimeoutError, RefreshTimeoutError
 from opendisplay.models.capabilities import DeviceCapabilities
 from opendisplay.models.config import DisplayConfig, GlobalConfig, ManufacturerData, PowerOption, SystemConfig
 from opendisplay.models.enums import ColorScheme, PartialUpdateSupport, RefreshMode
+from opendisplay.models.panel_drive import LengthPrefixedPacket
 from opendisplay.partial import ERR_ETAG_MISMATCH, PARTIAL_FLAG_COMPRESSED, PartialState
+from opendisplay.protocol import serialize_config
 
 
 def _config(
@@ -661,6 +665,137 @@ def test_pipe_partial_nack_06_negative_cache_skips_0x76(monkeypatch):
     assert full_uploads == 1
     assert all(w[:2] != b"\x00\x76" for w in conn.written)
     assert device._uploader.pipe_partial_supported is False  # 0x06 caches negative
+
+
+_DIRECT_FULL_ACKS = (b"\x00\x70", b"\x00\x71", b"\x00\x72", REFRESH_COMPLETE)
+_DIRECT_PARTIAL_ACKS = (b"\x00\x76", b"\x00\x72", REFRESH_COMPLETE)
+_PARTIAL_UNSUPPORTED = b"\xff\x76\x07\x00"
+_CHANGED_FRAME = b"\x00" * 7 + b"\x04" + b"\x00" * 8
+
+
+@pytest.mark.parametrize("pipe", [False, True])
+async def test_partial_mode_refusal_falls_back_and_is_cached_until_reconnect(pipe, caplog):
+    # Compressed full PIPE commits an etag so the second update could try partial again.
+    device = _device(_config(transmission_modes=0x11 if pipe else 0))
+    frames = [(_CHANGED_FRAME, _image(changed=True)), (b"\x00" * 16, _image())]
+    refusal = start_nack(0x06) if pipe else _PARTIAL_UNSUPPORTED
+    full_replies = (start_ack(), data_ack({0}), END_ACK, REFRESH_COMPLETE) if pipe else _DIRECT_FULL_ACKS
+    conn = ScriptedConn([refusal, *full_replies, *full_replies])
+    device._attach(conn)
+    state = PartialState(etag=1, last_image=_image().tobytes(), width=16, height=8, bytes_per_pixel=1)
+
+    with caplog.at_level("INFO", logger="opendisplay.device.upload"):
+        for i, (frame, image) in enumerate(frames):
+            await device.upload_prepared_image((frame, None, image), refresh_mode=RefreshMode.PARTIAL, state=state)
+            start, data, end = conn.written[1 + 3 * i :]
+            assert start[:2] == (b"\x00\x80" if pipe else b"\x00\x70")
+            if pipe:
+                assert data[:3] == b"\x00\x81\x00"
+                assert zlib.decompress(data[3:]) == frame
+            else:
+                assert data == b"\x00\x71" + frame
+            assert end[:3] == (b"\x00\x82\x00" if pipe else b"\x00\x72\x00")
+            assert state.etag == int.from_bytes(end[3:7], "big") != 0
+            assert state.last_image == image.tobytes()
+
+    assert conn.written[0][:2] == (b"\x00\x80" if pipe else b"\x00\x76")
+    if pipe:
+        assert conn.written[0][3] == 0x02
+        assert all(conn.written[i][3] == 0x01 for i in (1, 4))
+    assert "falling back to full" in caplog.text
+
+    device._on_disconnect()
+    partial_replies = (
+        (start_ack(flags=0x03), data_ack({0}), END_ACK, REFRESH_COMPLETE) if pipe else _DIRECT_PARTIAL_ACKS
+    )
+    reconnected = ScriptedConn(list(partial_replies))
+    device._attach(reconnected)
+    frame, image = frames[0]
+    await device.upload_prepared_image((frame, None, image), state=state)
+    if pipe:
+        assert reconnected.written[0][3] == 0x02
+    else:
+        assert reconnected.written[0][:2] == b"\x00\x76"
+    assert state.last_image == image.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "mode_fields", "retry_partial"),
+    [
+        pytest.param(b"\xff\x76\x03\x00", None, True, id="rectangle"),
+        pytest.param(b"\xff\x76\x01\x00", None, True, id="etag"),
+        pytest.param(_PARTIAL_UNSUPPORTED, (0, 15, 30, 2), True, id="required-window"),
+        pytest.param(_PARTIAL_UNSUPPORTED, (0, 15, 30, 0), False, id="advisory-window"),
+        pytest.param(_PARTIAL_UNSUPPORTED, (0, 0, 0, 2), False, id="unbounded-window"),
+        pytest.param(_PARTIAL_UNSUPPORTED, (1, 15, 30, 2), False, id="other-display-window"),
+    ],
+)
+async def test_partial_start_refusal_cache(refusal, mode_fields, retry_partial):
+    config = _config()
+    if mode_fields is not None:
+        instance, temp_min, temp_max, policy = mode_fields
+        if instance != 0:
+            config.displays.append(replace(config.displays[0], instance_number=instance))
+        mode = struct.pack("<BB12sBBbbB8s8sH", instance, 1, b"partial", 0, 1, temp_min, temp_max, policy, b"", b"", 0)
+        config.length_prefixed_packets.append(LengthPrefixedPacket(0, 0xAE, mode))
+    device = _device(config)
+    next_replies = _DIRECT_PARTIAL_ACKS if retry_partial else _DIRECT_FULL_ACKS
+    conn = ScriptedConn([refusal, *_DIRECT_FULL_ACKS, *next_replies])
+    device._attach(conn)
+    state = PartialState(etag=1, last_image=_image().tobytes(), width=16, height=8, bytes_per_pixel=1)
+
+    await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+    await device.upload_prepared_image((b"\x00" * 16, None, _image()), state=state)
+
+    expected = [0x76, 0x72] if retry_partial else [0x70, 0x71, 0x72]
+    assert [frame[1] for frame in conn.written] == [0x76, 0x70, 0x71, 0x72, *expected]
+
+
+@pytest.fixture
+async def remembered_partial_refusal() -> tuple[OpenDisplayDevice, ScriptedConn, PartialState]:
+    device = _device()
+    conn = ScriptedConn([_PARTIAL_UNSUPPORTED, *_DIRECT_FULL_ACKS])
+    device._attach(conn)
+    state = PartialState(etag=1, last_image=_image().tobytes(), width=16, height=8, bytes_per_pixel=1)
+    await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+    assert state.etag and state.last_image == _image(changed=True).tobytes()
+    return device, conn, state
+
+
+async def test_cached_partial_refusal_invalidates_state_when_full_refresh_fails(remembered_partial_refusal):
+    device, conn, state = remembered_partial_refusal
+    conn._responses.extend([*_DIRECT_FULL_ACKS[:-1], REFRESH_TIMEOUT])
+    conn.written.clear()
+
+    with pytest.raises(RefreshTimeoutError):
+        await device.upload_prepared_image((b"\x00" * 16, None, _image()), state=state)
+
+    assert [frame[1] for frame in conn.written] == [0x70, 0x71, 0x72]
+    assert state.etag == 0
+    assert state.last_image is None
+
+
+@pytest.mark.parametrize("action", ["read config", "write config", "disconnect"])
+async def test_cached_partial_refusal_expires_on_config_change_or_disconnect(remembered_partial_refusal, action):
+    device, conn, state = remembered_partial_refusal
+    config = device.config
+    assert config is not None
+    if action == "read config":
+        blob = serialize_config(config)
+        conn._responses.append(b"\x00\x40\x00\x00" + len(blob).to_bytes(2, "little") + blob)
+        assert await device.interrogate() is not config
+    elif action == "write config":
+        conn._responses.append(b"\x00\x41")
+        await device.write_config(config)
+    else:
+        device._on_disconnect()  # Keep the uploader to exercise its reset.
+    conn._responses.extend(_DIRECT_PARTIAL_ACKS)
+    conn.written.clear()
+
+    await device.upload_prepared_image((b"\x00" * 16, None, _image()), state=state)
+
+    assert [frame[1] for frame in conn.written] == [0x76, 0x72]
+    assert state.last_image == _image().tobytes()
 
 
 def test_pipe_partial_compressed_02_retry_then_0x76():

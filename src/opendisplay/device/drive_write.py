@@ -15,7 +15,12 @@ from typing import Final, NamedTuple
 
 from ..encoding.layout import SCHEME_BITS, SCHEME_PLANES
 from ..encoding.rect import Rect, changed_rect, crop_rect, paste_rect
-from ..exceptions import DriveModeSubstitutedError, DriveModeTemperatureError, InvalidResponseError
+from ..exceptions import (
+    DriveModeSubstitutedError,
+    DriveModeTemperatureError,
+    DriveModeUnavailableError,
+    InvalidResponseError,
+)
 from ..models.config import DisplayConfig
 from ..models.enums import RefreshMode
 from ..models.panel_drive import (
@@ -222,6 +227,8 @@ async def drive_write(  # pylint: disable=too-many-arguments
         DriveModeSubstitutedError: The device runs another mode; nothing was sent after START.
             Also when a compressed START is refused for its size outside the mode's substitute
             window: a second START without the size asks which mode the device runs.
+        DriveModeUnavailableError: The requested mode index is absent from the device's active
+            drive set. The stored config may have changed since it was read.
         DriveModeTemperatureError, DriveSequenceUnsupportedError, PanelBusyError,
         NeedsMigrationError: The device refused the START.
         InvalidResponseError: Another refusal, or the device expects another pass count.
@@ -272,6 +279,8 @@ async def drive_write(  # pylint: disable=too-many-arguments
         actual, passes, temp_c = parse_drive_write_start(answer)
     except DriveModeTemperatureError as err:
         raise DriveModeTemperatureError(mode.name, mode.temp_min_c, mode.temp_max_c) from err
+    except DriveModeUnavailableError as err:
+        raise DriveModeUnavailableError(mode.name) from err
     if actual != mode.mode_index:
         raise DriveModeSubstitutedError(mode.name, actual, temp_c)
     if passes != mode.passes:

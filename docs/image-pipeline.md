@@ -203,6 +203,11 @@ automatically (unsupported panel, etag mismatch after another client wrote the
 screen, firmware NACK, no previous frame). `state` is mutated in place; persist
 it across processes with `state.to_bytes()` / `PartialState.from_bytes()`.
 
+If the fitted panel refuses partial updates as unsupported, the library logs
+the fallback and skips partial STARTs for that connection. If the config
+declares a temperature restriction on partial updates, a later upload can
+try partial again.
+
 Practical notes:
 
 - Blacks rendered by the partial waveform are slightly lighter than a full
