@@ -5,6 +5,7 @@ Compatible with the Open Display Config Builder web tool format.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
@@ -27,6 +28,8 @@ from .config import (
     WifiConfig,
 )
 from .panel_drive import LENGTH_PREFIXED_MIN_TYPE, LengthPrefixedPacket
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _renamed(fields: dict[str, Any], name: str, old_name: str, default: str = "0") -> Any:
@@ -103,6 +106,32 @@ def _display_layout_fields(fields: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {name: _parse_int(fields.get(name, "0")) for name in _LAYOUT_FIELDS}
     out["reserved"] = _parse_hex_bytes(fields.get("reserved", "0x0"), 4)
     return out
+
+
+def _flash_tail_to_json(flash: FlashConfig) -> dict[str, str]:
+    """Export wire offsets 15–31 in the Config Builder's opaque field."""
+    tail = flash.reserved[3:20]
+    # The Config Builder reads bare hex in wire order. Keep the slot for the detect pin,
+    # even when we also name that byte, and retain the legacy spelling for all zeros.
+    fields = {"reserved": tail.ljust(17, b"\x00").hex() if any(tail) else "0x0"}
+    if flash.card_detect_pin:
+        fields["card_detect_pin"] = f"0x{flash.card_detect_pin:02x}"
+    return fields
+
+
+def _flash_tail_from_json(fields: dict[str, Any]) -> bytes:
+    """Decode wire offsets 12–31 from the Config Builder blob and named pins."""
+    spi_pins = bytes(_parse_int(fields.get(name, "0")) & 0xFF for name in ("miso_pin", "wp_pin", "hold_pin"))
+    reserved = "".join(str(fields.get("reserved", "0x0")).split())
+    blob = _parse_hex_bytes(reserved, 17)
+    if "card_detect_pin" not in fields:
+        return spi_pins + blob
+    detect = _parse_int(fields["card_detect_pin"]) & 0xFF
+    if reserved.lower() != "0x0" and detect != blob[0]:
+        _LOGGER.warning(
+            "Ignoring card detect byte from flash_config reserved blob in favor of named card_detect_pin field"
+        )
+    return spi_pins + bytes([detect]) + blob[1:]
 
 
 def _parse_unparsed_tail(value: object) -> bytes:
@@ -478,6 +507,7 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
 
     # Flash configs (packet type 0x2b = 43)
     for flash in config.flash_configs:
+        miso_pin, wp_pin, hold_pin = flash.reserved[:3].ljust(3, b"\x00")
         packets.append(
             {
                 "id": "43",
@@ -495,11 +525,10 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
                     "power_on_delay_ms": f"0x{flash.power_on_delay_ms:x}",
                     "power_off_delay_ms": f"0x{flash.power_off_delay_ms:x}",
                     "mode": f"0x{flash.mode:x}",
-                    # model: reserved[0..2]
-                    "miso_pin": f"0x{flash.reserved[0]:02x}",
-                    "wp_pin": f"0x{flash.reserved[1]:02x}",
-                    "hold_pin": f"0x{flash.reserved[2]:02x}",
-                    "reserved": "0x0",
+                    "miso_pin": f"0x{miso_pin:02x}",
+                    "wp_pin": f"0x{wp_pin:02x}",
+                    "hold_pin": f"0x{hold_pin:02x}",
+                    **_flash_tail_to_json(flash),
                 },
             }
         )
@@ -822,11 +851,7 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
                     power_on_delay_ms=_parse_int(fields.get("power_on_delay_ms", "0")),
                     power_off_delay_ms=_parse_int(fields.get("power_off_delay_ms", "0")),
                     mode=_parse_int(fields.get("mode", "0")),
-                    # miso_pin / wp_pin / hold_pin are reserved[0..2] in the model
-                    reserved=bytes(
-                        _parse_int(fields.get(name, "0")) & 0xFF for name in ("miso_pin", "wp_pin", "hold_pin")
-                    )
-                    + bytes(17),
+                    reserved=_flash_tail_from_json(fields),
                 )
             )
 

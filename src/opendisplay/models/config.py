@@ -1205,9 +1205,20 @@ class FlashConfig:
     power_on_delay_ms: int  # uint8 (reserved in current firmware)
     power_off_delay_ms: int  # uint8 (reserved in current firmware)
     mode: int  # uint8 (reserved for future)
-    reserved: bytes = b""  # 20 bytes; empty = all zero
+    reserved: bytes = b""  # Wire bytes 12-31, including the pin bytes at 12-15; empty = all zero
 
     SIZE: ClassVar[int] = 32
+
+    @property
+    def card_detect_pin(self) -> int:
+        """SD card-detect pin at byte 15 (0 or 0xFF if unwired)."""
+        return self.reserved[3] if len(self.reserved) > 3 else 0
+
+    @card_detect_pin.setter
+    def card_detect_pin(self, pin: int) -> None:
+        if isinstance(pin, bool) or not isinstance(pin, int) or not 0 <= pin <= 255:
+            raise ValueError("card_detect_pin must be an integer from 0 to 255")
+        self.reserved = self.reserved[:3].ljust(3, b"\x00") + bytes([pin]) + self.reserved[4:]
 
     @property
     def enabled(self) -> bool:
