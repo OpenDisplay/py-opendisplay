@@ -92,7 +92,9 @@ def serialize_system_config(config: SystemConfig) -> bytes:
     - communication_modes: uint8
     - device_flags: uint8
     - pwr_pin: uint8
-    - reserved: 15 bytes
+    - sleep_hold_pins: 8 bytes
+    - sleep_hold_high: uint8
+    - reserved: 6 bytes
     - pwr_pin_2: uint8
     - pwr_pin_3: uint8
 
@@ -110,8 +112,7 @@ def serialize_system_config(config: SystemConfig) -> bytes:
         config.pwr_pin,
     )
 
-    reserved = config.reserved if config.reserved else b"\x00" * 15
-    data += reserved[:15].ljust(15, b"\x00")
+    data += config.pack_hold_and_reserved()
     data += bytes([config.pwr_pin_2 & 0xFF, config.pwr_pin_3 & 0xFF])
     return data
 
