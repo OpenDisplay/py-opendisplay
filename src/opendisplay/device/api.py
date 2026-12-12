@@ -440,6 +440,7 @@ class DisplayView:
 
             stream = await asyncio.to_thread(zipped) if compressed else None
             async with legacy._transaction():  # pylint: disable=protected-access
+                await legacy._confirm_panel_upload_disarmed()  # pylint: disable=protected-access
                 return await drive_write(
                     uploader,
                     legacy._channel,  # pylint: disable=protected-access

@@ -235,6 +235,29 @@ async def test_a_single_pass_named_mode_sends_the_normal_frame(fake_transport) -
     assert b"".join(frame[2:] for frame in fake.written[1:-1]) == frames
 
 
+async def test_named_drive_write_disarms_pending_preload(fake_transport) -> None:
+    dev, fake = await _connected(fake_transport)
+    try:
+        info = bytes.fromhex("00 47 01 08 00 10 00 00 00 10 02 00")
+        fake._responses.extend([info, b"\x00\x4a\x03", info, b"\x00\x4a"])  # noqa: SLF001
+        await dev.legacy.flash_preload(3)
+
+        image = Image.new("RGB", (184, 360), "white")
+        mode = next(mode for mode in ALPHA.display_modes if mode.name == "full")
+        frames, _ = prepare_multipass(image, ALPHA, mode)
+        _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(frames))
+        await dev.display.show(image, mode="full", compress=False)
+    finally:
+        await dev.__aexit__(None, None, None)
+    assert fake.written[:5] == [
+        b"\x00\x47",
+        b"\x00\x4a\x03",
+        b"\x00\x47",
+        b"\x00\x4a\xff",
+        bytes.fromhex("00850000000000"),
+    ]
+
+
 async def test_show_without_a_mode_is_todays_upload(fake_transport, monkeypatch) -> None:
     dev, fake = await _connected(fake_transport)
     calls: list[tuple] = []

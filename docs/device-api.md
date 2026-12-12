@@ -181,6 +181,62 @@ cycles) or a reflash; the write warns about it. Firmware 2.x does not know byte 
 JSON exports carry `firmware_flags`; JSON from the Config Builder, which has no such field, reads it
 as 0.
 
+## Image slots
+
+On firmware with an image store, use `OpenDisplayDevice` (or `dev.legacy` from
+`opendisplay.connect()`) to store a full image and queue it for display later.
+
+```python
+info = await device.flash_info()
+if info.mounted:
+    await device.store_image(0, image)
+    slots = await device.flash_list()
+    await device.flash_display(0)
+    await device.flash_erase(0)
+```
+
+`flash_info()` reports an unavailable store as `mounted=False` when the firmware
+implements the commands. Unsupported firmware raises `SlotStoreNotSupportedError`.
+`backend` is `None` for raw flash and `1` for SD. `flash_list()` reads every page and
+returns slots in index order. Only `FlashSlotState.VALID` has a CRC-32 digest. A
+full page needs a BLE ATT MTU of at least 198 bytes in plaintext or 215 with SEC2.
+
+`store_image()` accepts the same encoding and dithering options as `upload_image()`
+and returns the processed image after the device confirms the slot commit. The
+panel keeps showing its previous image until a display command or device action
+changes it. `flash_display()` returns once the device queues the refresh.
+`flash_erase()` without an index erases every slot.
+In an encrypted session on released firmware through 3.4.0, a refused erase or
+display of slot 0 surfaces as `Sec2RecordError` because index 0 is
+indistinguishable from SEC2 record error code `0x00`.
+
+A failed or uncertain store needs a fresh arm before retrying. Call
+`store_image()` again to arm and send the frame in one operation. Use
+`flash_list()` to check the slot if commit was uncertain. A committed config
+write invalidates a pending arm on current firmware.
+
+`flash_preload(slot)` arms the next low-level full-frame START on the same
+connection. It is intended for callers managing their own frames with
+`send_raw()`. To store with the library's image uploader, call `store_image()`.
+Calling `upload_image()` after `flash_preload(slot)` attempts to disarm before
+sending any panel upload. `flash_preload(None)` explicitly requests and
+confirms disarm.
+
+A valid START ACK during `store_image()` confirms that the device took the arm.
+The next panel upload on the same connection can skip disarm, including on
+store-capable firmware before protocol 2.10. If the arm may still be pending,
+panel uploads require a disarm ACK. Firmware before protocol 2.10 can refuse
+disarm. If `SlotStoreNotSupportedError` reports "arm clearance is unconfirmed",
+disconnect and reconnect before the next panel upload on current firmware,
+where the arm is scoped to the connection. On BG22 firmware through 3.4.0, an arm set
+while a failed PIPE transfer is still in its fatal state can survive a disconnect.
+
+On pre-2.10 nordic-zephyr firmware, an arm sent but never spent can survive a
+reconnect. The host cannot detect it on the new connection, and the next full
+upload can be stored in the armed slot instead of being shown. The protocol
+does not define a safe host abort command to clear an idle legacy arm.
+A malformed INFO reply raises `InvalidResponseError`.
+
 ## Power: reboot, power-off, deep sleep
 
 ```python
