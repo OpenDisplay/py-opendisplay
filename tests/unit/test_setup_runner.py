@@ -19,7 +19,7 @@ import pytest
 from test_profile import _config, _display
 
 from opendisplay.firmware.releases import ReleaseManifest
-from opendisplay.models.config import GlobalConfig, SecurityConfig
+from opendisplay.models.config import FlashConfig, GlobalConfig, SecurityConfig
 from opendisplay.models.enums import ColorScheme, ICType
 from opendisplay.models.ident import FirmwareTarget
 from opendisplay.sec2.errors import Sec2CodeMismatchError
@@ -997,6 +997,46 @@ async def test_the_backup_rides_in_the_usb_install_and_the_display_starts_config
     # Configured and out of claim mode by the install itself: nothing left to write or leave.
     assert "config_write" not in world.calls and "use_without_key" not in world.calls
     assert isinstance(req, rq.NeedConfirmation) and req.reason == "panel_ok"  # the run still checks it
+
+
+async def test_the_usb_install_warns_once_when_embedding_excess_flash_records(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _nrf52840_world()
+    assert world.config is not None
+    records = [FlashConfig.from_bytes(bytes([i, 0, 0, 1, 5, 6, 7, 0xFF]) + bytes(24)) for i in range(3)]
+    world.config.flash_configs = records
+    installed = _script_firmware_install(monkeypatch, world)
+
+    await _to_install(_area_run(), world)
+
+    burned = _burned_config(installed[0][-1])
+    assert burned is not None
+    assert burned.flash_configs == records
+    warnings = [record.message for record in caplog.records if record.name == "opendisplay.device.config_write"]
+    assert len(warnings) == 1
+    assert "3 flash and SD card records (maximum 2)" in warnings[0]
+
+
+async def test_the_usb_install_does_not_warn_about_flash_when_embedding_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _nrf52840_world()
+    assert world.config is not None
+    world.config.flash_configs = [
+        FlashConfig.from_bytes(bytes([i, 0, 0, 1, 5, 6, 7, 0xFF]) + bytes(24)) for i in range(3)
+    ]
+    _script_firmware_install(monkeypatch, world)
+
+    def fail_to_embed(_config: GlobalConfig, _size: int) -> bytes:
+        raise ValueError("The config does not fit the factory config area")
+
+    monkeypatch.setattr(runner_mod, "factory_config_record", fail_to_embed)
+
+    await _to_install(_area_run(), world)
+
+    assert any("it is written afterwards" in message for message in caplog.messages)
+    assert all(record.name != "opendisplay.device.config_write" for record in caplog.records)
 
 
 async def test_a_display_to_be_claimed_is_installed_without_its_config(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -73,6 +73,7 @@ from ..sensors import SensorReading, read_sensor_values
 from ..transport import BLEConnection, TcpTransport, Transport
 from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
+from .config_write import warn_flash_config_counts
 from .imaging import _capabilities_from_config, _warn_firmware_upload_limitations, prepare_image
 from .nfc import write_nfc_record
 from .sleep import deep_sleep_cycle, deep_sleep_short, power_off, require_deep_sleep_cycle
@@ -1216,10 +1217,9 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             "required" if len(config_data) > 200 else "not needed",
         )
 
-        # Build command with chunking
         first_cmd, chunk_cmds = build_write_config_command(config_data)
 
-        # Send first command
+        warn_flash_config_counts(config)
         _LOGGER.debug("Sending first config chunk (%d bytes)", len(first_cmd))
         await self._channel.write(first_cmd)
 

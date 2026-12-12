@@ -6,6 +6,7 @@ must survive a binary -> JSON -> binary round-trip instead of being zeroed.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from dataclasses import replace
@@ -458,6 +459,17 @@ def test_touch_enable_pin_and_flash_spi_pins_survive_json_roundtrip() -> None:
     assert back.touch_controllers[0].reserved[0] == 0x2A
     assert back.flash_configs[0].reserved[:3] == bytes([0x0B, 0x0C, 0x0D])
     assert serialize_config(back) == serialize_config(cfg)
+
+
+def test_import_and_serialization_are_quiet_with_excess_flash_records(caplog: pytest.LogCaptureFixture) -> None:
+    records = [dataclasses.replace(_flash(), instance_number=i, flash_ic_type=1, flags=0) for i in (2, 0, 1)]
+    config = _base_config(displays=[_display()], flash_configs=records)
+
+    imported = config_from_json(config_to_json(config))
+
+    assert imported.flash_configs == records
+    assert serialize_config(imported) == serialize_config(config)
+    assert not caplog.messages
 
 
 def test_toolbox_field_names_import() -> None:
