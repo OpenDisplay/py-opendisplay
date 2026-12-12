@@ -43,6 +43,7 @@ from ..models.firmware_form import config_for_firmware, honours_frame_layout
 from ..models.frame_layout import FrameLayout
 from ..models.ident import DeviceIdent
 from ..partial import (
+    ERR_PARTIAL_UNSUPPORTED,
     PARTIAL_FLAG_COMPRESSED,
     PartialRegion,
     PartialState,
@@ -227,15 +228,26 @@ class Uploader:
         # bit1: None = unknown, True = confirmed, False = rejected this connection
         # (older pipe-capable firmware NACKs the partial flag with 0x02).
         self.pipe_partial_supported: bool | None = None
+        self._partial_unavailable_config: GlobalConfig | None = None
 
     def reset_pipe_state(self) -> None:
-        """Forget what this connection learned about PIPE_WRITE.
-
-        All pipe negotiation/capability state is per-connection (Part 1 §1.1).
-        """
+        """Forget what this connection learned about PIPE_WRITE and partial updates."""
         self.pipe_probed = False
         self.pipe_supported = False
         self.pipe_partial_supported = None
+        self._partial_unavailable_config = None
+
+    def _remember_partial_unavailable(self, display: DisplayConfig) -> None:
+        config = self._target().config
+        # Firmware also reports partial as unsupported outside a required temperature window.
+        if config is not None and not any(
+            mode.instance_number == display.instance_number
+            and mode.name.lower() == "partial"
+            and mode.temp_policy != 0
+            and (mode.temp_min_c, mode.temp_max_c) != (0, 0)
+            for mode in config.display_modes
+        ):
+            self._partial_unavailable_config = config
 
     @staticmethod
     def _raise_for_start_refusal(response: bytes, *, stored: bool = False) -> None:
@@ -527,7 +539,12 @@ class Uploader:
         """Try a partial upload using the 0x76 single-rectangle protocol."""
         # Resolve all partial-update preconditions in one pass (support checks,
         # state validation, diff computation, and region alignment).
-        region = compute_partial_region(processed_image, state, self._target().config, self._color_scheme())
+        config = self._target().config
+        region = compute_partial_region(processed_image, state, config, self._color_scheme())
+        if not isinstance(region, str) and config is self._partial_unavailable_config:
+            _LOGGER.info("Partial updates were refused on this connection; falling back to full upload")
+            state.invalidate()
+            region = "fallback_full"
         if isinstance(region, str):
             return region
 
@@ -667,6 +684,8 @@ class Uploader:
             if nack is not None:
                 opcode, err = nack
                 raise_for_upload_start_refusal(opcode, err)
+                if nack == (CommandCode.DIRECT_WRITE_PARTIAL_START, ERR_PARTIAL_UNSUPPORTED):
+                    self._remember_partial_unavailable(display)
                 # No partial data has been applied yet, so any pre-refresh 0x76
                 # NACK (etag mismatch, rect OOB/align, flags, unsupported, ...) is
                 # safe to recover from by falling back to a full upload rather than
@@ -1143,8 +1162,9 @@ class Uploader:
                 raise _PipePartialEtagMismatch("Device rejected pipe-partial START: displayed etag mismatch (0x05)")
             if err_code in (PIPE_START_NACK_PARTIAL_UNSUPPORTED, PIPE_START_NACK_RECT_INVALID):
                 if err_code == PIPE_START_NACK_PARTIAL_UNSUPPORTED:
-                    # bpp/driver can't do partial at all — never retry this connection.
                     self.pipe_partial_supported = False
+                    if parse_nack(resp) == (CommandCode.PIPE_WRITE_START, err_code):
+                        self._remember_partial_unavailable(region.display)
                 raise _PipePartialRejected(f"Device rejected pipe-partial START (err 0x{err_code:02x})")
             _LOGGER.info("pipe-partial START NACK (err 0x%02x); falling back to legacy", err_code)
             return None

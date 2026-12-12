@@ -113,6 +113,7 @@
     "DriveModeImage",
     "DriveModeSubstitutedError",
     "DriveModeTemperatureError",
+    "DriveModeUnavailableError",
     "DriveSequenceUnsupportedError",
     "FirmwareTarget",
     "FitMode",

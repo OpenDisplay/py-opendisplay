@@ -1189,6 +1189,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
             raise_for_config_write_refusal(response)
             validate_ack_response(response, CommandCode.WRITE_CONFIG_CHUNK)
 
+        self._uploader.reset_pipe_state()
         _LOGGER.info("Config written successfully to %s", self.mac_address)
         # The firmware may redraw its boot screen now (a config that brings drive packets, or a
         # SHOW_KEY_ON_SCREEN change); noting it lets the next replies and connects wait.

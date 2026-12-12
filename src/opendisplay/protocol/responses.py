@@ -17,6 +17,7 @@ from ..exceptions import (
     DeepSleepRefusedError,
     DriveEtagMismatchError,
     DriveModeTemperatureError,
+    DriveModeUnavailableError,
     DriveSequenceUnsupportedError,
     InvalidResponseError,
     NeedsMigrationError,
@@ -482,7 +483,6 @@ DRIVE_NACK_PANEL_BUSY = 0x08
 DRIVE_NACK_ETAG_MISMATCH = 0x09
 _DRIVE_NACK_NAMES = {
     DRIVE_NACK_BAD_ARGS: "bad arguments",
-    DRIVE_NACK_BAD_MODE: "mode not in the config",
     DRIVE_NACK_BAD_SIZE: "declared size is not passes x frame",
     DRIVE_NACK_UNSUPPORTED: "unsupported on this target",
     DRIVE_NACK_ETAG_MISMATCH: "the panel does not show the frame the etag names",
@@ -503,6 +503,7 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         one asked for), the frames it now expects, and its panel temperature (``None`` unknown).
 
     Raises:
+        DriveModeUnavailableError: 0x03, the mode is absent from the bound drive set.
         DriveModeTemperatureError: 0x06, the temperature is outside the mode's window.
         DriveSequenceUnsupportedError: 0x07.
         PanelBusyError: 0x08, transient.
@@ -512,6 +513,8 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
     """
     if len(data) >= 4 and data[0] == 0xFF and data[1] == 0x85:
         err, mode = data[2], data[3]
+        if err == DRIVE_NACK_BAD_MODE:
+            raise DriveModeUnavailableError(mode)
         if err == DRIVE_NACK_TEMP_RANGE:
             raise DriveModeTemperatureError(mode)
         if err == DRIVE_NACK_SEQ_UNSUPPORTED:

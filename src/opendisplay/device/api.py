@@ -286,6 +286,8 @@ class DisplayView:
             PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
                 before any I/O.
             DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
+            DriveModeUnavailableError: The named mode is absent from the device's active drive
+                set. The stored config may have changed since it was read.
         """
         legacy = self._device.legacy
         if mode is None and region != "auto":
@@ -360,6 +362,8 @@ class DisplayView:
             PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
                 before any I/O.
             DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
+            DriveModeUnavailableError: The prepared image's mode is absent from the device's
+                active drive set. The stored config may have changed since it was read.
         """
         mode = self.drive_mode(prepared.mode.name)
         if mode != prepared.mode:
