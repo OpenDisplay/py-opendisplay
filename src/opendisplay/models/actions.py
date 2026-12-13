@@ -30,6 +30,7 @@ class ActionEffect(IntEnum):
     DISPLAY_NEXT = 5
     DISPLAY_SHUFFLE = 6
     DISPLAY_PREV = 7
+    DISPLAY_STORE_SLOT = 8  # arg0: stable store ID, arg1: local slot
 
 
 class ActionEntryFlags(IntFlag):

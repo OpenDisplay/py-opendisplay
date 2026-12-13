@@ -66,7 +66,6 @@ from ..protocol.actions import (
     ACTION_INFO_MIN_PROTO_MINOR,
     action_table_from_config,
     build_action_fire_command,
-    edit_action_table_config,
     parse_action_info,
     validate_action_fire_response,
 )
@@ -84,7 +83,7 @@ from ..slideshow import SlideshowConfig, apply_slideshow
 from ..transport import BLEConnection, TcpTransport, Transport
 from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
-from .config_write import warn_flash_config_counts
+from .config_write import warn_flash_config_counts, write_action_config
 from .imaging import _capabilities_from_config
 from .nfc import write_nfc_record
 from .sleep import deep_sleep_cycle, deep_sleep_short, power_off, require_deep_sleep_cycle
@@ -1184,9 +1183,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         # Probe before any write. Older builds can store config without running the table.
         info = await self.read_action_info()
         raw = await self._read_config_bytes()
-        updated = edit_action_table_config(raw, edit)
-        if updated != raw:
-            await self._write_config_bytes(updated, previous=raw)
+        updated = await write_action_config(self, raw, edit)
         # Update after the commit ACK so a failed INFO read cannot leave a stale config.
         try:
             config = parse_config_response(updated, require_display=False)

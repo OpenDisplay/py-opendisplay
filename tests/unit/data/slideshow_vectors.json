@@ -1,0 +1,301 @@
+{
+  "capabilities": {
+    "list_request": "0058010008",
+    "names": ["OD_STORE_CAP_SLIDESHOW", "OD_STORE_CAP_BINDINGS", "OD_STORE_CAP_ACTION"],
+    "peers": [
+      {
+        "name": "P1-only STORE peer",
+        "reply": "0058010700ff0100",
+        "supported": [false, false, false],
+        "ident": "00460e0100"
+      },
+      {
+        "name": "slideshow without configurable bindings or actions",
+        "reply": "0058010800ff0100",
+        "supported": [true, false, false],
+        "ident": "00460f01011e00a800800103"
+      },
+      {
+        "name": "all P2 capabilities",
+        "reply": "0058013800ff03000709",
+        "supported": [true, true, true],
+        "ident": "00460f01011e00a800800103"
+      },
+      {
+        "name": "old identity with P2 bits is not sufficient",
+        "ident": "00460e01011e00a800800103",
+        "reply": "0058013800ff03000709",
+        "supported": [false, false, false]
+      },
+      {
+        "name": "future LIST capability bit is ignored",
+        "ident": "00460f0100",
+        "reply": "0058013880ff03000709",
+        "supported": [true, true, true]
+      }
+    ],
+    "malformed": [
+      {"name": "missing display record", "ident": "00460f0101", "reply": "0058013800ff03000709"},
+      {
+        "name": "display record missing color scheme",
+        "ident": "00460f01011e00a8008001",
+        "reply": "0058013800ff03000709"
+      },
+      {
+        "name": "truncated optional board name",
+        "ident": "00460f0100000010000000037869",
+        "reply": "0058013800ff03000709"
+      },
+      {"name": "LIST count without enough IDs", "ident": "00460f0100", "reply": "0058013800ff030007"},
+      {"name": "LIST repeats a store ID", "ident": "00460f0100", "reply": "0058013800ff03070709"},
+      {"name": "LIST returns reserved store ID", "ident": "00460f0100", "reply": "0058013800ff030007ff"},
+      {
+        "name": "dispatcher reply lacks STORE application fields",
+        "ident": "00460f0100",
+        "reply": "0058fe"
+      }
+    ]
+  },
+  "info_request": "00580f",
+  "info_replies": [
+    {"name": "never opted in", "reply": "00580f000000", "status": [0, [], null, null]},
+    {
+      "name": "ordered with absent endpoint and no confirmed draw",
+      "reply": "00580f01030900070107887766554433221100",
+      "status": [1, [9, 0, 7], [7, "8877665544332211", 0], null]
+    },
+    {
+      "name": "confirmed ordinary image with zero digest",
+      "reply": "00580f010207000300010203040506070800000102030405060708000000000000000000",
+      "status": [1, [7, 0], [0, "0102030405060708", 0], [0, "0102030405060708", 0, 0, 0]]
+    },
+    {
+      "name": "named glass identity with qualified tuple and little-endian digest and fingerprint",
+      "reply": "00580f0102070003078877665544332211ef078877665544332211ef78563412efcdab90",
+      "status": [1, [7, 0], [7, "8877665544332211", 239], [7, "8877665544332211", 239, 305419896, 2427178479]]
+    },
+    {
+      "name": "retained source order with absent old ID and independently known glass",
+      "reply": "00580f01020907020788776655443322110a0000000000000000",
+      "status": [1, [9, 7], null, [7, "8877665544332211", 10, 0, 0]]
+    }
+  ],
+  "invalid_info_replies": [
+    {"name": "unknown mode", "reply": "00580f020000"},
+    {"name": "duplicate source", "reply": "00580f0102070700"},
+    {"name": "legacy with an explicit source", "reply": "00580f00010700"},
+    {"name": "unrecognized flag", "reply": "00580f000004"},
+    {"name": "short cursor", "reply": "00580f000001078877665544332211"},
+    {"name": "long absent cursor", "reply": "00580f00000000"},
+    {"name": "reserved cursor store", "reply": "00580f000001ff887766554433221100"},
+    {"name": "reserved slot f0", "reply": "00580f000001078877665544332211f0"},
+    {"name": "unknown incarnation", "reply": "00580f00000107000000000000000000"},
+    {"name": "short glass fingerprint", "reply": "00580f000002078877665544332211ef78563412efcdab"}
+  ],
+  "selection": [
+    {
+      "name": "legacy to ordered to legacy, retaining absent configured sources and write no-ops",
+      "stores": [0, 7, 9],
+      "absent": [9],
+      "exchanges": [
+        {
+          "request": "0058100103090007",
+          "reply": "0058100103090007",
+          "order": [1, [9, 0, 7]],
+          "commits": 1
+        },
+        {
+          "request": "0058100103090007",
+          "reply": "0058100103090007",
+          "order": [1, [9, 0, 7]],
+          "commits": 1
+        },
+        {
+          "request": "0058100103070900",
+          "reply": "0058100103070900",
+          "order": [1, [7, 9, 0]],
+          "commits": 2
+        },
+        {"request": "0058100000", "reply": "0058100000", "order": [0, []], "commits": 3},
+        {"request": "0058100000", "reply": "0058100000", "order": [0, []], "commits": 3}
+      ]
+    },
+    {
+      "name": "legacy is empty by definition",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "005810000107", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "empty explicit mode",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100100", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "duplicate IDs",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "00581001020707", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "reserved ID",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100101ff", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "unknown mode",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100200", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "missing count",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "00581001", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "missing ID",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "005810010207", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "extra bytes",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "00581001010700", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "more than eight sources",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100109000102030405060708", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "unknown endpoint",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "005810010108", "reply": "ff580310", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "feature unavailable",
+      "stores": [0, 7, 9],
+      "supported": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580210", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "write by an unsealed peer",
+      "stores": [0, 7, 9],
+      "owner": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580610", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "authorization precedes malformed body",
+      "stores": [0, 7, 9],
+      "owner": false,
+      "exchanges": [{"request": "005810", "reply": "ff580610", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "board capacity",
+      "stores": [0, 7, 9],
+      "capacity": 2,
+      "exchanges": [{"request": "0058100103070900", "reply": "ff580910", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "storage busy",
+      "stores": [0, 7, 9],
+      "busy": true,
+      "exchanges": [{"request": "005810010107", "reply": "ff580710", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "reply MTU before commit",
+      "stores": [0, 7, 9],
+      "reply_fits": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580d10", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "persistent write failure leaves old settings",
+      "stores": [0, 7, 9],
+      "saved": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580a10", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "eight sources in owner order",
+      "stores": [0, 1, 2, 3, 4, 5, 6, 7],
+      "exchanges": [
+        {
+          "request": "00581001080701040302050600",
+          "reply": "00581001080701040302050600",
+          "order": [1, [7, 1, 4, 3, 2, 5, 6, 0]],
+          "commits": 1
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "name": "same local slot on distinct stores",
+      "tlv": "00b20e000e05420001020300000008070000",
+      "legacy_id": 0,
+      "available": [0, 7],
+      "old_choices": [[0, 0]],
+      "new_choices": [[0, 0], [7, 0]]
+    },
+    {
+      "name": "unavailable qualified endpoint has no legacy fallback",
+      "tlv": "00b20a000a054200010108090032",
+      "legacy_id": 0,
+      "available": [0, 7],
+      "old_choices": [],
+      "new_choices": []
+    },
+    {
+      "name": "qualified selection does not require slideshow membership",
+      "tlv": "00b20a000a054200010108090000",
+      "legacy_id": 0,
+      "available": [0, 7, 9],
+      "old_choices": [],
+      "new_choices": [[9, 0]]
+    },
+    {
+      "name": "highest local slot and largest valid ID",
+      "tlv": "00b20a000a054200010108feef00",
+      "legacy_id": 0,
+      "available": [0, 254],
+      "old_choices": [],
+      "new_choices": [[254, 239]]
+    },
+    {
+      "name": "invalid ID FF and invalid slot F0 are inert",
+      "tlv": "00b20e000e054200010208ff00000807f000",
+      "legacy_id": 0,
+      "available": [0, 7, 255],
+      "old_choices": [],
+      "new_choices": []
+    }
+  ],
+  "status_binding": {
+    "order": [1, [7]],
+    "cursor": [7, "a", 0],
+    "glass": [7, "a", 0, 305419896, 0],
+    "events": [
+      {
+        "name": "first connection",
+        "current_incarnations": {"7": "a"},
+        "store_info_bindings": {"7": "0102030405060708"},
+        "reply": "00580f0101070307010203040506070800070102030405060708007856341200000000"
+      },
+      {
+        "name": "same incarnation after reconnect with a fresh STORE INFO binding",
+        "current_incarnations": {"7": "a"},
+        "store_info_bindings": {"7": "1112131415161718"},
+        "reply": "00580f0101070307111213141516171800071112131415161718007856341200000000"
+      },
+      {
+        "name": "same incarnation but a binding would need a probe",
+        "current_incarnations": {"7": "a"},
+        "store_info_bindings": {},
+        "reply": "00580f01010700"
+      },
+      {
+        "name": "replacement incarnation cannot inherit earlier queue or glass identities",
+        "current_incarnations": {"7": "b"},
+        "store_info_bindings": {"7": "2122232425262728"},
+        "reply": "00580f01010700"
+      }
+    ]
+  }
+}

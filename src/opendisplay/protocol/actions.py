@@ -1,5 +1,6 @@
 """Wire codecs for the action table and its commands."""
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from struct import Struct
 from struct import error as StructError
@@ -7,6 +8,7 @@ from struct import error as StructError
 from ..exceptions import ActionRunnerNotSupportedError, ConfigParseError, InvalidResponseError
 from ..models.actions import ActionEffect, ActionEntry, ActionEntryFlags, ActionInfo, ActionStep, ActionTrigger
 from ..models.panel_drive import PACKET_TYPE_ACTION_TABLE, LengthPrefixedPacket
+from ..models.stores import PACKET_TYPE_STORE_BINDINGS
 from .commands import CommandCode
 from .config_parser import PACKET_TYPE_WIFI_CONFIG, WIFI_CONFIG_LEGACY_SIZE, iter_config_packets
 from .config_serializer import MAX_CONFIG_SIZE, calculate_config_crc
@@ -79,6 +81,22 @@ def serialize_action_table(entries: Sequence[ActionEntry]) -> bytes:
     return bytes(body)
 
 
+def added_store_action_steps(previous: Sequence[ActionEntry], updated: Sequence[ActionEntry]) -> tuple[ActionStep, ...]:
+    """Identify qualified steps in new or changed entries, excluding preserved entries."""
+    old = Counter(
+        entry for entry in previous if any(step.effect == ActionEffect.DISPLAY_STORE_SLOT for step in entry.steps)
+    )
+    steps = []
+    for entry in updated:
+        qualified = [step for step in entry.steps if step.effect == ActionEffect.DISPLAY_STORE_SLOT]
+        if qualified:
+            if old[entry]:
+                old[entry] -= 1
+            else:
+                steps.extend(qualified)
+    return tuple(steps)
+
+
 def _config_packets(raw: bytes) -> list[bytes]:
     if len(raw) < 5:
         raise ConfigParseError("Config is too short to contain an action table")
@@ -126,6 +144,8 @@ def edit_action_table_config(
         new_packets.insert(insertion, table.to_bytes())
     if new_packets == packets:
         return raw
+    # Old readers can stop at 0xB6. They must see every baseline record first.
+    new_packets.sort(key=lambda packet: packet[1] == PACKET_TYPE_STORE_BINDINGS)
     body = raw[2:3] + b"".join(new_packets)
     size = len(body) + 4  # length and CRC
     if size > MAX_CONFIG_SIZE:
