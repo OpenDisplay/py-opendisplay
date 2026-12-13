@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import struct
 import time
 import zlib
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from PIL import Image
@@ -33,12 +35,15 @@ from opendisplay import (
     ProtocolError,
 )
 from opendisplay.device import named_store, slots
-from opendisplay.device.channel import LegacySession
+from opendisplay.device.channel import LegacySession, SecureChannel
 from opendisplay.device.imaging import prepare_multipass
 from opendisplay.encoding.compression import zlib_window_bits
 from opendisplay.models.config import SecurityConfig
+from opendisplay.protocol.commands import build_write_config_command
+from opendisplay.protocol.config_serializer import serialize_config
 from opendisplay.protocol.responses import parse_read_ident
 from opendisplay.sec2.session import Sec2Session
+from opendisplay.transport import BLEConnection, TcpTransport
 
 _H = bytes.fromhex
 _IDENT = _H("00 46 0D 03 00 01 30 0C 80 00 00")
@@ -713,3 +718,211 @@ async def test_config_edit_with_unavailable_enumeration_warns_and_preserves_requ
         await dev.clear_config()
     assert fake.written[-1] == _H("00 45")
     assert "Could not check stored named images before the config edit" in caplog.text
+
+
+async def test_named_metadata_api_queries_index_and_unmounted_backend(fake_transport, named_config):
+    stored = _detail(2, state=0xFC, role=1, mode=1, passes=3, scheme=10, status=3, digest=42, limits=(27, 29))
+    fake = fake_transport([_IDENT, _info(), stored, _IDENT, _H("00 4E FF 08 05")])
+    async with _device(fake, named_config) as dev:
+        detail = await dev.flash_slot_detail(2)
+        diagnostic = await dev.flash_store_diagnostic()
+    assert (detail.index, detail.digest, detail.sensor_min_c, detail.sensor_max_c) == (2, 42, 27, 29)
+    assert (diagnostic.status, diagnostic.arg) == (FlashStoreStatus.UNKNOWN_VERSION, 5)
+    assert fake.written == [_H("00 46"), _H("00 47"), _H("00 4E 02"), _H("00 46"), _H("00 4E FF")]
+
+
+@pytest.mark.parametrize(
+    ("replies", "writes", "error", "message"),
+    [
+        ([_H("00 4E FE")], [_H("00 4E 00")], AuthenticationRequiredError, "requires an encryption key"),
+        (
+            [_H("FF 4E"), _H("00 4E FE")],
+            [_H("00 4E 00"), _H("00 4E FF")],
+            AuthenticationRequiredError,
+            "requires an encryption key",
+        ),
+        (
+            [_H("FF 4E"), OpenDisplayTimeoutError],
+            [_H("00 4E 00"), _H("00 4E FF")],
+            NamedStoreUnavailableError,
+            "Store diagnostic unavailable",
+        ),
+    ],
+)
+async def test_failed_discovery_preserves_admission_errors_without_arming(
+    fake_transport, named_config, named_image, replies, writes, error, message
+):
+    fake = fake_transport([_IDENT, _info(), *replies])
+    async with _device(fake, named_config) as dev:
+        with pytest.raises(error, match=message):
+            await dev.store_drive_image(0, named_image, mode="colour16")
+    assert fake.written == [_H("00 46"), _H("00 47"), *writes]
+
+
+@pytest.mark.parametrize(
+    ("backend", "states", "slot", "error", "message"),
+    [
+        (None, [0xFF, 0, 0xFF, 0, 0xFF], None, ProtocolError, "needs 3 adjacent slots"),
+        (1, [0, 0, 0, 0, 0], None, ProtocolError, "needs one free SD slot"),
+        (None, [0xFF] * 5, 4, ValueError, "needs 3 adjacent slots starting at 4"),
+    ],
+)
+async def test_named_destination_requires_full_space(
+    fake_transport, named_config, named_image, backend, states, slot, error, message
+):
+    info = _info(backend=backend)
+    fake = fake_transport([_IDENT, info, _detail(0), _config_reply(named_config), info, _page(0, states)])
+    async with _device(fake, named_config) as dev:
+        with pytest.raises(error, match=message):
+            await dev.store_drive_image(slot, named_image, mode="colour16")
+    assert fake.written[-1] == _H("00 48")
+
+
+@pytest.mark.parametrize("slot", [None, 0])
+async def test_restart_requires_explicit_sd_slot(fake_transport, named_config, named_image, slot):
+    fake = fake_transport([_IDENT, _info(), _detail(0)])
+    async with _device(fake, named_config) as dev:
+        with pytest.raises(ValueError, match="explicit slot index|Only an SD backend"):
+            await dev.store_drive_image(slot, named_image, mode="colour16", restart_sd=True)
+    assert fake.written == ([] if slot is None else [_H("00 46"), _H("00 47"), _H("00 4E 00")])
+
+
+async def test_identical_config_skips_named_inventory(fake_transport, named_config, caplog):
+    first, chunks = build_write_config_command(serialize_config(named_config))
+    fake = fake_transport([_IDENT, _config_reply(named_config), _H("00 41"), *([_H("00 42")] * len(chunks))])
+    async with _device(fake, named_config) as dev:
+        await dev.read_ident()
+        await dev.write_config(named_config)
+    assert fake.written == [_H("00 46"), _H("00 40"), first, *chunks]
+    assert "images" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "inventory", "warning", "checks_incomplete"),
+    [
+        (_H("00 4E FF 01 00"), [], "Changing the legacy store map", True),
+        (_H("00 4E FF 07 00"), [], "Changing the store selection", False),
+        (
+            _H("00 4E FF 00 00"),
+            [_page(0, [0xFC, 0xFF, 0xFF, 0xFF, 0xFF]), _detail(0)],
+            "Stored slot changed during config impact inspection",
+            True,
+        ),
+        (
+            _H("00 4E FF 00 00"),
+            [_page(0, [0xFC, 0xFF, 0xFF, 0xFF, 0xFF]), _detail(0, state=0xFC, passes=1, status=0)],
+            "Changing the store selection",
+            False,
+        ),
+    ],
+)
+async def test_config_impact_uses_available_storage_evidence(
+    fake_transport, named_config, caplog, diagnostic, inventory, warning, checks_incomplete
+):
+    fake = fake_transport([_IDENT, _config_reply(named_config), _info(), diagnostic, *inventory, _H("00 45")])
+    async with _device(fake, named_config) as dev:
+        await dev.read_ident()
+        await dev.clear_config()
+    assert fake.written[-1] == _H("00 45")
+    assert warning in caplog.text
+    assert ("Could not check stored named images" in caplog.text) == checks_incomplete
+    assert "can make named images at slots" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("replaced", "error", "message"),
+    [
+        ("facade attachment", OpenDisplayConnectionError, "attachment changed"),
+        ("authenticated session", AuthenticationRequiredError, "session changed"),
+    ],
+)
+async def test_named_store_checks_owner_and_session_again_after_render(
+    fake_transport, named_config, named_image, monkeypatch, replaced, error, message
+):
+    fake = fake_transport(_raw_discovery(named_config))
+    dev = _device(fake, named_config)
+    to_thread = asyncio.to_thread
+
+    async def render_then_replace(render, *args, **kwargs):
+        result = await to_thread(render, *args, **kwargs)
+        if replaced == "facade attachment":
+            dev._attach(fake)
+        else:
+            dev._channel.session = Sec2Session(_KEY_H2D, _KEY_D2H, established_at=time.monotonic())
+        return result
+
+    monkeypatch.setattr(slots.asyncio, "to_thread", render_then_replace)
+    async with dev:
+        with pytest.raises(error, match=message):
+            await dev.store_drive_image(0, named_image, mode="colour16")
+        assert fake.is_connected
+    assert fake.written[-1] == _H("00 40")
+
+
+@pytest.mark.parametrize(
+    ("disarm_reply", "error"),
+    [(OpenDisplayTimeoutError, FlashNamedPreloadError), (asyncio.CancelledError, asyncio.CancelledError)],
+)
+async def test_unconfirmed_arm_clearance_retires_connection(
+    fake_transport, named_config, named_image, caplog, disarm_reply, error
+):
+    fake = fake_transport([*_raw_discovery(named_config), _H("FF 4A 00 01 05"), disarm_reply])
+    async with _device(fake, named_config) as dev:
+        with pytest.raises(error):
+            await dev.store_drive_image(0, named_image, mode="colour16")
+        assert not fake.is_connected
+    assert fake.written[-2:] == [_ARM, _H("00 4A FF")]
+    if disarm_reply is OpenDisplayTimeoutError:
+        assert "PRELOAD clearance was unconfirmed" in caplog.text
+
+
+async def test_commit_without_detail_is_inconclusive_and_leaves_healthy_link(fake_transport, named_config, named_image):
+    fake = fake_transport(
+        [
+            *_raw_discovery(named_config),
+            _ARM_ACK,
+            _config_reply(named_config),
+            _START_ACK,
+            _H("00 71"),
+            _H("00 72"),
+            _H("00 73"),
+            OpenDisplayTimeoutError,
+        ]
+    )
+    async with _device(fake, named_config) as dev:
+        with pytest.raises(NamedStoreVerificationError, match="confirmed commit.*inconclusive") as failure:
+            await dev.store_drive_image(0, named_image, mode="colour16")
+        assert failure.value.detail is None and failure.value.expected.slot == 0
+        assert fake.is_connected
+    assert fake.written[-1] == _H("00 4E 00")
+
+
+async def test_named_config_snapshot_rejects_trailing_wire_bytes(fake_transport, named_config, named_image):
+    reply = _config_reply(named_config) + b"\x00"
+    fake = fake_transport([_IDENT, _info(), _detail(0), reply])
+    async with _device(fake, named_config) as dev:
+        with pytest.raises(ProtocolError, match="differs from announced length"):
+            await dev.store_drive_image(0, named_image, mode="colour16")
+    assert fake.written == [_H("00 46"), _H("00 47"), _H("00 4E 00"), _H("00 40")]
+
+
+@pytest.mark.parametrize("transport_kind", ["ble", "tcp"])
+async def test_retiring_an_old_link_cannot_disconnect_its_replacement(monkeypatch, transport_kind):
+    if transport_kind == "ble":
+        transport = BLEConnection("AA:BB:CC:DD:EE:FF")
+        underlying = "_client"
+    else:
+        transport = TcpTransport("127.0.0.1", 2446)
+        underlying = "_writer"
+    first, replacement = (MagicMock(is_connected=True, is_closing=lambda: False) for _ in range(2))
+    disconnect = AsyncMock()
+    monkeypatch.setattr(transport, "disconnect", disconnect)
+    monkeypatch.setattr(transport, underlying, first)
+    channel = SecureChannel(transport)
+    original = channel.link_identity
+    monkeypatch.setattr(transport, underlying, replacement)
+    with pytest.raises(OpenDisplayConnectionError, match="connection changed"):
+        channel.require_link(original)
+    await channel.retire(original)
+    disconnect.assert_not_awaited()
+    assert transport.is_connected

@@ -176,6 +176,12 @@ def test_reservation_and_signed_bounds_detail():
         _HEAD[:-2] + bytes([0x7F, 0x7E]),
         _HEAD[:-2] + bytes([0x7E, 0x7F]),
         _HEAD[:-2] + bytes([0x01, 0xFF]),
+        _HEAD[:9] + bytes([9]) + _HEAD[10:],
+        _HEAD[:6] + bytes([0]) + _HEAD[7:],
+        _HEAD[:7] + bytes([1]) + _HEAD[8:],
+        _HEAD[:5] + bytes([1]) + _HEAD[6:],
+        _HEAD[:3] + bytes([0xFE]) + _HEAD[4:],
+        _HEAD[:4] + bytes([2]) + _HEAD[5:],
     ],
 )
 def test_invalid_detail(response):
@@ -205,3 +211,17 @@ def test_diagnostic_and_reinitialize_vectors():
 def test_invalid_diagnostic(response):
     with pytest.raises(InvalidResponseError):
         parse_flash_store_diagnostic(bytes.fromhex(response))
+
+
+@pytest.mark.parametrize(
+    ("digest", "size", "message"),
+    [
+        (-1, None, "digest must fit"),
+        (0x100000000, None, "digest must fit"),
+        (0, 0, "size must fit"),
+        (0, 0x100000000, "size must fit"),
+    ],
+)
+def test_start_rejects_fields_outside_the_wire_range(digest, size, message):
+    with pytest.raises(ValueError, match=message):
+        build_named_store_start_command(2, 1, 3, digest, uncompressed_size=size)
