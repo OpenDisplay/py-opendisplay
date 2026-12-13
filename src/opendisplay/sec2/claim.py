@@ -244,8 +244,9 @@ class ClaimFlow:  # pylint: disable=too-many-instance-attributes
                 return await self._exchange(wire.ClaimSub.CONFIRM, tag_c)
             except Sec2DeviceError as err:
                 if err.err != SecErr.ACCEPT_PENDING:
-                    if waiting_since is not None and err.err == SecErr.BAD_STATE:
-                        raise ClaimNotAcceptedError() from err  # the accept window closed
+                    # The accept window closed: BAD_STATE, or ATTEMPTS_EXHAUSTED for the third code (§ 8.9).
+                    if waiting_since is not None and err.err in (SecErr.BAD_STATE, SecErr.ATTEMPTS_EXHAUSTED):
+                        raise ClaimNotAcceptedError() from err
                     raise
             if waiting_since is None:
                 waiting_since = time.monotonic()

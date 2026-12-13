@@ -236,12 +236,15 @@ async def test_a_hold_claim_repeats_confirm_until_the_accept_hold(monkeypatch: p
     assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]
 
 
-async def test_a_hold_claim_without_the_accept_hold_is_not_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The window closes: the next CONFIRM answers BAD_STATE; the staged key stays a candidate."""
+@pytest.mark.parametrize("closing", [wire.SecErr.BAD_STATE, wire.SecErr.ATTEMPTS_EXHAUSTED])
+async def test_a_hold_claim_without_the_accept_hold_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch, closing: wire.SecErr
+) -> None:
+    """The window closes (ATTEMPTS_EXHAUSTED for the third code); the staged key stays a candidate."""
     monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
     row = VECTORS["V3_claim"][0]
     store = MemoryKeyStore()
-    bad_state = bytes([0xFF, 0x55, wire.ClaimSub.CONFIRM, wire.SecErr.BAD_STATE])
+    bad_state = bytes([0xFF, 0x55, wire.ClaimSub.CONFIRM, closing])
     transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [bad_state]])
     flow = _flow(row, transport, store)
     await flow.begin()
