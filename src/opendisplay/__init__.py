@@ -21,6 +21,13 @@ from .device import (
     prepare_image,
     preview_image,
 )
+from .device.named_store import (
+    NamedStoreIdentity,
+    NamedStoreResult,
+    NamedStoreUnavailableError,
+    NamedStoreUnconfirmedError,
+    NamedStoreVerificationError,
+)
 from .discovery import discover_devices, discover_devices_with_adv
 from .discovery_ip import IpDeviceInfo, discover_ip_devices
 from .encoding.hold import PriorConflictError
@@ -44,12 +51,17 @@ from .exceptions import (
     DriveModeSubstitutedError,
     DriveModeTemperatureError,
     DriveModeUnavailableError,
+    DriveRuntimeError,
     DriveSequenceUnsupportedError,
+    FlashNamedPreloadError,
+    FlashNamedPreloadReason,
     FrameTooLongError,
     IdentNotSupportedError,
     ImageEncodingError,
     IntegrityCheckError,
     InvalidResponseError,
+    NamedStoreCommitError,
+    NamedStoreStartError,
     NeedsMigrationError,
     NfcNotSupportedError,
     NfcWriteError,
@@ -150,7 +162,17 @@ from .models.panel_drive import (
     LengthPrefixedPacket,
 )
 from .models.profile import DeviceProfile, Generation, ProfileMode, build_profile
-from .models.slots import FlashInfo, FlashSlot, FlashSlotState
+from .models.slots import (
+    FlashInfo,
+    FlashSlot,
+    FlashSlotAvailability,
+    FlashSlotDetail,
+    FlashSlotRole,
+    FlashSlotState,
+    FlashStoreDiagnostic,
+    FlashStoreStatus,
+    FlashTemperatureSource,
+)
 from .ota import find_nrf_dfu_device, perform_nrf_dfu, perform_silabs_ota
 from .partial import PartialState
 from .protocol import MANUFACTURER_ID, SERVICE_UUID
@@ -187,7 +209,15 @@ __all__ = [
     "PartialState",
     "FlashInfo",
     "FlashSlot",
+    "FlashSlotAvailability",
+    "FlashSlotDetail",
+    "FlashSlotRole",
     "FlashSlotState",
+    "FlashStoreDiagnostic",
+    "FlashStoreStatus",
+    "NamedStoreIdentity",
+    "NamedStoreResult",
+    "FlashTemperatureSource",
     "ActionEffect",
     "ActionEntry",
     "ActionEntryFlags",
@@ -214,6 +244,11 @@ __all__ = [
     "ConfigParseError",
     "TruncatedConfigError",
     "InvalidResponseError",
+    "NamedStoreCommitError",
+    "NamedStoreStartError",
+    "NamedStoreUnavailableError",
+    "NamedStoreUnconfirmedError",
+    "NamedStoreVerificationError",
     "ImageEncodingError",
     "ClaimModeError",
     "FrameTooLongError",
@@ -227,7 +262,10 @@ __all__ = [
     "DriveModeSubstitutedError",
     "DriveModeTemperatureError",
     "DriveModeUnavailableError",
+    "DriveRuntimeError",
     "DriveSequenceUnsupportedError",
+    "FlashNamedPreloadError",
+    "FlashNamedPreloadReason",
     "PriorConflictError",
     "DisplayView",
     "DeviceKey",

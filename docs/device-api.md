@@ -237,6 +237,56 @@ upload can be stored in the armed slot instead of being shown. The protocol
 does not define a safe host abort command to clear an idle legacy arm.
 A malformed INFO reply raises `InvalidResponseError`.
 
+### Named multi-pass images
+
+On a backend with named storage, pass the config-declared drive mode explicitly.
+
+```python
+result = await device.store_drive_image(None, image, mode="colour16")
+print(result.detail.index, result.detail.availability)
+```
+
+The upload stores a replayable image without refreshing the panel. It uses the
+installed mode and calibration, encodes a full frame per pass, and returns the
+processed image only after the device confirms commit and a fresh slot detail
+matches the expected mode, pass count, scheme and digest. Experimental modes
+require `allow_experimental=True`. A temporary playback restriction can coexist
+with a verified commit. Read `result.detail.sensor_min_c` and
+`result.detail.sensor_max_c` for the effective sensor window when the firmware
+reports one.
+
+Passing `None` chooses the lowest suitable free or reusable run on raw flash, or
+the lowest free index on SD. Raw flash needs one adjacent slot per pass. To
+replace an existing raw group in place, supply its head index explicitly and
+use the same pass count. To restart an unfinished SD reservation, supply its
+index and `restart_sd=True`. Replacing a committed SD image requires a separate
+explicit erase. Confirm the current occupant before any erase and keep
+exclusive writer control through discovery and erase. A torn, ungrouped BAD
+index can block raw reuse and must be handled separately from its neighbors.
+
+`flash_slot_detail(slot)` reads the physical index's role, stored identity and
+playback availability. Check the head index before calling `flash_display()`.
+That call confirms queueing. Firmware checks availability again before drawing.
+`flash_store_diagnostic()` reads backend status even when the store is
+unmounted. Named writes require protocol 2.13 or newer and successful indexed
+discovery on the mounted backend. A diagnostic can identify a read-only store,
+possible prior color map, recovery block or unsupported medium. Preserve the
+store when the map or layout is uncertain. If a config edit changes the store
+layout or the records that define a named image, the edit can leave allocated
+images unavailable until the matching config returns or the images are re-uploaded.
+
+After a lost reply, reconnect if the library retired the connection and
+rediscover the store with `flash_info()` and `flash_slot_detail()` before deciding
+whether to upload again. Matching metadata after an uncertain attempt gives
+evidence about the current occupant. When `NamedStoreUnconfirmedError` carries
+the intended identity, use `error.expected.matches(detail)` on the fresh
+record. An explicit retry reads the config and
+renders the image again. `NamedStoreVerificationError` means the device sent its
+commit confirmation and the host could not verify the resulting metadata.
+Custom transports used for this operation must deliver ordered commands and may
+expose a `link_identity` property that changes on reconnect. Requests must stay
+on the connection that submitted them.
+
 ## Action tables and slideshows
 
 ```python

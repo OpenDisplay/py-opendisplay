@@ -638,13 +638,14 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         return bytes.fromhex(self.mac_address.replace(":", ""))[-3:]
 
     @_serialized
-    async def _read_config_bytes(self) -> bytes:
+    async def _read_config_bytes(self, *, retry: bool = True) -> bytes:
         """The stored config as sent, assembled from its READ_CONFIG chunks (``config_read``)."""
         return await read_config_blob(
             self._channel,
             first_timeout=self.TIMEOUT_FIRST_CHUNK,
             chunk_timeout=self.TIMEOUT_CONFIG_CHUNK,
             max_stray=self.MAX_STRAY_CONFIG_FRAMES,
+            retry=retry,
         )
 
     def _adopt_config(self, config: GlobalConfig | None) -> None:
@@ -1183,7 +1184,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         raw = await self._read_config_bytes()
         updated = edit_action_table_config(raw, edit)
         if updated != raw:
-            await self._write_config_bytes(updated)
+            await self._write_config_bytes(updated, previous=raw)
         # Update after the commit ACK so a failed INFO read cannot leave a stale config.
         try:
             config = parse_config_response(updated, require_display=False)
@@ -1246,9 +1247,10 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         warn_flash_config_counts(config)
         await self._write_config_bytes(config_data)
 
-    async def _write_config_bytes(self, config_data: bytes) -> None:
+    async def _write_config_bytes(self, config_data: bytes, *, previous: bytes | None = None) -> None:
         """Write a complete config container under the caller's command lock."""
         first_cmd, chunk_cmds = build_write_config_command(config_data)
+        await self._warn_named_config_change(config_data, previous=previous)
 
         # Send first command
         _LOGGER.debug("Sending first config chunk (%d bytes)", len(first_cmd))
@@ -1292,6 +1294,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
             ConfigClearError: The device answered with a NACK; nothing was erased.
             InvalidResponseError: Any other reply.
         """
+        await self._warn_named_config_change(None)
         await self._channel.write(build_config_clear_command())
         response = await self._channel.read(self.TIMEOUT_ACK)
         if len(response) >= 2 and response[0] == 0xFF and response[1] == CommandCode.CONFIG_CLEAR & 0xFF:

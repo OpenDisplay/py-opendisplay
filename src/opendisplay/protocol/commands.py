@@ -31,6 +31,8 @@ class CommandCode(IntEnum):
     FLASH_DISPLAY = 0x004B
     ACTION_INFO = 0x004C
     ACTION_FIRE = 0x004D
+    FLASH_SLOT_DETAIL = 0x004E
+    FLASH_REINITIALIZE = 0x004F
     REBOOT = 0x000F  # Reboot device
 
     # Authentication command (firmware with encryption support)
@@ -323,6 +325,7 @@ def build_direct_write_start_compressed(
 DRIVE_WRITE_FLAG_COMPRESSED = 0x01  # payload carries uncompressed_size + zlib stream
 DRIVE_WRITE_FLAG_ETAG = 0x08  # [old_etag:4 BE] follows the header (protocol 2.5)
 DRIVE_WRITE_FLAG_RECT = 0x10  # [x,y,w,h:2 LE] follows old_etag: the mode drawn on a rectangle
+DRIVE_WRITE_FLAG_STORE_ONLY = 0x20  # guarded named slot storage (protocol 2.13)
 # DRIVE_WRITE_FLAG_PIPELINED (0x02) is never set: Firmware target only, and data goes over 0x71.
 
 

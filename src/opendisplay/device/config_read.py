@@ -99,7 +99,7 @@ async def _drain(channel: SecureChannel, max_frames: int) -> None:
 
 
 async def read_config_blob(
-    channel: SecureChannel, *, first_timeout: float, chunk_timeout: float, max_stray: int
+    channel: SecureChannel, *, first_timeout: float, chunk_timeout: float, max_stray: int, retry: bool = True
 ) -> bytes:
     """Send READ_CONFIG and assemble the stored config from its chunks.
 
@@ -118,10 +118,15 @@ async def read_config_blob(
             arrived. When every attempt fails, the first attempt's error is raised.
     """
     first_error: ProtocolError | TruncatedConfigError | None = None
-    for attempt in range(1, CONFIG_READ_ATTEMPTS + 1):
+    attempts = CONFIG_READ_ATTEMPTS if retry else 1
+    for attempt in range(1, attempts + 1):
         try:
             return await _read_once(
-                channel, first_timeout=first_timeout, chunk_timeout=chunk_timeout, max_stray=max_stray
+                channel,
+                first_timeout=first_timeout,
+                chunk_timeout=chunk_timeout,
+                max_stray=max_stray,
+                strict_length=not retry,
             )
         except NoStoredConfigError:
             raise
@@ -131,14 +136,16 @@ async def read_config_blob(
             if first_error is None:  # not a lost chunk: nothing a second read would fix
                 raise
             _LOGGER.debug("Config read attempt %d failed too: %s", attempt, err)
-        if attempt < CONFIG_READ_ATTEMPTS:
+        if attempt < attempts:
             _LOGGER.warning("Config read lost a chunk (%s); reading it again", first_error)
             await _drain(channel, max_stray * 8)
     assert first_error is not None
     raise first_error
 
 
-async def _read_once(channel: SecureChannel, *, first_timeout: float, chunk_timeout: float, max_stray: int) -> bytes:
+async def _read_once(
+    channel: SecureChannel, *, first_timeout: float, chunk_timeout: float, max_stray: int, strict_length: bool
+) -> bytes:
     """Send READ_CONFIG and assemble the stored config from its chunks.
 
     Returns:
@@ -224,5 +231,7 @@ async def _read_once(channel: SecureChannel, *, first_timeout: float, chunk_time
             total_length,
         )
 
+    if strict_length and len(tlv_data) != total_length:
+        raise ProtocolError(f"Config length {len(tlv_data)} differs from announced length {total_length}")
     _LOGGER.info("Received complete TLV data: %d bytes", len(tlv_data))
     return bytes(tlv_data)

@@ -559,6 +559,11 @@ class BLEConnection:
             raise BLETimeoutError(f"No response received within {timeout}s") from e
 
     @property
+    def link_identity(self) -> object:
+        """Identify the BLE client that owns this link."""
+        return self._client
+
+    @property
     def is_connected(self) -> bool:
         """Check if currently connected to device."""
         return self._client is not None and self._client.is_connected
