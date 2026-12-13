@@ -74,6 +74,8 @@ class Refusal(IntEnum):
     RECORD = 0xF1
     REPLAY = 0xF2
     INTEGRITY = 0xF3
+    QUARANTINED = 0xFB  # unclaimed, a claim-mode session ended without a claim < 10 min ago
+    CLAIM_FIRST = 0xFC  # ENTER_DFU on an unclaimed device: claim it first
     CLAIM_MODE = 0xFD
     OVERSIZE = 0xFE
 
@@ -200,6 +202,7 @@ DFLAG_HAS_PANEL: Final = 0x01
 DFLAG_HAS_RESET_PIN: Final = 0x02
 DFLAG_KEY_LEGACY: Final = 0x04
 DFLAG_CLAIM_MODE_FRESH: Final = 0x08
+DFLAG_HOLD: Final = 0x10
 _STATUS_LEN: Final = 19
 
 
@@ -250,6 +253,17 @@ class SecStatus:  # pylint: disable=too-many-instance-attributes
     def has_panel(self) -> bool:
         """A drawable display is configured; the device will try to render the code."""
         return bool(self.dflags & DFLAG_HAS_PANEL)
+
+    @property
+    def hold(self) -> bool:
+        """Kind HOLD (§ 7.11): in claim mode, the claim ends with a second button hold; outside it,
+        on an unclaimed device, holding the button while connected starts claim mode."""
+        return bool(self.dflags & DFLAG_HOLD)
+
+    @property
+    def button_claim(self) -> bool:
+        """Unclaimed, in normal mode, and the button hold is armed: claim without a power cycle."""
+        return self.hold and self.state == SecState.UNCLAIMED and not self.claim_mode
 
     @property
     def key_legacy(self) -> bool:

@@ -27,11 +27,13 @@ from ..exceptions import (
     AuthenticationFailedError,
     AuthenticationRequiredError,
     AuthenticationSessionExistsError,
+    ClaimFirstError,
     ClaimModeError,
     FrameTooLongError,
     IntegrityCheckError,
     OpenDisplayTimeoutError,
     ProtocolError,
+    QuarantinedError,
 )
 from ..protocol import (
     CHUNK_SIZE,
@@ -321,9 +323,14 @@ class SecureChannel:
             return raw
         # Three-byte refusals (opendisplay_protocol.h § 11.2(5), (12)), matched by exact length so a
         # 4-byte [FF][cmd][err][00] NACK is never one: [00][cmd][FE] needs a session (2.x and 3.x),
-        # [FF][cmd][FD] is claim mode, [FF][cmd][FE] a frame over the display's limit.
+        # [FF][cmd][FD] is claim mode, [FF][51][FC] claim first, [FF][cmd][FB] quarantine,
+        # [FF][cmd][FE] a frame over the display's limit.
         if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.CLAIM_MODE:
             raise ClaimModeError(raw[1])
+        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.CLAIM_FIRST:
+            raise ClaimFirstError(raw[1])
+        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.QUARANTINED:
+            raise QuarantinedError(raw[1])
         if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.OVERSIZE:
             raise FrameTooLongError(raw[1])
         if len(raw) == 3 and raw[0] == 0x00 and raw[2] == 0xFE:

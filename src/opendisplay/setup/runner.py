@@ -7,7 +7,8 @@ asking for a wired install, resumed after the device was updated some other way,
 image confirm) are remembered as done.
 
 A claim code is confirmed on the link that asked for it: the run holds that link open across the
-``NeedClaimCode`` request. A saved run does not keep it; resumed, it starts the claim again.
+``NeedClaimCode`` request, and across a ``NeedGesture`` for a button hold, which must happen while
+a link is open. A saved run does not keep it; resumed, it starts the claim again.
 
 Secrets never enter the saved run: the backup goes to the caller's ``backup_sink`` as it is, and
 the run keeps a copy without secrets to configure the device from if its config is lost.
@@ -41,7 +42,7 @@ from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
-from ..sec2.errors import Sec2CodeMismatchError
+from ..sec2.errors import ClaimNotAcceptedError, Sec2CodeMismatchError
 from . import requests as rq
 from .configure import strip_secrets, write_and_verify
 from .planner import Step, plan_setup
@@ -53,6 +54,7 @@ INSTALL_URL: Final = "https://opendisplay.org/firmware/install/"
 RELEASES_URL: Final = "https://github.com/OpenDisplay/Firmware_Unified/releases/tag/"
 _REBOOT_ALLOWANCE_S: Final = 180.0
 _MAX_STEPS: Final = 24
+_HOLD_SETTLE_S: Final = 15.0  # a button hold answered as done: the reset that drops the link follows
 _FORMAT: Final = 1
 _USB_SERIAL_DFU: Final = "adafruit-serial-dfu"
 _REMEMBERED: Final = frozenset({Step.BACK_UP, Step.CONFIRM_IMAGE, Step.VERIFY_PANEL, Step.SECRETS})
@@ -312,7 +314,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             async with AsyncExitStack() as stack:
                 dev = await stack.enter_async_context(device_factory())
                 step, request = await self._next(dev, stack.aclose)
-                if isinstance(request, rq.NeedClaimCode):
+                if isinstance(request, rq.NeedClaimCode) or request == rq.NeedGesture("button_hold"):
                     self._live = (stack.pop_all(), dev)
             if step is None or request is not None:
                 self.pending = request
@@ -585,19 +587,25 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
     async def _claim(self, dev: Any) -> rq.Request:
         status = dev.security.status
         if status is None or not status.claim_mode:
-            return rq.NeedGesture()
+            return rq.NeedGesture("button_hold" if status is not None and status.button_claim else "claim_mode")
         flow = await dev.security.claim()
         await flow.begin()
         code = await flow.exchange_nonces()
         self._live_flow = flow
-        return rq.NeedClaimCode(has_panel=bool(code.has_panel), retry=self._claim_retry)
+        return rq.NeedClaimCode(has_panel=bool(code.has_panel), retry=self._claim_retry, accept_hold=code.accept_hold)
 
     async def _finish_claim(self) -> None:
         """Confirm a claim on the link that asked for the code, then close it."""
         if self._live is None:
             return
-        stack, _ = self._live
-        flow, self._live = self._live_flow, None
+        stack, dev = self._live
+        flow, self._live, self._live_flow = self._live_flow, None, None
+        if flow is None:  # a button hold: the display resets into claim mode, which drops the link
+            try:
+                await dev.security.wait_for_button_hold(_HOLD_SETTLE_S)
+            finally:
+                await stack.aclose()
+            return
         code, self._claim_code = self._claim_code, None
         try:
             if code is None:
@@ -608,5 +616,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 self._claim_retry = False
             except Sec2CodeMismatchError:
                 self._claim_retry = True  # confirm() sent ABORT; the next claim asks again
+            except ClaimNotAcceptedError as err:
+                raise SetupError(str(err)) from err
         finally:
             await stack.aclose()

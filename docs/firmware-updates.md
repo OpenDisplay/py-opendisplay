@@ -53,8 +53,10 @@ nothing on disk, `store=False`; Home Assistant does both.
   or Home Assistant with an ESPHome Bluetooth proxy. Before the bootloader, `update()` asks the
   connection to clear its GATT cache, which a proxy honours.
 - **Refused before anything is sent** (`UpdateRefusedError`): firmware 2.x on chips other than BG22, claim mode (claim the
-  display or call `dev.security.use_without_key()` first), and an image for another target or chip.
-- **Security**: an unclaimed display takes an update as it is. A claimed one is unlocked with a
+  display or call `dev.security.use_without_key()` first), an unclaimed display on firmware 3.5 or
+  later (claim it first), and an image for another target or chip.
+- **Security**: an unclaimed display before 3.5 takes an update as it is; from 3.5 on, only a
+  claimed display is updated. A claimed one is unlocked with a
   sealed ENTER_DFU on its session first, and again after the reboot, to read the image slots
   (the reboot locks SMP again); `dev.firmware.enable_ota()` does only that step.
 - **Confirmation**: after the reboot, `update()` reconnects and sends one command, which makes the

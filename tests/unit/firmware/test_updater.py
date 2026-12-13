@@ -489,6 +489,12 @@ async def test_the_update_can_be_run_twice_with_the_same_image(monkeypatch: pyte
     ("kwargs", "image", "message"),
     [
         ({"claim_mode": True}, ESP32_S3_IMAGE, "claim mode"),
+        ({"version": "3.5.0"}, ESP32_S3_IMAGE, "not claimed"),
+        (
+            {"version": "3.5.0", "target": FirmwareTarget.EFR32BG22, "ic_type": ICType.EFR32BG22},
+            GBL_IMAGE,
+            "not claimed",
+        ),
         ({"version": "2.24.0"}, ESP32_S3_IMAGE, "first move to 3.0"),
         (
             {"version": "2.3.0", "target": FirmwareTarget.NRF52840, "ic_type": ICType.NRF52840},
@@ -759,6 +765,30 @@ async def test_the_unlock_for_a_further_smp_link_waits_for_the_drop_before_closi
     await unlock()
 
     assert device.calls[-3:] == ["enter_dfu", "dropped", "disconnect"]
+
+
+async def test_enable_ota_refuses_an_unclaimed_display_on_3_5() -> None:
+    from opendisplay.device.api import FirmwareView
+
+    device = _Device(version="3.5.0")
+    with pytest.raises(UpdateRefusedError, match="not claimed"):
+        await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
+    assert device.calls == []
+
+
+async def test_enable_ota_turns_the_claim_first_refusal_into_a_refused_update() -> None:
+    """A build that reports an older version still answers [FF][51][FC] when unclaimed."""
+    from opendisplay.device.api import FirmwareView
+    from opendisplay.exceptions import ClaimFirstError
+
+    device = _Device(target=FirmwareTarget.EFR32BG22, ic_type=ICType.EFR32BG22)
+
+    async def refuse() -> None:
+        raise ClaimFirstError()
+
+    device.legacy.trigger_dfu_bootloader = refuse  # type: ignore[method-assign]
+    with pytest.raises(UpdateRefusedError, match="not claimed"):
+        await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
 
 
 async def test_enable_ota_refuses_in_claim_mode() -> None:

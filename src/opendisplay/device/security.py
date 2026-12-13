@@ -17,7 +17,9 @@ first session when a key store can keep the new key, unless the caller opts out 
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING, Final
 
 from .. import redraw
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _SEC2_MIN_MAJOR: Final = 3
+_HOLD_POLL_S: Final = 0.25
 
 
 class SecurityView:
@@ -211,11 +214,29 @@ class SecurityView:
 
     # ── operations ───────────────────────────────────────────────────────────
 
+    async def wait_for_button_hold(self, timeout: float = 60.0) -> bool:
+        """Wait while the user holds the display's button to start claim mode (kind HOLD, § 7.11).
+
+        For a display whose ``status.button_claim`` is set: ask the user to hold the button for
+        about 5 seconds and let go, with this connection open and idle. The display then resets
+        into claim mode, which drops the connection. Returns ``True`` once it dropped (reconnect,
+        and the display is in claim mode), ``False`` when ``timeout`` passed first.
+        """
+        transport = self._transport()
+        deadline = time.monotonic() + timeout
+        while transport.is_connected:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(_HOLD_POLL_S)
+        return True
+
     async def claim(self) -> ClaimFlow:
         """Start claiming this unclaimed device (it must be in claim mode); returns the flow.
 
         Run ``begin()``, ``exchange_nonces()``, then ``confirm(typed_code)``. The confirmed claim's
-        session is installed on this connection, and the key promoted in the key store.
+        session is installed on this connection, and the key promoted in the key store. A claim
+        mode started by the button (``flow.accept_hold``) completes only after a second hold, which
+        ``confirm()`` waits for.
 
         Raises:
             ValueError: No key store: the new key would have nowhere to live.

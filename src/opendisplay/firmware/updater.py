@@ -1,11 +1,12 @@
 """``update()``: a firmware 3.x update over Bluetooth, the same six steps whatever the method.
 
-1. Refuse what the device cannot take: claim mode, firmware 2.x (the first move to 3.0 is the
-   setup flow), a target without a Bluetooth update, an image for another target.
+1. Refuse what the device cannot take: claim mode, an unclaimed display on firmware 3.5 or later
+   (only its owner updates it), firmware 2.x (the first move to 3.0 is the setup flow), a target
+   without a Bluetooth update, an image for another target.
 2. Enable the update by security state (SECURITY_V2 § 6.1): a claimed device needs a sealed
    ENTER_DFU (ESP32 then unlocks SMP until it reboots; Nordic for the next link only, so every
-   further SMP link gets its own ENTER_DFU); an unclaimed one needs nothing, except a BG22, whose
-   ENTER_DFU is what reboots it into the AppLoader.
+   further SMP link gets its own ENTER_DFU); an unclaimed one before 3.5 needs nothing, except a
+   BG22, whose ENTER_DFU is what reboots it into the AppLoader.
 3. Transfer: mcumgr SMP (ESP32, nRF52840, nRF54) or the Silicon Labs AppLoader (BG22).
 4. Wait for the reboot and reconnect. The reset is noted as a redraw (``opendisplay.redraw``), so
    the reconnect waits by itself: the E1002 was not seen for 1.5 to 2 minutes after its reset.
@@ -32,7 +33,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Final
 
 from .. import redraw
-from ..exceptions import BLEConnectionError, OpenDisplayError, OTAError
+from ..exceptions import BLEConnectionError, ClaimFirstError, OpenDisplayError, OTAError
 from ..models.enums import ICType
 from ..models.firmware_form import config_for_firmware
 from ..models.ident import FirmwareTarget
@@ -53,6 +54,7 @@ REBOOT_ALLOWANCE_S: Final = 180.0  # reboot + a Spectra redraw: not seen for 1.5
 _SCAN_TIMEOUT_S: Final = 30.0
 _SCAN_ATTEMPTS: Final = 3  # macOS sometimes misses a display that has just been disconnected
 _APPLOADER_NAME: Final = "OTA"
+_CLAIM_FIRST_FIRMWARE: Final = (3, 5)  # ENTER_DFU on an unclaimed display answers FC (SECURITY_V2 § 6.1)
 # A claimed nRF unlocks SMP 500 ms after ENTER_DFU, then drops the link itself (opendisplay_ble.c,
 # dfu_work_handler). Wait that long for the drop before going on without it.
 _UNLOCK_DROP_TIMEOUT_S: Final = 3.0
@@ -154,6 +156,7 @@ def _check(device: Device, image: bytes) -> FirmwareTarget | int:
     config = device.config.cached
     _check_image(target, image, config.system.ic_type if config is not None else None)
     _refuse_claim_mode(device)
+    _refuse_unclaimed(device)
     return target
 
 
@@ -164,6 +167,21 @@ def _refuse_claim_mode(device: Device) -> None:
             "The display is in claim mode, which refuses updates: claim it, or leave claim mode "
             "with dev.security.use_without_key(), then update"
         )
+
+
+_CLAIM_FIRST: Final = (
+    "The display is not claimed: firmware 3.5 and later take updates only from their owner. Claim it, then update"
+)
+
+
+def _refuse_unclaimed(device: Device) -> None:
+    """Firmware 3.5 takes updates only from its owner: an unclaimed one answers ENTER_DFU with FC."""
+    status = device.security.status
+    if status is None or status.state != SecState.UNCLAIMED:
+        return
+    firmware = device.profile.firmware
+    if (firmware["major"], firmware["minor"]) >= _CLAIM_FIRST_FIRMWARE:
+        raise UpdateRefusedError(_CLAIM_FIRST)
 
 
 async def enter_apploader(legacy: Any) -> None:
@@ -184,18 +202,22 @@ async def enable_ota(device: Device) -> None:
     """Step 2: unlock the update where the firmware needs it (SECURITY_V2 § 6.1).
 
     A claimed device gets ENTER_DFU on its open, sealed session; a BG22 gets it in any state,
-    since it is what reboots it into the AppLoader. An unclaimed ESP32 or nRF needs nothing.
+    since it is what reboots it into the AppLoader. An unclaimed ESP32 or nRF before 3.5 needs nothing.
 
     Raises:
-        UpdateRefusedError: The display is in claim mode.
+        UpdateRefusedError: The display is in claim mode, or unclaimed on firmware 3.5 or later.
     """
     _refuse_claim_mode(device)
+    _refuse_unclaimed(device)
     status = device.security.status
     claimed = status is not None and status.state == SecState.CLAIMED
-    if _METHODS.get(_target(device) or -1) == APPLOADER:
-        await enter_apploader(device.legacy)
-    elif claimed:
-        await _send_unlock(device)
+    try:
+        if _METHODS.get(_target(device) or -1) == APPLOADER:
+            await enter_apploader(device.legacy)
+        elif claimed:
+            await _send_unlock(device)
+    except ClaimFirstError as err:  # the display said so, whatever version it reports
+        raise UpdateRefusedError(_CLAIM_FIRST) from err
 
 
 async def _send_unlock(device: Device) -> None:

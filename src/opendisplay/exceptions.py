@@ -161,6 +161,32 @@ class ClaimModeError(ProtocolError):
         self.command = command
 
 
+class ClaimFirstError(ProtocolError):
+    """An unclaimed display refused a firmware update: ``[FF][51][FC]`` (firmware 3.5 and later).
+
+    Only the owner can update a display: claim it, then update it over the sealed session.
+    """
+
+    def __init__(self, command: int = 0x51) -> None:
+        super().__init__("The display is not claimed and takes firmware updates only from its owner; claim it first")
+        self.command = command
+
+
+class QuarantinedError(ProtocolError):
+    """The display refused the command for 10 minutes after a failed claim: ``[FF][cmd][FB]``.
+
+    A claim-mode session ended without a claim, so the unclaimed display refuses drawing and config
+    writes for 10 minutes. Wait, power-cycle the display, or claim it.
+    """
+
+    def __init__(self, command: int) -> None:
+        super().__init__(
+            f"The display refused command 0x{command:04x} after a claim that did not complete; wait up to 10 "
+            "minutes, power-cycle it, or claim it"
+        )
+        self.command = command
+
+
 class FrameTooLongError(ProtocolError):
     """The display refused a frame over its size limit: ``[FF][cmd][FE]`` (a client bug).
 

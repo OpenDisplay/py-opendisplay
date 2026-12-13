@@ -53,6 +53,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
     target: int = FirmwareTarget.ESP32
     state: SecState = SecState.UNCLAIMED
     claim_mode: bool = False
+    hold: bool = False  # the display has a claim button (firmware 3.5)
     fresh: bool = False
     key_legacy: bool = False
     config: GlobalConfig | None = None
@@ -73,7 +74,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
             300 if self.claim_mode else 0,
             bytes(8),
             3600,
-            (0x04 if self.key_legacy else 0) | (0x01 if self.config else 0),
+            (0x04 if self.key_legacy else 0) | (0x01 if self.config else 0) | (0x10 if self.hold else 0),
             3,
         )
 
@@ -86,7 +87,7 @@ class _Flow:
         self.world.calls.append("claim_begin")
 
     async def exchange_nonces(self) -> Any:
-        return SimpleNamespace(has_panel=self.world.config is not None)
+        return SimpleNamespace(has_panel=self.world.config is not None, accept_hold=self.world.hold)
 
     async def confirm(self, typed: str) -> None:
         if "".join(typed.split()) != self.world.code:  # as kdf.normalize_typed_code ignores spaces
@@ -120,6 +121,10 @@ class _Dev:
         async def claim() -> _Flow:
             return _Flow(w)
 
+        async def wait_for_button_hold(timeout: float = 60.0) -> bool:
+            w.calls.append("wait_for_button_hold")
+            return w.claim_mode
+
         async def rotate_key() -> bytes:
             w.calls.append("rotate_key")
             w.key_legacy = False
@@ -150,6 +155,7 @@ class _Dev:
             sec2_session_open=w.state == SecState.CLAIMED,
             use_without_key=use_without_key,
             claim=claim,
+            wait_for_button_hold=wait_for_button_hold,
             rotate_key=rotate_key,
         )
         self.config = SimpleNamespace(cached=w.config, read=read, write=write)
@@ -269,6 +275,22 @@ async def test_a_claim_code_is_confirmed_on_the_link_that_asked_for_it() -> None
 
     assert world.calls.index("claim_confirm") < world.calls.index("disconnect", world.calls.index("claim_begin"))
     assert world.calls.count("connect") >= connects
+
+
+async def test_a_display_with_a_button_is_held_into_claim_mode_on_an_open_link() -> None:
+    """§ 7.11: the hold counts only while a link is open, so the run keeps it across the request."""
+    world = _World(config=_keyed(), hold=True)
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+
+    req = await run.run_until_input(_factory(world))
+    assert req == rq.NeedGesture("button_hold")
+    assert world.calls[-1] != "disconnect"  # held open for the hold
+    world.claim_mode = True  # the hold resets the display into claim mode, kind HOLD
+    run.answer(req, None)
+
+    code = await run.run_until_input(_factory(world))
+    assert isinstance(code, rq.NeedClaimCode) and code.accept_hold
+    assert world.calls.index("wait_for_button_hold") < world.calls.index("disconnect")
 
 
 async def test_a_wrong_claim_code_is_asked_again() -> None:

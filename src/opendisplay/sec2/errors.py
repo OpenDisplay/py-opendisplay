@@ -25,6 +25,7 @@ class SecErr(IntEnum):
     ATTEMPTS_EXHAUSTED = 0x0D
     LOCKED = 0x0E
     WRONG_TRANSPORT = 0x0F
+    ACCEPT_PENDING = 0x10  # kind HOLD: CONFIRM was right, the device waits for the accept hold (§ 8.9)
 
 
 class Sec2Error(ProtocolError):
@@ -127,7 +128,8 @@ class Sec2BusyError(Sec2DeviceError):
 _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
     SecErr.NOT_IN_CLAIM_MODE: (
         NotInClaimModeError,
-        "The display is not in claim mode. Power-cycle it twice quickly to start claim mode, then try again.",
+        "The display is not in claim mode. Power-cycle it twice quickly, or on a display with a button hold "
+        "it for about 5 seconds while connected, to start claim mode, then try again.",
     ),
     SecErr.ALREADY_CLAIMED: (
         AlreadyClaimedError,
@@ -137,7 +139,7 @@ _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
     SecErr.ATTEMPTS_EXHAUSTED: (
         ClaimAttemptsExhaustedError,
         "All three codes of this claim attempt were used and the display left claim mode. Power-cycle it "
-        "twice quickly to try again.",
+        "twice quickly, or hold its button, to try again.",
     ),
     SecErr.LOCKED: (
         DeviceLockedError,
@@ -176,6 +178,19 @@ class Sec2CodeMismatchError(Sec2Error):
 
 class Sec2InterferenceError(Sec2Error):
     """A check that only an interfering party fails: the claim was aborted."""
+
+
+class ClaimNotAcceptedError(Sec2Error):
+    """A button claim (kind HOLD) was not accepted on the device: no second hold in time (§ 8.9).
+
+    The claim failed and cost one of the three codes; the key the client staged stays a candidate.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The display did not accept the claim: the button was not held again in time. "
+            "Start the claim again while codes are left."
+        )
 
 
 class Sec2ClaimUnconfirmedError(Sec2Error):
