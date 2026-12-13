@@ -41,7 +41,15 @@ _UNTESTED_PROMPT = (
     "Panel {name} ({panel:#06x}): its drive data is 'equivalent': it replays byte-identically to what "
     "firmware 2.x sent, but nobody has watched this panel draw with it. Continue? [y/N] "
 )
-_PACKET_LABELS = {0xAE: "drive mode", 0xAF: "waveform", 0xB0: "calibration", 0xB1: "panel", 0xB3: "display controller"}
+_PACKET_LABELS = {
+    0xAE: "drive mode",
+    0xAF: "waveform",
+    0xB0: "calibration",
+    0xB1: "panel",
+    0xB3: "display controller",
+    0xB4: "panel probe",
+    0xB5: "alternate drive packet",
+}
 
 
 def _connect_kwargs(device_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -87,6 +95,8 @@ def _describe(packet: LengthPrefixedPacket) -> str:
     label = _PACKET_LABELS.get(packet.packet_type, "packet")
     if packet.packet_type == 0xAE and len(packet.body) >= 14:
         label += f" {packet.body[1]} '{packet.body[2:14].split(bytes(1), 1)[0].decode('ascii', 'replace')}'"
+    if packet.packet_type in (0xB4, 0xB5) and packet.body:
+        label += f" for display {packet.body[0]}"
     return f"0x{packet.packet_type:02X} {label}: {len(packet.to_bytes())} bytes"
 
 
