@@ -1,4 +1,4 @@
-"""Wire framing for image slot commands and guarded named transfers."""
+"""Wire framing for image slot commands and guarded multi-pass image storage."""
 
 from struct import Struct
 
@@ -141,14 +141,16 @@ def validate_flash_named_preload_response(
         return
     nack = bytes([0xFF, CommandCode.FLASH_PRELOAD])
     if data == nack:
-        raise ProtocolError("Device refused named FLASH_PRELOAD")
+        raise ProtocolError("Device refused FLASH_PRELOAD for multi-pass image storage")
     if len(data) == 5 and data[:4] == nack + bytes([slot, mode]):
         try:
             reason = FlashNamedPreloadReason(data[4])
         except ValueError:
-            raise InvalidResponseError(f"Unrecognized named FLASH_PRELOAD reason: {data[4]:02x}") from None
+            raise InvalidResponseError(
+                f"Unrecognized FLASH_PRELOAD reason for multi-pass image storage: {data[4]:02x}"
+            ) from None
         raise FlashNamedPreloadError(slot, mode, reason)
-    raise InvalidResponseError(f"Invalid named FLASH_PRELOAD response: {data.hex(' ')}")
+    raise InvalidResponseError(f"Invalid FLASH_PRELOAD response for multi-pass image storage: {data.hex(' ')}")
 
 
 def build_flash_slot_detail_command(slot: int | None = None) -> bytes:
@@ -195,7 +197,7 @@ def _validate_detail_role(
     slot: int, state: FlashSlotState | int, role: FlashSlotRole, head: int, mode: int, passes: int
 ) -> None:
     if role is not FlashSlotRole.UNGROUPED and (mode == 0 or not 2 <= passes <= 8):
-        raise InvalidResponseError("Invalid FLASH_SLOT_DETAIL named mode or pass count")
+        raise InvalidResponseError("Invalid FLASH_SLOT_DETAIL multi-pass mode or pass count")
     if role is FlashSlotRole.MEMBER:
         if state is not FlashSlotState.MEMBER or not head < slot < head + passes <= FLASH_SLOT_COUNT_MAX:
             raise InvalidResponseError("Inconsistent FLASH_SLOT_DETAIL member")
@@ -272,11 +274,11 @@ def build_named_store_start_command(
     validate_slot_index(slot)
     _validate_named_mode(mode)
     if not 2 <= passes <= 8:
-        raise ValueError("Named storage requires between two and eight passes")
+        raise ValueError("Multi-pass image storage requires between two and eight passes")
     if not 0 <= digest <= 0xFFFFFFFF:
-        raise ValueError("Named image digest must fit in four unsigned bytes")
+        raise ValueError("Multi-pass image digest must fit in four unsigned bytes")
     if uncompressed_size is not None and not 0 < uncompressed_size <= 0xFFFFFFFF:
-        raise ValueError("Named image size must fit in four unsigned bytes and be positive")
+        raise ValueError("Multi-pass image size must fit in four unsigned bytes and be positive")
     flags = DRIVE_WRITE_FLAG_STORE_ONLY
     size_field = b""
     if uncompressed_size is not None:
@@ -306,7 +308,7 @@ def validate_named_store_end_response(data: bytes) -> None:
 def validate_named_store_completion(data: bytes) -> None:
     """Require a two-byte success frame after END acceptance."""
     if data in (b"\x00\x74", b"\xff\x72"):
-        raise NamedStoreCommitError("Device reported failure after accepting named store END")
+        raise NamedStoreCommitError("Device accepted END and then reported a multi-pass image storage failure")
     _validate_flash_extension_response(data, b"\x00\x73", 2)
 
 
@@ -319,4 +321,4 @@ def _validate_flash_extension_response(data: bytes, prefix: bytes, size: int) ->
 
 def _validate_named_mode(mode: int) -> None:
     if not 1 <= mode <= 0xFF:
-        raise ValueError("Named storage requires a nonzero one-byte mode index")
+        raise ValueError("Multi-pass image storage requires a nonzero one-byte mode index")

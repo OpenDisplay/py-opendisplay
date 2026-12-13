@@ -231,12 +231,14 @@ class SlotStore:
             )
             if slot is None:
                 message = (
-                    "Named image needs one free SD slot" if count == 1 else f"Named image needs {count} adjacent slots"
+                    "A multi-pass image needs one free SD slot"
+                    if count == 1
+                    else f"A multi-pass image needs {count} adjacent slots"
                 )
                 raise ProtocolError(message)
         require_slot(info, slot)
         if slot + count > info.slot_count:
-            raise ValueError(f"Named image needs {count} adjacent slots starting at {slot}")
+            raise ValueError(f"A multi-pass image needs {count} adjacent slots starting at {slot}")
         details = [await self.writable_detail(index, timeout) for index in range(slot, slot + count)]
         if any(
             detail.state != record.state or (record.digest is not None and detail.digest != record.digest)
@@ -247,7 +249,7 @@ class SlotStore:
         return details
 
     async def named_preload(self, slot: int, plan: NamedStorePlan, timeout: float, *, restart: bool) -> None:
-        """A lost write or reply can leave an ordinary or named arm pending."""
+        """A lost write or reply can leave an ordinary or multi-pass storage arm pending."""
         mode = plan.mode
         command = build_flash_named_preload_command(slot, mode.mode_index, restart=restart)
         self.needs_disarm = True
@@ -364,7 +366,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
 
     @serialized
     async def flash_store_diagnostic(self) -> FlashStoreDiagnostic:
-        """Read the backend status on firmware that implements named-store diagnostics."""
+        """Read backend status for multi-pass image storage."""
         self._require_named_minor(await self.read_ident())
         return await self._slots.diagnostic(self.TIMEOUT_ACK)
 
@@ -372,7 +374,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
     def _require_named_minor(ident: DeviceIdent) -> None:
         if ident.proto_minor < FLASH_NAMED_MIN_PROTO_MINOR:
             raise NamedStoreUnavailableError(
-                f"Named storage requires protocol 2.{FLASH_NAMED_MIN_PROTO_MINOR} or later"
+                f"Multi-pass image storage requires protocol 2.{FLASH_NAMED_MIN_PROTO_MINOR} or later"
             )
 
     async def _diagnose_named_store(self, slots: SlotStore, cause: OpenDisplayError) -> NamedStoreUnavailableError:
@@ -416,7 +418,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
             await self._warn_named_config_effects(ident, before, after)
         except OpenDisplayError as err:
             _LOGGER.warning(
-                "Could not check stored named images before the config edit (%s). "
+                "Could not check stored multi-pass images before the config edit (%s). "
                 "Potentially affected images can become unavailable until the matching config returns "
                 "or the images are re-uploaded.",
                 err,
@@ -452,7 +454,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
                 affected.append(detail.index)
         if affected:
             _LOGGER.warning(
-                "The config edit can make named images at slots %s BAD. "
+                "The config edit can make multi-pass images at slots %s BAD. "
                 "They remain allocated until erased and can replay again with matching config or re-upload.",
                 ", ".join(map(str, affected)),
             )
@@ -475,7 +477,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
         rotate: Rotation = Rotation.ROTATE_0,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> NamedStoreResult:
-        """Store a named multi-pass image for replay and verify its metadata after commit.
+        """Store a multi-pass image for playback and verify its metadata after commit.
 
         With slot=None, choose the lowest suitable free or reusable run. An explicit raw
         index can replace a complete group with the same pass count. An explicit SD index
@@ -488,7 +490,9 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
 
         def require_owner() -> None:
             if self._channel is not channel:
-                raise OpenDisplayConnectionError("Named storage device attachment changed; start a fresh attempt")
+                raise OpenDisplayConnectionError(
+                    "The device attachment changed during multi-pass image storage. Start a fresh attempt"
+                )
             channel.require_link(link)
 
         require_owner()
@@ -509,7 +513,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
                 or config.unparsed_tail
                 or sum(len(packet) for _, packet in iter_config_packets(packets)) != len(packets)
             ):
-                raise ConfigParseError("Named storage requires a complete stored config with valid CRC")
+                raise ConfigParseError("Multi-pass image storage requires a complete stored config with valid CRC")
             legacy_timeout = config.security_config.session_timeout_seconds if config.security_config is not None else 0
             plan = NamedStorePlan.from_config(
                 config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
@@ -651,7 +655,9 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
             retire = True
             if not isinstance(err, OpenDisplayError):
                 raise
-            _LOGGER.warning("Named PRELOAD clearance was unconfirmed; retiring the connection (%s)", err)
+            _LOGGER.warning(
+                "Could not confirm PRELOAD clearance for multi-pass image storage. Retiring the connection (%s)", err
+            )
         finally:
             if retire and self._channel is channel:
                 await channel.retire(link)

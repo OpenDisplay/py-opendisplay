@@ -237,9 +237,9 @@ upload can be stored in the armed slot instead of being shown. The protocol
 does not define a safe host abort command to clear an idle legacy arm.
 A malformed INFO reply raises `InvalidResponseError`.
 
-### Named multi-pass images
+### Multi-pass Playback
 
-On a backend with named storage, pass the config-declared drive mode explicitly.
+For stored multi-pass playback, pass the config-declared drive mode explicitly when you upload.
 
 ```python
 result = await device.store_drive_image(None, image, mode="colour16")
@@ -268,11 +268,11 @@ index can block raw reuse and must be handled separately from its neighbors.
 playback availability. Check the head index before calling `flash_display()`.
 That call confirms queueing. Firmware checks availability again before drawing.
 `flash_store_diagnostic()` reads backend status even when the store is
-unmounted. Named writes require protocol 2.13 or newer and successful indexed
+unmounted. Multi-pass image storage requires protocol 2.13 or newer and successful indexed
 discovery on the mounted backend. A diagnostic can identify a read-only store,
 possible prior color map, recovery block or unsupported medium. Preserve the
 store when the map or layout is uncertain. If a config edit changes the store
-layout or the records that define a named image, the edit can leave allocated
+layout or the records that define a multi-pass image, the edit can leave allocated
 images unavailable until the matching config returns or the images are re-uploaded.
 
 After a lost reply, reconnect if the library retired the connection and

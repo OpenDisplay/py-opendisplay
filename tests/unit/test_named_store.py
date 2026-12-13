@@ -303,7 +303,9 @@ async def test_lost_completion_carries_the_intended_identity_for_rediscovery(fak
     )
     dev = _device(fake, named_config)
     async with dev:
-        with pytest.raises(NamedStoreUnconfirmedError) as failed:
+        with pytest.raises(
+            NamedStoreUnconfirmedError, match="Multi-pass image storage is unconfirmed at slot 0"
+        ) as failed:
             await dev.store_drive_image(0, named_image, mode="colour16", dither_mode=DitherMode.NONE)
         assert not fake.is_connected
     expected = failed.value.expected
@@ -329,7 +331,7 @@ async def test_late_commit_refusal_is_typed(fake_transport, named_config, named_
         ]
     )
     async with _device(fake, named_config) as dev:
-        with pytest.raises(NamedStoreCommitError) as failed:
+        with pytest.raises(NamedStoreCommitError, match="multi-pass image storage failure") as failed:
             await dev.store_drive_image(0, named_image, mode="colour16")
         assert not fake.is_connected
     assert "Inspect fresh indexed detail" in failed.value.__notes__[0]
@@ -460,7 +462,7 @@ async def test_connection_replacement_during_render_discards_payload(
 
     monkeypatch.setattr(slots, "prepare_multipass", render)
     async with _device(fake, named_config) as dev:
-        with pytest.raises(OpenDisplayConnectionError, match="connection changed"):
+        with pytest.raises(OpenDisplayConnectionError, match="connection changed during multi-pass image storage"):
             await dev.store_drive_image(0, named_image, mode="colour16")
         assert fake.is_connected
     assert fake.written[-1] == b"\x00\x40"
@@ -706,7 +708,7 @@ async def test_clear_config_warns_about_named_heads_before_sending_clear(fake_tr
         _H("00 4E"),
         _H("00 45"),
     ]
-    assert "can make named images at slots 0 BAD" in caplog.text
+    assert "can make multi-pass images at slots 0 BAD" in caplog.text
 
 
 async def test_config_edit_with_unavailable_enumeration_warns_and_preserves_requested_commit(
@@ -717,7 +719,7 @@ async def test_config_edit_with_unavailable_enumeration_warns_and_preserves_requ
         dev._ident = parse_read_ident(_IDENT)
         await dev.clear_config()
     assert fake.written[-1] == _H("00 45")
-    assert "Could not check stored named images before the config edit" in caplog.text
+    assert "Could not check stored multi-pass images before the config edit" in caplog.text
 
 
 async def test_named_metadata_api_queries_index_and_unmounted_backend(fake_transport, named_config):
@@ -762,9 +764,9 @@ async def test_failed_discovery_preserves_admission_errors_without_arming(
 @pytest.mark.parametrize(
     ("backend", "states", "slot", "error", "message"),
     [
-        (None, [0xFF, 0, 0xFF, 0, 0xFF], None, ProtocolError, "needs 3 adjacent slots"),
-        (1, [0, 0, 0, 0, 0], None, ProtocolError, "needs one free SD slot"),
-        (None, [0xFF] * 5, 4, ValueError, "needs 3 adjacent slots starting at 4"),
+        (None, [0xFF, 0, 0xFF, 0, 0xFF], None, ProtocolError, "A multi-pass image needs 3 adjacent slots"),
+        (1, [0, 0, 0, 0, 0], None, ProtocolError, "A multi-pass image needs one free SD slot"),
+        (None, [0xFF] * 5, 4, ValueError, "A multi-pass image needs 3 adjacent slots starting at 4"),
     ],
 )
 async def test_named_destination_requires_full_space(
@@ -825,15 +827,15 @@ async def test_config_impact_uses_available_storage_evidence(
         await dev.clear_config()
     assert fake.written[-1] == _H("00 45")
     assert warning in caplog.text
-    assert ("Could not check stored named images" in caplog.text) == checks_incomplete
-    assert "can make named images at slots" not in caplog.text
+    assert ("Could not check stored multi-pass images" in caplog.text) == checks_incomplete
+    assert "can make multi-pass images at slots" not in caplog.text
 
 
 @pytest.mark.parametrize(
     ("replaced", "error", "message"),
     [
-        ("facade attachment", OpenDisplayConnectionError, "attachment changed"),
-        ("authenticated session", AuthenticationRequiredError, "session changed"),
+        ("facade attachment", OpenDisplayConnectionError, "attachment changed during multi-pass image storage"),
+        ("authenticated session", AuthenticationRequiredError, "session changed during multi-pass image storage"),
     ],
 )
 async def test_named_store_checks_owner_and_session_again_after_render(
@@ -873,7 +875,7 @@ async def test_unconfirmed_arm_clearance_retires_connection(
         assert not fake.is_connected
     assert fake.written[-2:] == [_ARM, _H("00 4A FF")]
     if disarm_reply is OpenDisplayTimeoutError:
-        assert "PRELOAD clearance was unconfirmed" in caplog.text
+        assert "Could not confirm PRELOAD clearance for multi-pass image storage" in caplog.text
 
 
 async def test_commit_without_detail_is_inconclusive_and_leaves_healthy_link(fake_transport, named_config, named_image):

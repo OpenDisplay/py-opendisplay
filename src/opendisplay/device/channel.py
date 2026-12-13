@@ -268,7 +268,9 @@ class SecureChannel:
     def require_link(self, identity: tuple[int, object]) -> None:
         """Reject a retired or replaced link before another command can use it."""
         if self._retired or not self.transport.is_connected or self.link_identity != identity:
-            raise OpenDisplayConnectionError("Named storage connection changed; start a fresh attempt")
+            raise OpenDisplayConnectionError(
+                "The connection changed during multi-pass image storage. Start a fresh attempt"
+            )
 
     async def retire(self, identity: tuple[int, object]) -> None:
         """Retire the original connection after an ambiguous mutation."""
@@ -290,7 +292,9 @@ class SecureChannel:
         def check() -> None:
             require_owner()
             if self.session is not session:
-                raise AuthenticationRequiredError("Named storage session changed; start a fresh attempt")
+                raise AuthenticationRequiredError(
+                    "The session changed during multi-pass image storage. Start a fresh attempt"
+                )
             self.require_session_budget(0, legacy_timeout=legacy_timeout())
 
         check()
@@ -314,7 +318,7 @@ class SecureChannel:
             lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
         if lifetime and session.established_at + lifetime * 0.9 - time.monotonic() <= needed:
             raise AuthenticationRequiredError(
-                "The session has insufficient time for named storage; start a fresh authenticated attempt"
+                "The session has insufficient time for multi-pass image storage. Start a fresh authenticated attempt"
             )
 
     def _check_guard(self) -> None:
