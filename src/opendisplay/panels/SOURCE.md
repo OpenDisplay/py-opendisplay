@@ -17,6 +17,13 @@ match the record fails the suite.
 (`PanelDatabase.for_release`). This copy is the fallback when the release cannot be read, and
 what `PanelDatabase.load()` returns.
 
+Migration also uses `panel_candidates.json` with any drive database. It contains only the
+alternate packet lists and their board and display identifiers from Firmware_Unified's
+`presets/generated/simple_config_presets.json`. Its separate `source.json` entry records the
+`slideshow` commit that supplied the initial copy and the SHA-256 of both the input and the
+extract. A normal migration adds candidates when it writes a matching default set. To add the
+alternate to an already configured Sticky, use `migrate --panel 0x0045` to rewrite its drive set.
+
 ## Updating
 
 ```bash
@@ -25,6 +32,7 @@ uv run python tools/sync_drive_presets.py --release 3.1.1
 uv run pytest tests/unit/test_panel_database.py
 ```
 
-The script checks each file against the release manifest, writes the gzip files and
-`source.json`, and writes nothing when the data already matches. The `Sync drive presets`
-workflow runs it weekly and opens a pull request when the release has newer data.
+The script checks each file against the release manifest. When the release has simple-config
+schema 2 or later, the script refreshes the candidate extract and records its release provenance.
+Earlier releases leave the extract in place. The `Sync drive presets` workflow runs the script
+weekly and opens a pull request when the release has newer data.

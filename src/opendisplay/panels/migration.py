@@ -29,18 +29,23 @@ from ..models.panel_drive import (
     LUT_SLOT_ID_MASK,
     LUT_SLOT_NONE,
     MODE_SEQ_LEN_MASK,
+    PACKET_TYPE_ACTION_TABLE,
+    PACKET_TYPE_DISPLAY_ALT,
     PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_LUT,
     PACKET_TYPE_DISPLAY_MODE,
     PACKET_TYPE_DISPLAY_PANEL,
+    PANEL_CANDIDATE_TYPES,
     DisplayCalibration,
     DisplayLut,
     DisplayMode,
     LengthPrefixedPacket,
 )
 from ..models.profile import DeviceProfile, Generation, build_profile
+from ..protocol.commands import CONFIG_CHUNK_SIZE, MAX_CONFIG_CHUNKS
 from ..protocol.config_serializer import serialize_config
+from ._candidates import _compose_candidates
 from .database import (
     NativeController,
     PanelDatabase,
@@ -56,6 +61,8 @@ _DRIVE_TYPES: Final = frozenset(
 )
 _MODE_HEAD: Final = 37  # struct DisplayModeHead; seq_len is its last two bytes
 _DEFAULT_MAX_CONFIG: Final = 4096
+_MAX_INDEXED_PACKETS: Final = 32  # OD_CFG_INDEX_MAX
+_DEFAULT_SET_TYPES: Final = frozenset({PACKET_TYPE_DISPLAY_MODE, PACKET_TYPE_DISPLAY_PANEL})
 NO_DISPLAY_REASON: Final = (
     "no display configured: a display packet cannot be made from a panel id alone (pins, size and wiring "
     "are board-specific); restore a backup that has one, or configure the display with the website toolbox"
@@ -259,23 +266,33 @@ def check_fits(config: GlobalConfig, profile: DeviceProfile, *, caps: Mapping[st
     """Problems that keep ``config`` from being stored and run on this device; empty when fine.
 
     Ports od-v3.js ``checkDrivePacketsFit`` with the identity's limits when present, plus the
-    config size against the device's ``max_config``.
+    config size against the device's ``max_config`` and the transfer and packet index limits.
     """
     max_steps, window = _limits(profile)
     problems = check_drive_packets_fit(
         config.length_prefixed_packets, target_class_for(profile.target), max_steps=max_steps, window=window
     )
-    size, limit = len(serialize_config(config)), _max_config(profile, caps)
-    if size > limit:
-        problems.append(f"the config needs {size} bytes, the device stores at most {limit} bytes")
+    limit = min(_max_config(profile, caps), CONFIG_CHUNK_SIZE * MAX_CONFIG_CHUNKS)
+    try:
+        size = len(serialize_config(config))
+    except ValueError as err:
+        problems.append(str(err))
+    else:
+        if size > limit:
+            problems.append(f"the config needs {size} bytes, the device accepts at most {limit} bytes")
+    indexed_types = _DRIVE_TYPES | {PACKET_TYPE_ACTION_TABLE, PACKET_TYPE_DISPLAY_ALT}
+    if profile.target == FirmwareTarget.ESP32:
+        indexed_types |= {PACKET_TYPE_DISPLAY_CONTROLLER}
+    indexed = sum(bool(p.body) and p.packet_type in indexed_types for p in config.length_prefixed_packets)
+    if indexed > _MAX_INDEXED_PACKETS:
+        problems.append(f"the config needs {indexed} packet index entries, the limit is {_MAX_INDEXED_PACKETS}")
     return problems
 
 
-def _drive_packets(config: GlobalConfig | None) -> tuple[LengthPrefixedPacket, ...]:
-    """od-v3.js ``drivePacketsOf``: the 0xAE-0xB1 packets."""
-    if config is None:
-        return ()
-    return tuple(p for p in config.length_prefixed_packets if p.packet_type in _DRIVE_TYPES)
+def _drive_packets(config: GlobalConfig) -> tuple[LengthPrefixedPacket, ...]:
+    """The 0xAE–0xB1 packets of the display being migrated."""
+    owner = bytes([config.displays[0].instance_number])
+    return tuple(p for p in config.length_prefixed_packets if p.packet_type in _DRIVE_TYPES and p.body[:1] == owner)
 
 
 def _native_mode_packets(config: GlobalConfig) -> tuple[LengthPrefixedPacket, ...]:
@@ -288,11 +305,12 @@ def _native_mode_packets(config: GlobalConfig) -> tuple[LengthPrefixedPacket, ..
             and (p.body[35] | (p.body[36] << 8)) & MODE_SEQ_LEN_MASK == 0
         )
 
-    modes = tuple(p for p in config.length_prefixed_packets if native(p))
+    drive = _drive_packets(config)
+    modes = tuple(p for p in drive if native(p))
     owners = {(p.body[0], p.body[1]) for p in modes}
     palettes = tuple(
         p
-        for p in config.length_prefixed_packets
+        for p in drive
         if p.packet_type == PACKET_TYPE_DISPLAY_CALIBRATION and len(p.body) >= 2 and (p.body[0], p.body[1]) in owners
     )
     return modes + palettes
@@ -320,7 +338,8 @@ def _plan_native(
     ident = profile.ident
     builtin_driver = None if ident is None else ident.builtin_driver
     device_says = bool(ident is not None and ident.needs_migration)
-    controllers = tuple(p for p in config.length_prefixed_packets if p.packet_type == PACKET_TYPE_DISPLAY_CONTROLLER)
+    owner = bytes([config.displays[0].instance_number])
+    controllers = tuple(p for p in config.display_controllers if p.body[:1] == owner)
     own = _native_mode_packets(config)
     stale = tuple(p for p in _drive_packets(config) if p not in own)
     if controllers and builtin_driver is not False and not device_says:
@@ -367,9 +386,44 @@ def plan_migration(
         plan = dataclasses.replace(plan, add=add, unsupported_left_out=names)
     if config is not None and profile.generation is Generation.V3:
         plan = _with_display_fix(plan, config, profile, db)
+        if plan.needed and not plan.blocked:
+            plan = _finish_plan(plan, config, profile, db)
     if plan.blocked and profile.target is None:
         return dataclasses.replace(plan, reason=plan.reason + UNKNOWN_TARGET_NOTE)
     return plan
+
+
+def _finish_plan(plan: MigrationPlan, config: GlobalConfig, profile: DeviceProfile, db: PanelDatabase) -> MigrationPlan:
+    owner = bytes([config.displays[0].instance_number])
+
+    def stamp(p: LengthPrefixedPacket) -> LengthPrefixedPacket:
+        if not p.body or owner == b"\0":
+            return p
+        tail = p.body[1:2] + owner + p.body[3:] if p.packet_type == PACKET_TYPE_DISPLAY_ALT else p.body[1:]
+        return dataclasses.replace(p, body=owner + tail)
+
+    plan = dataclasses.replace(plan, add=tuple(map(stamp, plan.add)))
+    draft, dropped = _apply(config, plan)
+    written = config_for_firmware(draft, profile.firmware, profile.ident)
+    dropped.extend(
+        p
+        for p in draft.length_prefixed_packets
+        if p.packet_type in PANEL_CANDIDATE_TYPES and p not in written.length_prefixed_packets
+    )
+    alternate: tuple[LengthPrefixedPacket, ...] = ()
+    reason = plan.reason
+    if plan.add and isinstance(plan.entry, PanelEntry):
+        alternate, why = _compose_candidates(config, plan.entry.panel_ic_type, plan.target_class.value, written)
+        alternate = tuple(map(stamp, alternate))
+        written.length_prefixed_packets.extend(alternate)
+        if why:
+            reason = f"{reason}. Alternate panel data left out because {why}"
+    problems = check_fits(written, profile, caps=db.caps)
+    if problems:
+        reason = f"{reason}. The config does not fit: " + "; ".join(problems)
+    return dataclasses.replace(
+        plan, add=plan.add + alternate, remove=(*plan.remove, *dropped), blocked=bool(problems), reason=reason
+    )
 
 
 #: The firmware a move is planned for when the caller names none: the newest form this library
@@ -488,13 +542,7 @@ def _plan(  # pylint: disable=too-many-return-statements
         add=entry.packets,
         needs_confirmation=entry.verified != "glass",
     )
-    if not experimental:
-        plan = _left_out(plan)
-    problems = check_fits(_apply(config, plan), profile, caps=db.caps)
-    if problems:
-        reason = f"panel {panel:#06x}'s drive data does not fit this device: " + "; ".join(problems)
-        return dataclasses.replace(plan, blocked=True, reason=reason)
-    return plan
+    return plan if experimental else _left_out(plan)
 
 
 def _left_out(plan: MigrationPlan) -> MigrationPlan:
@@ -503,21 +551,22 @@ def _left_out(plan: MigrationPlan) -> MigrationPlan:
     return dataclasses.replace(plan, add=add, experimental_left_out=names)
 
 
-def _without(
-    packets: Sequence[LengthPrefixedPacket], drop: Sequence[LengthPrefixedPacket]
-) -> list[LengthPrefixedPacket]:
-    remaining = Counter(drop)
-    out = []
-    for packet in packets:
-        if remaining[packet]:
-            remaining[packet] -= 1
-            continue
-        out.append(packet)
-    return out
-
-
-def _apply(config: GlobalConfig, plan: MigrationPlan) -> GlobalConfig:
-    packets = _without(config.length_prefixed_packets, plan.remove) + list(plan.add)
+def _apply(config: GlobalConfig, plan: MigrationPlan) -> tuple[GlobalConfig, list[LengthPrefixedPacket]]:
+    remaining = Counter(plan.remove)
+    owners = {bytes([d.instance_number]) for d in config.displays}
+    replaced = {p.body[:1] for p in (*plan.remove, *plan.add) if p.packet_type in _DEFAULT_SET_TYPES}
+    keep_candidates = owners - replaced
+    packets, dropped = [], []
+    for p in config.length_prefixed_packets:
+        if remaining[p]:
+            remaining[p] -= 1
+        elif (p.packet_type in _DRIVE_TYPES and p.body[:1] not in owners) or (
+            p.packet_type in PANEL_CANDIDATE_TYPES and p.body[:1] not in keep_candidates
+        ):
+            dropped.append(p)
+        else:
+            packets.append(p)
+    packets.extend(plan.add)
     displays = list(config.displays)
     if plan.remap_panel_ic_type is not None and displays:
         displays[0] = dataclasses.replace(displays[0], panel_ic_type=plan.remap_panel_ic_type)
@@ -534,15 +583,14 @@ def _apply(config: GlobalConfig, plan: MigrationPlan) -> GlobalConfig:
             row_order=layout.row_order,
             reserved=layout.reserved,
         )
-    return dataclasses.replace(config, length_prefixed_packets=packets, displays=displays)
+    return dataclasses.replace(config, length_prefixed_packets=packets, displays=displays), dropped
 
 
 def apply_migration(config: GlobalConfig, plan: MigrationPlan) -> GlobalConfig:
-    """Apply a plan (od-v3.js ``applyMigration``): drop ``remove``, append ``add``, rewrite 0x20.
+    """Apply the plan, dropping orphaned drive data and alternates of replaced panels or modes.
 
-    Every other packet is kept as it is; legacy packets are written back byte for byte except
-    the remapped ``panel_ic_type`` and frame layout. The result may be in either firmware's form
-    for colour scheme 8; the config write stores it in the device's (``config_for_firmware``).
+    The result may be in either firmware's form for colour scheme 8; the config write stores it
+    in the device's (``config_for_firmware``).
 
     Raises:
         ValueError: The plan is blocked, or a sequence in ``add`` does not run on its class.
@@ -554,4 +602,4 @@ def apply_migration(config: GlobalConfig, plan: MigrationPlan) -> GlobalConfig:
     problems = check_drive_packets_fit(plan.add, plan.target_class)
     if problems:
         raise ValueError("Refusing to write drive data that does not run on this target: " + "; ".join(problems) + ".")
-    return _apply(config, plan)
+    return _apply(config, plan)[0]

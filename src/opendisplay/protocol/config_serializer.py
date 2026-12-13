@@ -5,6 +5,8 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING
 
+from ..models.panel_drive import _order_panel_candidates
+
 if TYPE_CHECKING:
     from ..models.config import (
         BinaryInputs,
@@ -590,10 +592,10 @@ def serialize_config(config: GlobalConfig) -> bytes:
         config: GlobalConfig to serialize
 
     Returns:
-        Complete config data ready to send to device
+        Serialized config. The write protocol transfers up to 4,000 bytes, subject to the device's storage limit.
 
     Raises:
-        ValueError: If config exceeds maximum size (4096 bytes)
+        ValueError: If the serialized config exceeds 4,096 bytes or required packets are missing.
     """
     if config.system is None or config.manufacturer is None or config.power is None:
         raise ValueError("Config is missing required packets")
@@ -691,7 +693,7 @@ def serialize_config(config: GlobalConfig) -> bytes:
     # Length-prefixed packets (0x80+) go back verbatim. Writers must place them
     # after every legacy packet: a legacy reader stops at the first id it does not
     # know, so with these last it still sees the whole config it understands.
-    for packet in config.length_prefixed_packets:
+    for packet in _order_panel_candidates(config.length_prefixed_packets):
         packet_data += packet.to_bytes()
 
     # Packets the parser could not read go back verbatim, after everything else for

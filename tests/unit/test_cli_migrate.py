@@ -16,8 +16,9 @@ from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
 
 from opendisplay import cli, cli_migrate
 from opendisplay.exceptions import ConfigSecretNeedsClaimError
-from opendisplay.models.config import GlobalConfig, SecurityConfig, WifiConfig
+from opendisplay.models.config import GlobalConfig, ManufacturerData, SecurityConfig, WifiConfig
 from opendisplay.models.config_json import config_to_json
+from opendisplay.models.panel_drive import LengthPrefixedPacket
 from opendisplay.models.profile import DeviceProfile, build_profile
 from opendisplay.panels import PanelDatabase, TargetClass
 from opendisplay.protocol.config_serializer import serialize_config
@@ -154,6 +155,28 @@ def test_dry_run_prints_the_plan_and_writes_nothing(
     assert "config has no drive packets" in text
     assert "equivalent" in text  # the verification level is always shown in a dry run
     assert "0xB1" in text and "bytes" in text
+
+
+def test_dry_run_labels_the_probe_and_wrappers_it_replaces(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _device(
+        _config(
+            manufacturer=ManufacturerData(1, 9, 1),
+            displays=[_display(panel_ic_type=EQUIVALENT_PANEL, color_scheme=0)],
+            length_prefixed_packets=[LengthPrefixedPacket(7, kind, b"\x00") for kind in (0xB4, 0xB5)],
+        )
+    )
+    _patch(monkeypatch, device)
+
+    _migrate("--dry-run")
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert not device.written
+    for packet in ("0xB4 panel probe", "0xB5 alternate drive packet"):
+        assert f"Add    {packet} for display 0" in output
+        assert f"Remove {packet} for display 0" in output
 
 
 def test_dry_run_names_the_experimental_modes_it_writes(
