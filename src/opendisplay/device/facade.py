@@ -6,8 +6,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
 from epaper_dithering import DbsParams, DitherMode
@@ -18,8 +18,10 @@ from ..crypto import (
     aes_cmac,
 )
 from ..exceptions import (
+    ActionRunnerNotSupportedError,
     BLEConnectionError,
     ConfigClearError,
+    ConfigParseError,
     IdentNotSupportedError,
     ImageEncodingError,
     InvalidResponseError,
@@ -28,6 +30,7 @@ from ..exceptions import (
     ProtocolError,
 )
 from ..landing import build_landing_url
+from ..models.actions import ActionEntry, ActionInfo
 from ..models.advertisement import AdvertisementData, parse_advertisement
 from ..models.buzzer_activate import BuzzerActivateConfig
 from ..models.capabilities import DeviceCapabilities
@@ -59,6 +62,14 @@ from ..protocol import (
     serialize_config,
     validate_ack_response,
 )
+from ..protocol.actions import (
+    ACTION_INFO_MIN_PROTO_MINOR,
+    action_table_from_config,
+    build_action_fire_command,
+    edit_action_table_config,
+    parse_action_info,
+    validate_action_fire_response,
+)
 from ..protocol.commands import deep_sleep_is_extended
 from ..protocol.responses import (
     is_ident_unsupported_frame,
@@ -69,6 +80,7 @@ from ..protocol.responses import (
 )
 from ..sec2.wire import CMD_SEC_STATUS, SecStatus, parse_sec_status
 from ..sensors import SensorReading, read_sensor_values
+from ..slideshow import SlideshowConfig, apply_slideshow
 from ..transport import BLEConnection, TcpTransport, Transport
 from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
@@ -229,6 +241,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
         self._config = config
         self._capabilities = capabilities
+        self._on_action_config: Callable[[GlobalConfig | None], None] | None = None
         self._fw_version: FirmwareVersion | None = None
         # The READ_IDENT answer, once asked on this object; None when not answered.
         self._ident: DeviceIdent | None = None
@@ -634,8 +647,8 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
             max_stray=self.MAX_STRAY_CONFIG_FRAMES,
         )
 
-    def _adopt_config(self, config: GlobalConfig) -> None:
-        """Hold a config ``Device`` read; capabilities only when display 0 can describe them."""
+    def _adopt_config(self, config: GlobalConfig | None) -> None:
+        """Cache a config and derive capabilities when display 0 can describe them."""
         self._config = config
         try:
             self._capabilities = self._extract_capabilities_from_config()
@@ -1118,6 +1131,70 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         await self.write_nfc(NfcRecordType.MIME, payload, timeout)
 
     @_serialized
+    async def read_action_table(self) -> tuple[ActionEntry, ...] | None:
+        """Read the first non-empty action table, or None if absent."""
+        return action_table_from_config(await self._read_config_bytes())
+
+    @_serialized
+    async def read_action_info(self) -> ActionInfo:
+        """Read the action runner's support and activity counts."""
+        if self._ident is not None and self._ident.proto_minor < ACTION_INFO_MIN_PROTO_MINOR:
+            raise ActionRunnerNotSupportedError(
+                f"Action runner is not supported by protocol 2.{self._ident.proto_minor} (requires 2.4)"
+            )
+        return await self._read_action_info(probe=True)
+
+    async def _read_action_info(self, *, probe: bool) -> ActionInfo:
+        await self._channel.write(CommandCode.ACTION_INFO.to_bytes(2, "big"))
+        try:
+            with redraw.no_wait() if probe else nullcontext():
+                response = await self._channel.read(self.TIMEOUT_ACK)
+        except OpenDisplayTimeoutError as err:
+            if not probe:
+                raise type(err)("The action table was stored. Timed out waiting for ACTION_INFO counts.") from err
+            message = "Action runner is not supported (no ACTION_INFO reply)"
+            if isinstance(err.__cause__, OpenDisplayTimeoutError):
+                message += f": {err}"
+            raise ActionRunnerNotSupportedError(message) from err
+        return parse_action_info(response)
+
+    @_serialized
+    async def fire_action(self, host_id: int = 0) -> None:
+        """Record a HOST event. An ACK confirms receipt of the event."""
+        request = build_action_fire_command(host_id)
+        await self._channel.write(request)
+        validate_action_fire_response(await self._channel.read(self.TIMEOUT_ACK), request)
+
+    @_serialized
+    async def write_action_table(self, entries: Sequence[ActionEntry] | None) -> ActionInfo:
+        """Replace the action table, or remove it with None, and report runner counts."""
+        return await self._edit_action_table(lambda _: entries)
+
+    @_serialized
+    async def set_slideshow(self, settings: SlideshowConfig | None) -> ActionInfo:
+        """Apply slideshow settings or remove their entries with None."""
+        return await self._edit_action_table(lambda entries: apply_slideshow(entries or (), settings) or None)
+
+    async def _edit_action_table(
+        self, edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None]
+    ) -> ActionInfo:
+        # Probe before any write. Older builds can store config without running the table.
+        info = await self.read_action_info()
+        raw = await self._read_config_bytes()
+        updated = edit_action_table_config(raw, edit)
+        if updated != raw:
+            await self._write_config_bytes(updated)
+        # Update after the commit ACK so a failed INFO read cannot leave a stale config.
+        try:
+            config = parse_config_response(updated, require_display=False)
+        except ConfigParseError:
+            config = None
+        self._adopt_config(config)
+        if self._on_action_config is not None:
+            self._on_action_config(config)
+        return info if updated == raw else await self._read_action_info(probe=False)
+
+    @_serialized
     async def write_config(self, config: GlobalConfig) -> None:
         """Write configuration to device.
 
@@ -1166,10 +1243,13 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
             "required" if len(config_data) > 200 else "not needed",
         )
 
-        # Build command with chunking
+        warn_flash_config_counts(config)
+        await self._write_config_bytes(config_data)
+
+    async def _write_config_bytes(self, config_data: bytes) -> None:
+        """Write a complete config container under the caller's command lock."""
         first_cmd, chunk_cmds = build_write_config_command(config_data)
 
-        warn_flash_config_counts(config)
         # Send first command
         _LOGGER.debug("Sending first config chunk (%d bytes)", len(first_cmd))
         await self._channel.write(first_cmd)

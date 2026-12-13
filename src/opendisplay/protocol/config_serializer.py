@@ -43,6 +43,7 @@ PACKET_TYPE_PASSIVE_BUZZER = 0x29
 PACKET_TYPE_NFC_CONFIG = 0x2A
 PACKET_TYPE_FLASH_CONFIG = 0x2B
 PACKET_TYPE_DATA_EXTENDED = 0x2C
+MAX_CONFIG_SIZE = 4096
 
 
 def calculate_config_crc(data: bytes) -> int:
@@ -702,8 +703,8 @@ def serialize_config(config: GlobalConfig) -> bytes:
 
     # Validate size (max 4096 bytes including wrapper and CRC)
     total_size = len(packet_data) + 2  # +2 for CRC
-    if total_size > 4096:
-        raise ValueError(f"Config size {total_size} bytes exceeds maximum 4096 bytes")
+    if total_size > MAX_CONFIG_SIZE:
+        raise ValueError(f"Config size {total_size} bytes exceeds maximum {MAX_CONFIG_SIZE} bytes")
 
     # Calculate CRC over packet data (excluding CRC itself)
     crc16 = calculate_config_crc(packet_data)

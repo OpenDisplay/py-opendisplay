@@ -21,8 +21,8 @@ These are read-only views. The bytes that are written back to a device are the
 packets themselves (``GlobalConfig.length_prefixed_packets``), untouched.
 
 Layout source: ``shared/protocol/opendisplay_structs.h`` in OpenDisplay/Firmware_Unified.
-The same range also carries ``0xB2`` action_table and ``0xB3`` display_controller, which this
-library keeps raw (see ``GlobalConfig.action_table`` and ``GlobalConfig.display_controllers``).
+The same range also carries ``0xB2`` action_table and ``0xB3`` display_controller. See
+``GlobalConfig.action_table``, ``GlobalConfig.display_controllers`` and ``protocol.actions``.
 """
 
 from __future__ import annotations

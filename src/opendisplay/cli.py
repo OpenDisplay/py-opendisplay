@@ -38,6 +38,7 @@ from .cli_migrate import add_backup_config_parser, add_migrate_parser
 from .cli_raw import add_raw_parser
 from .cli_sec2 import add_sec2_parsers
 from .cli_setup import add_setup_parsers
+from .cli_slideshow import add_slideshow_parser
 from .device import OpenDisplayDevice
 from .device.api import ONLY_WIRED_RECOVERY_WARNING
 from .discovery import discover_devices_with_adv
@@ -902,6 +903,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_migrate_parser(subparsers)
     add_sec2_parsers(subparsers)
     add_setup_parsers(subparsers)
+    add_slideshow_parser(subparsers)
     add_raw_parser(subparsers)
     return parser
 

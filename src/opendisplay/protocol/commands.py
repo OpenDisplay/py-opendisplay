@@ -29,6 +29,8 @@ class CommandCode(IntEnum):
     FLASH_ERASE = 0x0049
     FLASH_PRELOAD = 0x004A
     FLASH_DISPLAY = 0x004B
+    ACTION_INFO = 0x004C
+    ACTION_FIRE = 0x004D
     REBOOT = 0x000F  # Reboot device
 
     # Authentication command (firmware with encryption support)

@@ -25,6 +25,7 @@ from .discovery import discover_devices, discover_devices_with_adv
 from .discovery_ip import IpDeviceInfo, discover_ip_devices
 from .encoding.hold import PriorConflictError
 from .exceptions import (
+    ActionRunnerNotSupportedError,
     AuthenticationError,
     AuthenticationFailedError,
     AuthenticationRequiredError,
@@ -75,6 +76,7 @@ from .landing import (
     parse_landing_payload,
     parse_landing_url,
 )
+from .models.actions import ActionEffect, ActionEntry, ActionEntryFlags, ActionInfo, ActionStep, ActionTrigger
 from .models.advertisement import (
     AdvertisementData,
     AdvertisementTracker,
@@ -154,6 +156,7 @@ from .partial import PartialState
 from .protocol import MANUFACTURER_ID, SERVICE_UUID
 from .sec2.errors import DeviceLockedError, Sec2KeyRequiredError
 from .sensors import SensorReading, read_sensor_values
+from .slideshow import SlideshowConfig, apply_slideshow
 from .transport import BleTransport, TcpTransport, Transport
 
 
@@ -185,6 +188,14 @@ __all__ = [
     "FlashInfo",
     "FlashSlot",
     "FlashSlotState",
+    "ActionEffect",
+    "ActionEntry",
+    "ActionEntryFlags",
+    "ActionInfo",
+    "ActionStep",
+    "ActionTrigger",
+    "SlideshowConfig",
+    "apply_slideshow",
     # Transports
     "Transport",
     "TcpTransport",
@@ -232,6 +243,7 @@ __all__ = [
     "PanelBusyError",
     "SlotStoreNotSupportedError",
     "SlotStoreStartError",
+    "ActionRunnerNotSupportedError",
     "IdentNotSupportedError",
     "DeviceIdent",
     "DeviceProfile",
