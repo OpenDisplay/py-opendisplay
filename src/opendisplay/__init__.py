@@ -30,6 +30,7 @@ from .exceptions import (
     AuthenticationRequiredError,
     BLEConnectionError,
     BLETimeoutError,
+    ClaimFirstError,
     ClaimModeError,
     ConfigClearError,
     ConfigKeyMismatchError,
@@ -60,6 +61,7 @@ from .exceptions import (
     OTANotSupportedError,
     PanelBusyError,
     ProtocolError,
+    QuarantinedError,
     RefreshTimeoutError,
     Sec2RequiredError,
     TruncatedConfigError,
@@ -148,7 +150,7 @@ from .models.profile import DeviceProfile, Generation, ProfileMode, build_profil
 from .ota import find_nrf_dfu_device, perform_nrf_dfu, perform_silabs_ota
 from .partial import PartialState
 from .protocol import MANUFACTURER_ID, SERVICE_UUID
-from .sec2.errors import DeviceLockedError, Sec2KeyRequiredError
+from .sec2.errors import ClaimNotAcceptedError, DeviceLockedError, Sec2KeyRequiredError
 from .sensors import SensorReading, read_sensor_values
 from .transport import BleTransport, TcpTransport, Transport
 
@@ -197,7 +199,9 @@ __all__ = [
     "TruncatedConfigError",
     "InvalidResponseError",
     "ImageEncodingError",
+    "ClaimFirstError",
     "ClaimModeError",
+    "ClaimNotAcceptedError",
     "FrameTooLongError",
     "IntegrityCheckError",
     "ConfigClearError",
@@ -210,6 +214,7 @@ __all__ = [
     "DriveModeTemperatureError",
     "DriveSequenceUnsupportedError",
     "PriorConflictError",
+    "QuarantinedError",
     "DisplayView",
     "DeviceKey",
     "LegacyKey",

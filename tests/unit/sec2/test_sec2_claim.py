@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from opendisplay import redraw
+from opendisplay.sec2 import claim as claim_mod
 from opendisplay.sec2 import errors, wire
 from opendisplay.sec2.claim import ClaimFlow, exit_claim_mode
 from opendisplay.sec2.keystore import MemoryKeyStore
@@ -207,3 +208,93 @@ async def test_exit_claim_mode_sends_exit() -> None:
     await exit_claim_mode(transport, frag_max=row["frag_max"])  # type: ignore[arg-type]
 
     assert transport.written == [_h(f) for f in row["messages"]["EXIT"]["h2d"]]
+
+
+_ACCEPT_PENDING = bytes([0xFF, 0x55, wire.ClaimSub.CONFIRM, wire.SecErr.ACCEPT_PENDING])
+
+
+async def test_a_hold_claim_repeats_confirm_until_the_accept_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """§ 8.9: ACCEPT_PENDING until the second hold; the same CONFIRM is sent again each time."""
+    monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
+    row = VECTORS["V3_claim"][0]
+    store = MemoryKeyStore()
+    transport = _ScriptedTransport(
+        [*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [_ACCEPT_PENDING], *_replies(row, "CONFIRM")]
+    )
+    flow = _flow(row, transport, store)
+    await flow.begin()
+    await flow.exchange_nonces()
+    prompts: list[str] = []
+
+    session = await flow.confirm(row["code"], on_accept_pending=lambda: prompts.append("hold"))
+
+    confirms = [f for f in transport.written if f[2] == wire.ClaimSub.CONFIRM]
+    assert len(confirms) == 3 * len(row["messages"]["CONFIRM"]["h2d"])
+    assert len(set(confirms)) == len(row["messages"]["CONFIRM"]["h2d"])  # the same tag every time
+    assert prompts == ["hold"]
+    assert session.sid == _h(row["sid"])
+    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]
+
+
+@pytest.mark.parametrize("closing", [wire.SecErr.BAD_STATE, wire.SecErr.ATTEMPTS_EXHAUSTED])
+async def test_a_hold_claim_without_the_accept_hold_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch, closing: wire.SecErr
+) -> None:
+    """The window closes (ATTEMPTS_EXHAUSTED for the third code); the staged key stays a candidate."""
+    monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
+    row = VECTORS["V3_claim"][0]
+    store = MemoryKeyStore()
+    bad_state = bytes([0xFF, 0x55, wire.ClaimSub.CONFIRM, closing])
+    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [bad_state]])
+    flow = _flow(row, transport, store)
+    await flow.begin()
+    await flow.exchange_nonces()
+
+    with pytest.raises(errors.ClaimNotAcceptedError):
+        await flow.confirm(row["code"])
+    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]  # never deleted on device evidence
+
+
+async def test_another_error_while_awaiting_the_accept_hold_is_raised_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only BAD_STATE after ACCEPT_PENDING means the window closed; anything else stays itself."""
+    monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
+    row = VECTORS["V3_claim"][0]
+    busy = bytes([0xFF, 0x55, wire.ClaimSub.CONFIRM, wire.SecErr.BUSY])
+    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [busy]])
+    flow = _flow(row, transport, MemoryKeyStore())
+    await flow.begin()
+    await flow.exchange_nonces()
+
+    with pytest.raises(errors.Sec2DeviceError) as err:
+        await flow.confirm(row["code"])
+    assert err.value.err == wire.SecErr.BUSY
+    assert not isinstance(err.value, errors.ClaimNotAcceptedError)
+
+
+async def test_a_claim_reports_kind_hold_from_the_begin_reply() -> None:
+    row = VECTORS["V3_claim"][0]
+    flow = _flow(row, _ScriptedTransport(_replies(row, "BEGIN", "NONCE")), MemoryKeyStore())
+    await flow.begin()
+    code = await flow.exchange_nonces()
+    expected = bool(_h(row["messages"]["BEGIN"]["d2h_body"])[0] & wire.DFLAG_HOLD)
+    assert flow.accept_hold is code.accept_hold is expected
+
+
+async def test_a_hold_claim_gives_up_after_the_window_and_aborts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No answer but ACCEPT_PENDING past the window: ABORT, and the key stays a candidate."""
+    monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
+    monkeypatch.setattr(claim_mod, "_ACCEPT_WAIT_S", -1)
+    row = VECTORS["V3_claim"][0]
+    store = MemoryKeyStore()
+    abort = [bytes([0x00, 0x55, wire.ClaimSub.ABORT, 0x80])]
+    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [_ACCEPT_PENDING], abort])
+    flow = _flow(row, transport, store)
+    await flow.begin()
+    await flow.exchange_nonces()
+
+    with pytest.raises(errors.ClaimNotAcceptedError):
+        await flow.confirm(row["code"])
+    assert transport.written[-1][2] == wire.ClaimSub.ABORT
+    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]

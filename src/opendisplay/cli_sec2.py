@@ -38,6 +38,10 @@ _EXPORT_PROMPT: Final = (
     "and FindMy keys. Print it? [y/N] "
 )
 _DISPLAY_NAME = re.compile(r"^OD([0-9A-F]{6})$", re.IGNORECASE)
+_HOLD_PROMPT: Final = (
+    "Hold the display's button for about 5 seconds, then let go. The display restarts into claim mode."
+)
+_ACCEPT_PROMPT: Final = "Code accepted by this client. Now hold the display's button again for about 5 seconds."
 _UNCLAIM_PROMPT: Final = (
     "Unclaiming removes the display's key: it becomes open to anyone nearby until it is claimed again. Continue? [y/N] "
 )
@@ -134,16 +138,32 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
+async def _hold_into_claim_mode(kwargs: dict[str, Any]) -> None:
+    """A display with a claim button, in normal mode: the user's hold resets it into claim mode."""
+    async with connect(**kwargs) as dev:
+        status = dev.security.status
+        if status is None or not status.button_claim:
+            return
+        _console.print(_HOLD_PROMPT)
+        if not await dev.security.wait_for_button_hold():
+            _error("The display did not restart into claim mode. Try the hold again.")
+
+
 async def _claim(kwargs: dict[str, Any]) -> None:
     try:
+        await _hold_into_claim_mode(kwargs)
         async with connect(**kwargs) as dev:
             flow = await dev.security.claim()
             await flow.begin()
             code = await flow.exchange_nonces()
+
+            def accept() -> None:
+                _console.print(_ACCEPT_PROMPT)
+
             if code.has_panel:
-                await flow.confirm(_input(_CODE_PROMPT))
+                await flow.confirm(_input(_CODE_PROMPT), on_accept_pending=accept)
             elif _input(_NO_SCREEN_PROMPT).strip().lower() == "yes":
-                await flow.confirm_without_code(acknowledged=True)
+                await flow.confirm_without_code(acknowledged=True, on_accept_pending=accept)
             else:
                 await flow.abort()
                 _error("Not claimed.")

@@ -22,7 +22,9 @@ class NeedKeyChoice:
 class NeedGesture:
     """The user must act on the device; answer ``None`` once done.
 
-    ``gesture`` is ``"claim_mode"``: power-cycle it twice quickly to enter claim mode.
+    ``gesture`` is ``"claim_mode"``: power-cycle it twice quickly to enter claim mode; or
+    ``"button_hold"`` (a display with a button, firmware 3.5): hold its button for about 5 seconds
+    and let go. The run keeps the link open for the hold, which resets the display into claim mode.
     """
 
     gesture: str = "claim_mode"
@@ -31,10 +33,15 @@ class NeedGesture:
 
 @dataclass(frozen=True)
 class NeedClaimCode:
-    """The six-digit code the display shows; answer it as typed. ``retry``: the last one was wrong."""
+    """The six-digit code the display shows; answer it as typed. ``retry``: the last one was wrong.
+
+    ``accept_hold``: the claim completes only after the user holds the display's button again,
+    once the code is entered; the run waits up to a minute for it.
+    """
 
     has_panel: bool = True
     retry: bool = False
+    accept_hold: bool = False
     kind: ClassVar[str] = "claim_code"
 
 

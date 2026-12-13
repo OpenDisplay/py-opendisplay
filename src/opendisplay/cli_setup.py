@@ -35,6 +35,14 @@ _GESTURE: Final = (
     "Put the display in claim mode: power-cycle it twice quickly (off, on, off, on). "
     "Press Enter when it shows that it waits to be claimed. "
 )
+_BUTTON_HOLD: Final = (
+    "Put the display in claim mode: hold its button for about 5 seconds, then let go. "
+    "Press Enter once you let go; the display restarts and then shows its code. "
+)
+_ACCEPT_HOLD: Final = (
+    "After you enter the code, check that it matches the display, then hold the button again for about "
+    "5 seconds to accept the claim."
+)
 _STEP_LINES: Final = {
     Step.BACK_UP: "Backing up the config...",
     Step.INSTALL_3_0: "Installing firmware 3.0...",
@@ -159,13 +167,15 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     if isinstance(request, rq.NeedKeyChoice):
         return _ask(_KEY_CHOICE)
     if isinstance(request, rq.NeedGesture):
-        _input(_GESTURE)
+        _input(_BUTTON_HOLD if request.gesture == "button_hold" else _GESTURE)
         return None
     if isinstance(request, rq.NeedClaimCode):
         if not request.has_panel:
             _error("The display cannot show a claim code; claim it with `opendisplay claim` instead.")
         if request.retry:
             _console.print("That code did not match; the display shows a new one.")
+        if request.accept_hold:
+            _console.print(_ACCEPT_HOLD)
         return _input("The 6-digit code on the display: ")
     if isinstance(request, rq.NeedConfirmation):
         return _confirm(request, args)

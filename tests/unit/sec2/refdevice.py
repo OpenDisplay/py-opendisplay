@@ -56,6 +56,10 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         self.refusals: dict[int, bytes] = {}
         #: Seal those refusals (Firmware_Unified 6ad0ee0 on); False sends them unsealed as before.
         self.seal_refusals = True
+        #: Kind HOLD (dflags bit 4): the entry hold resets the display into claim mode after this
+        #: many connection checks; CONFIRM answers ACCEPT_PENDING this many times first.
+        self.hold_after_polls: int | None = None
+        self.accept_pending_replies = 0
 
     # ── Transport ────────────────────────────────────────────────────────────
 
@@ -68,6 +72,10 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
 
     @property
     def is_connected(self) -> bool:
+        if self.hold_after_polls is not None:
+            self.hold_after_polls -= 1
+            if self.hold_after_polls <= 0:  # the hold completed: reset into claim mode
+                self.hold_after_polls, self.claim_mode, self._connected = None, True, False
         return self._connected
 
     def drain_notifications(self) -> int:
@@ -239,6 +247,10 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
             k_conf = kdf.key_hierarchy(p["k_new"], self.uid).k_conf
             if body != kdf.kdf(k_conf, "OD2/claim-c", p["tc"]):
                 self._error(0x55, sub, wire.SecErr.AUTH_FAILED)
+                return
+            if self.dflags & wire.DFLAG_HOLD and self.accept_pending_replies > 0:
+                self.accept_pending_replies -= 1
+                self._error(0x55, sub, wire.SecErr.ACCEPT_PENDING)
                 return
             self.k_dev = p["k_new"]
             keys = kdf.session_keys(p["prk"], p["tc"])

@@ -20,6 +20,20 @@ is open, as before. Claiming gives it a key that only you hold:
    else is claiming the display.**
 3. The new key is saved in the key store. Every later connect opens an encrypted session with it.
 
+**A display with a button** (firmware 3.5; `dev.security.status.button_claim`) is claimed without
+the power switch. `opendisplay claim` asks you to hold the button for about 5 seconds while it is
+connected; the display restarts into claim mode and draws the code straight away. After you type
+the code, it asks you to hold the button again to accept the claim. The power-cycle gesture still
+works on such a display.
+
+Firmware 3.5 also changes two things around the claim:
+
+- **Updates need a claim.** An unclaimed display refuses firmware updates (`[FF][51][FC]`,
+  `ClaimFirstError`); `update()` refuses before sending anything. Claim it, then update.
+- **A failed claim quarantines the display for 10 minutes.** When claim mode ends without a claim,
+  the unclaimed display refuses drawing and config writes (`[FF][cmd][FB]`, `QuarantinedError`)
+  for 10 minutes, or until it is power-cycled.
+
 A wrong code is never sent to the display, and nothing is kept. If the key is lost, factory-reset
 the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
 `SecurityConfig.no_reset_pattern`; `info` shows it as "Reset pattern"). Without a reset pin as well,
@@ -45,7 +59,10 @@ async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
         flow = await dev.security.claim()
         await flow.begin()
         code = await flow.exchange_nonces()     # the display now draws the code
-        await flow.confirm(input("Code: "))     # checked here before anything is sent
+        await flow.confirm(                     # checked here before anything is sent
+            input("Code: "),
+            on_accept_pending=lambda: print("Hold the button again"),  # button claims only
+        )
     await dev.display.show(image)               # sealed in the session
 ```
 
@@ -55,13 +72,17 @@ async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
 - **A key migrated from 2.x** is replaced by a display-generated one right after the first session.
   Pass `rotate_legacy_key=False` to keep it.
 - **`dev.security`**: `status`, `claim()`, `rotate_key()`, `unclaim()`, `use_without_key()` (leave
-  claim mode and use the display open).
+  claim mode and use the display open), `wait_for_button_hold()` (wait while the user holds the
+  button; the display then resets into claim mode and the connection drops: reconnect).
+- **Button claims** (`flow.accept_hold`): `confirm()` repeats CONFIRM while the display waits for
+  the second hold, calls `on_accept_pending` once, and raises `ClaimNotAcceptedError` when the
+  hold does not come within a minute. The staged key stays a candidate either way.
 - **Several clients** (Home Assistant, the web tool, another computer) share one key per display.
   Move it with `opendisplay key export` / `opendisplay key import` (hex, or an
   `opendisplay.org/l/` link that carries the key). Anyone with the key can change the display,
   update its firmware, and read its WiFi password and FindMy keys. After `rotate-key`, every other
   client needs the new key.
-- **Errors** say what to do: `NotInClaimModeError` (power-cycle twice), `Sec2KeyRequiredError` (no
+- **Errors** say what to do: `NotInClaimModeError` (power-cycle twice, or hold the button), `Sec2KeyRequiredError` (no
   key opened a session; import it, or factory-reset), `Sec2CodeMismatchError`, `DeviceLockedError`,
   `RateLimitedError`, `Sec2BusyError`, and `Sec2RequiredError` when a 2.x-only API meets a claimed
   display. `Sec2KeyRequiredError`, `DeviceLockedError` and `Sec2RequiredError` import from
@@ -123,6 +144,9 @@ except AuthenticationFailedError:
 
 Both exceptions are subclasses of `AuthenticationError`, which can be used as a catch-all when the distinction doesn't matter.
 
-Two other three-byte refusals are not about keys: `ClaimModeError` (`[FF][cmd][FD]`, the display is
-in claim mode: try again later, or claim it) and `FrameTooLongError` (`[FF][cmd][FE]`, a frame over
-the display's 244-byte limit, a library bug worth reporting). Both are `ProtocolError`s.
+Other three-byte refusals are not about keys: `ClaimModeError` (`[FF][cmd][FD]`, the display is
+in claim mode: try again later, or claim it), `ClaimFirstError` (`[FF][51][FC]`, an unclaimed
+firmware 3.5 display refuses an update: claim it), `QuarantinedError` (`[FF][cmd][FB]`, a claim
+failed less than 10 minutes ago: wait, power-cycle, or claim) and `FrameTooLongError`
+(`[FF][cmd][FE]`, a frame over the display's 244-byte limit, a library bug worth reporting). All
+are `ProtocolError`s.
