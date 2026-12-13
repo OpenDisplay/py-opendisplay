@@ -15,6 +15,7 @@ from test_drive_write import ALPHA, _config_reply
 from test_named_store import _detail, _frames
 
 from opendisplay import InvalidResponseError, OpenDisplayDevice, OpenDisplayTimeoutError, ProtocolError
+from opendisplay.device.named_store import NamedStoreVerificationError
 from opendisplay.encoding.multipass import SCHEME_BWRY16
 from opendisplay.exceptions import StoreRefusedError
 from opendisplay.models.config import GlobalConfig
@@ -131,8 +132,8 @@ async def test_qualified_ordinary_replacement_sends_observed_exact_guard() -> No
     assert start == _H("00 58 08") + _REF + _SLOT + b"\x01" + struct.pack("<II", digest, 0) + _H("00 70")
 
 
-def _prepared_named() -> tuple[GlobalConfig, bytes]:
-    display = replace(ALPHA.displays[0], pixel_width=8, pixel_height=2, rotation=0, transmission_modes=1)
+def _prepared_named(*, streaming: bool = True) -> tuple[GlobalConfig, bytes]:
+    display = replace(ALPHA.displays[0], pixel_width=8, pixel_height=2, rotation=0, transmission_modes=int(streaming))
     config = replace(ALPHA, displays=[display])
     return config, _frames(config, Image.new("RGB", (8, 2)))
 
@@ -252,3 +253,165 @@ async def test_qualified_write_closes_link_after_lost_completion() -> None:
         assert "inspect slot 1" in failure.value.__notes__[0]
         ble.disconnect.assert_awaited_once()
     assert _commands(ble)[-1] == _H("00 72 00")
+
+
+@pytest.mark.parametrize(
+    ("data", "slot", "replace_digest", "match", "inspects"),
+    [
+        (b"", 1, None, "Frame length must be positive", False),
+        (_FRAME, 1, -1, "Replacement digest must fit", False),
+        (b"\x01", 1, None, "expected 2", True),
+        (_FRAME, 5, None, "outside the selected store", True),
+    ],
+)
+async def test_qualified_write_checks_frame_and_destination(data, slot, replace_digest, match, inspects) -> None:
+    device, ble = _setup(_info())
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ValueError, match=match):
+            await device.stores.write(ref, slot, data, replace_digest=replace_digest)
+    assert [cmd[:3] for cmd in _commands(ble)] == [_H("00 58 01"), _H("00 58 02")] + [_H("00 58 02")] * inspects
+
+
+@pytest.mark.parametrize(
+    ("detail", "match"),
+    [
+        (None, "no slot metadata"),
+        (_qualified_detail(1, state=0xFC, role=1, mode=1, passes=3), "reserved for named storage"),
+        (_qualified_detail(1, state=0xFC), "Slot 1 is occupied"),
+    ],
+    ids=["no_metadata", "named_head", "ordinary_image"],
+)
+async def test_qualified_ordinary_write_requires_reusable_destination(detail: bytes | None, match: str) -> None:
+    flags = _FLAGS if detail is not None else _FLAGS & ~StoreFlag.SLOT_DETAIL
+    info = _info(flags=flags)
+    device, ble = _setup(info, *([detail] if detail is not None else []), info=info)
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ProtocolError, match=match):
+            await device.stores.write(ref, 1, _FRAME)
+    assert _commands(ble)[-1] == (_H("00 58 04") + _REF + _SLOT if detail is not None else _H("00 58 02 02"))
+
+
+@pytest.mark.parametrize(
+    ("options", "size", "streaming", "error", "match", "reads_config"),
+    [
+        ({}, 0, True, ValueError, "image length must be positive", False),
+        ({"scheme": 0x100}, None, True, ValueError, "scheme must fit", False),
+        ({"restart_fingerprint": 1 << 32}, None, True, ValueError, "fingerprint must fit", False),
+        ({}, 1, True, ValueError, "expected", True),
+        ({"mode": 249}, None, True, ValueError, "absent from the installed config", True),
+        ({"passes": 2}, None, True, ValueError, "do not match the installed drive mode", True),
+        ({"compressed": True}, None, False, ProtocolError, "requires advertised streaming decompression", True),
+    ],
+    ids=["empty", "scheme", "fingerprint", "wrong_size", "unknown_mode", "wrong_passes", "no_decompression"],
+)
+async def test_qualified_named_write_checks_prepared_input(
+    options, size, streaming: bool, error, match: str, reads_config: bool
+) -> None:
+    config, frames = _prepared_named(streaming=streaming)
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    device, ble = _setup(info, _config_reply(config), info=info)
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(error, match=match):
+            await device.stores.write_named(
+                ref, 1, frames[:size], **(dict(mode=1, passes=3, scheme=SCHEME_BWRY16) | options)
+            )
+    assert _commands(ble)[-1] == (_H("00 40") if reads_config else _H("00 58 02 02"))
+
+
+@pytest.mark.parametrize(
+    ("detail", "restart", "match"),
+    [
+        (None, None, "require indexed slot detail"),
+        (_qualified_detail(1, status=8), None, "unavailable at slot 1"),
+        (
+            _qualified_detail(1, state=0, status=7, mode=1, passes=3, scheme=SCHEME_BWRY16),
+            0xF00,
+            "no matching unfinished SD reservation",
+        ),
+    ],
+    ids=["no_detail", "read_only", "changed_sd_reservation"],
+)
+async def test_qualified_named_write_checks_guard_before_start(detail: bytes | None, restart, match: str) -> None:
+    config, frames = _prepared_named()
+    flags = _FLAGS | StoreFlag.WRITE_NAMED
+    if detail is None:
+        flags &= ~StoreFlag.SLOT_DETAIL
+    info = _info(flags=flags, backend=StoreBackend.SD if restart is not None else StoreBackend.RAW)
+    device, ble = _setup(info, _config_reply(config), *([detail] if detail is not None else []), info=info)
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ProtocolError, match=match):
+            await device.stores.write_named(
+                ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16, restart_fingerprint=restart
+            )
+    assert _commands(ble)[-1] == (_H("00 58 04") + _REF + _SLOT if detail is not None else _H("00 40"))
+
+
+@pytest.mark.parametrize("verification_times_out", [False, True], ids=["wrong_metadata", "lost_detail"])
+async def test_qualified_named_write_reports_inconclusive_verification(verification_times_out: bool) -> None:
+    config, frames = _prepared_named()
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    verification = OpenDisplayTimeoutError("no detail reply") if verification_times_out else _qualified_detail(1)
+    device, ble = _setup(
+        info,
+        _config_reply(config),
+        *(_qualified_detail(index) for index in (1, 2, 3)),
+        _start_ack(_H("00 85"), _H("01 03 7f")),
+        *_DATA_END_COMPLETE,
+        verification,
+        info=info,
+    )
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(NamedStoreVerificationError, match="confirmed commit") as failure:
+            await device.stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16)
+        assert (failure.value.detail is None) == verification_times_out
+        assert ble.is_connected is not verification_times_out
+    assert _commands(ble)[-1] == _H("00 58 04") + _REF + _SLOT
+
+
+async def test_qualified_write_aborts_if_link_budget_shrinks_before_start() -> None:
+    device, ble = _setup(_info(), _qualified_detail(1))
+    ble.get_att_mtu.side_effect = [247, 247, 247, 247, 21]
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ProtocolError, match="cannot carry qualified upload DATA"):
+            await device.stores.write(ref, 1, _FRAME)
+    assert _commands(ble)[-1] == _H("00 58 04") + _REF + _SLOT
+
+
+async def test_qualified_pipe_write_retires_if_peer_accepts_an_unusable_frame() -> None:
+    ack = _start_ack(_H("00 80"), _H("01 04 08 13 00 01"))
+    device, ble = _setup(_info(), _qualified_detail(1), ack)
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(InvalidResponseError, match="cannot carry a DATA byte"):
+            await device.stores.write(ref, 1, _FRAME, pipe=True)
+        ble.disconnect.assert_awaited_once()
+    assert _commands(ble)[-1][:3] == _H("00 58 08")
+
+
+async def test_qualified_write_reports_commit_refusal() -> None:
+    device, ble = _setup(_info(), _qualified_detail(1), _start_ack(_H("00 70")), _H("00 71"), _H("00 72"), _H("00 74"))
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ProtocolError, match="Store 2 slot 1 did not confirm commit"):
+            await device.stores.write(ref, 1, _FRAME)
+        ble.disconnect.assert_awaited_once()
+    assert _commands(ble)[-1] == _H("00 72 00")
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+async def test_qualified_pipe_write_rejects_early_end_ack(compressed: bool) -> None:
+    # The window holds one DATA frame, and each frame holds a single byte.
+    ack = _start_ack(_H("00 80"), _H("01 01 01 14 00 01"))
+    device, ble = _setup(_info(), _qualified_detail(1), ack, _H("00 82"))
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ProtocolError, match="Unexpected END ACK during qualified PIPE_WRITE DATA"):
+            await device.stores.write(ref, 1, _FRAME, pipe=True, compressed=compressed)
+        ble.disconnect.assert_awaited_once()
+    assert [cmd[:2] for cmd in _commands(ble)[-2:]] == [_H("00 58"), _H("00 81")]

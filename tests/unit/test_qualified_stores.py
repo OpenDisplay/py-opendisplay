@@ -24,7 +24,7 @@ from opendisplay import (
     StoreNotSupportedError,
 )
 from opendisplay.device.api import Device
-from opendisplay.models.stores import StoreBackend, StoreResetOutcome, StoreState
+from opendisplay.models.stores import StoreBackend, StoreFlag, StoreResetOutcome, StoreState
 from opendisplay.protocol.stores import StoreRefusedError
 from opendisplay.sec2.session import Sec2Session, open_h2d
 from opendisplay.transport import BLEConnection, TcpTransport
@@ -64,17 +64,20 @@ def _owner_commands(fake):
     return [frame if frame == _IDENT_REQUEST else frame[:2] + open_h2d(_KEY_H2D, frame) for frame in fake.written]
 
 
-@pytest.mark.parametrize("old_minor", [False, True])
-async def test_old_firmware_leaves_legacy_operations_available(fake_transport, old_minor) -> None:
+@pytest.mark.parametrize(
+    "ident",
+    [_IDENT, _H(VECTORS["downgrade"]["ident_reply"]), _H("FF 46")],
+    ids=["no-store-opcode", "old-minor", "no-ident-opcode"],
+)
+async def test_old_firmware_leaves_legacy_operations_available(fake_transport, ident) -> None:
     legacy = VECTORS["legacy"]
-    downgrade = VECTORS["downgrade"]
-    discovery = [_H(downgrade["ident_reply"])] if old_minor else [_IDENT, _H(downgrade["admitted_store_probe_reply"])]
-    fake = fake_transport([*discovery, _H(legacy["raw_info"])])
+    probe = [_H(VECTORS["downgrade"]["admitted_store_probe_reply"])] if ident == _IDENT else []
+    fake = fake_transport([ident, *probe, _H(legacy["raw_info"])])
     async with _device(fake) as dev:
         assert not fake.written
         assert await dev.stores.discover() is None
         assert (await dev.flash_info()).mounted
-    assert fake.written == [_IDENT_REQUEST, *([] if old_minor else [_LIST]), _H(legacy["info_request"])]
+    assert fake.written == [_IDENT_REQUEST, *([_LIST] if probe else []), _H(legacy["info_request"])]
 
 
 @pytest.mark.parametrize(
@@ -539,3 +542,116 @@ async def test_erase_all_timeout_accounts_for_full_raw_region(fake_transport, mo
         await dev.stores.erase_all(ref)
     assert _owner_commands(fake)[-1] == _request("erase_all")
     assert fake.timeouts[-1] == pytest.approx(839.2)
+
+
+@pytest.mark.parametrize("result", ["detail", "out-of-range", "unsupported"])
+async def test_indexed_detail_uses_current_info(fake_transport, result) -> None:
+    info = _reply("available_info")
+    refreshed = info
+    if result == "out-of-range":
+        refreshed = info[:9] + bytes([239]) + info[10:]
+    elif result == "unsupported":
+        refreshed = info[:7] + bytes([info[7] & ~int(StoreFlag.SLOT_DETAIL)]) + info[8:]
+    detail = [_reply("slot_detail")] if result == "detail" else []
+    fake = fake_transport([_IDENT, _INVENTORY, info, refreshed, *detail])
+    async with _device(fake) as dev:
+        await dev.stores.discover()
+        with pytest.raises(ValueError, match="not present in the current directory"):
+            await dev.stores.info(2)
+        ref = (await dev.stores.info(7)).ref
+        assert ref is not None
+        if result == "detail":
+            record = await dev.stores.slot_detail(ref, 239)
+            assert (record.index, record.head, record.digest, record.fingerprint) == (239, 238, 0x10203040, 0x507090A0)
+        elif result == "out-of-range":
+            with pytest.raises(ValueError, match="outside store"):
+                await dev.stores.slot_detail(ref, 239)
+        else:
+            with pytest.raises(ProtocolError, match="no SLOT_DETAIL capability"):
+                await dev.stores.slot_detail(ref, 239)
+    assert fake.written == [
+        _IDENT_REQUEST,
+        _LIST,
+        _request("available_info"),
+        _request("available_info"),
+        *([_request("slot_detail")] if detail else []),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "state", "reason"),
+    [
+        pytest.param("erase", 0xFE, None, id="writing-uses-sentinel"),
+        pytest.param("erase", 0xFF, "empty, reserved, or read-only", id="erase-free-slot"),
+        pytest.param("erase", 0xFD, "unrecognized state", id="erase-unknown-state"),
+        pytest.param("display", 0xFF, "no valid image to display", id="display-free-slot"),
+        pytest.param("display", None, "no supported slot observation", id="no-slot-observation"),
+    ],
+)
+async def test_ordinary_slot_guard_without_detail(fake_transport, monkeypatch, operation, state, reason) -> None:
+    info = _reply("available_info")
+    read_flags = StoreFlag.SLOT_DETAIL | (StoreFlag.SLOT_LIST if state is None else 0)
+    info = info[:7] + bytes([info[7] & ~int(read_flags)]) + info[8:]
+    ref_header = _reply("slot_list")[:12]
+    page = [] if state is None else [ref_header + bytes([238, 1, 238, state]) + bytes(4)]
+    ack = [_reply("erase")] if reason is None else []
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, info, info, *page, *ack)])
+    async with _device(_ble(monkeypatch, fake)) as dev:
+        _owner_session(dev)
+        await dev.stores.discover()
+        ref = (await dev.stores.info(7)).ref
+        assert ref is not None
+        if reason is None:
+            await dev.stores.erase(ref, 238)
+        else:
+            with pytest.raises(ProtocolError, match=reason):
+                await getattr(dev.stores, operation)(ref, 238)
+    request = _request("erase")[:13] + _H("FE FF FF FF FF 00 00 00 00")
+    assert _owner_commands(fake)[4:] == [
+        *([ref_header + _H("EE 01")] if page else []),
+        *([request] if ack else []),
+    ]
+
+
+async def test_reinspection_invalidates_preparation_when_medium_changes(fake_transport, monkeypatch) -> None:
+    blank = _reply("blank_info")
+    fake = fake_transport(
+        [_IDENT, *_sealed(_INVENTORY, blank, blank, _reply("initialize_prepare"), _reply("initialized_info"))]
+    )
+    async with _device(_ble(monkeypatch, fake)) as dev:
+        _owner_session(dev)
+        await dev.stores.discover()
+        ref = (await dev.stores.info(7)).ref
+        assert ref is not None
+        prepared = await dev.stores.prepare_initialize(ref)
+        assert (await dev.stores.info(7)).ref != ref
+        before = list(fake.written)
+        with pytest.raises(ValueError, match="preparation is not current"):
+            await dev.stores.confirm_initialize(prepared, confirmed=True)
+        assert fake.written == before
+
+
+async def test_retry_reset_rejects_invalid_timeout_and_resolved_record(fake_transport, monkeypatch) -> None:
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, _reply("reset_report_after_retry"))])
+    async with _device(_ble(monkeypatch, fake)) as dev:
+        _owner_session(dev)
+        await dev.stores.discover()
+        report = await dev.stores.reset_report()
+        before = list(fake.written)
+        with pytest.raises(ValueError, match="positive and finite"):
+            await dev.stores.retry_reset(report.epoch, 0, timeout=float("inf"))
+        with pytest.raises(ValueError, match="entry is resolved"):
+            await dev.stores.retry_reset(report.epoch, 0)
+        assert fake.written == before
+
+
+async def test_sealed_discovery_refuses_request_that_exceeds_att_budget(fake_transport, monkeypatch) -> None:
+    fake = fake_transport([_IDENT])
+    ble = _ble(monkeypatch, fake)
+    ble._client.mtu_size = 23
+    async with _device(ble) as dev:
+        _owner_session(dev)
+        with pytest.raises(ProtocolError, match="request requires .* link allows 20"):
+            await dev.stores.discover()
+        assert fake.is_connected
+    assert fake.written == [_IDENT_REQUEST]
