@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.16.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.15.0...v8.16.0) (2026-12-13)
+
+
+### Features
+
+* claim by button hold, and the 3.5 claim refusals ([f5fdcd5](https://github.com/OpenDisplay/py-opendisplay/commit/f5fdcd5ea5430c46edc8c8431ffc2448729023d5))
+
+
+### Bug Fixes
+
+* an accept window closed by the third code is not accepted either ([6efcf6b](https://github.com/OpenDisplay/py-opendisplay/commit/6efcf6b49dd6ec250e24ef0fba3cec5d588e859c))
+
 ## [8.15.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.14.1...v8.15.0) (2026-12-10)
 
 
