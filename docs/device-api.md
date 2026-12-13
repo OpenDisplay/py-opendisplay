@@ -287,6 +287,70 @@ Custom transports used for this operation must deliver ordered commands and may
 expose a `link_identity` property that changes on reconnect. Requests must stay
 on the connection that submitted them.
 
+## Qualified image stores
+
+Use `dev.stores` on an active connection to inspect and address several configured
+image stores. Qualified discovery requires READ_IDENT protocol 2.14 or newer and
+a valid store directory from the device.
+
+```python
+from opendisplay import StoreFlag, connect
+
+async with connect("OD4064C9", key_store=key_store) as dev:
+    stores = dev.stores
+    directory = await stores.discover()
+    if directory is None:
+        print(await dev.legacy.flash_info())
+    else:
+        for store_id in directory.ids:
+            info = await stores.info(store_id)
+            print(info.id, info.backend, info.location, info.state)
+            if info.ref is not None and info.supports(StoreFlag.SLOT_LIST):
+                print(await stores.list_slots(info.ref))
+```
+
+An empty directory is valid. Inventory includes unavailable locations and
+describes the observed medium without writing it. The store ID identifies a
+location and `info.ref` binds an operation to the inspected medium on the
+current connection and session. Rediscover after reconnecting, renewing an
+owner session, or changing config. If a binding becomes stale, inspect the
+new medium before choosing another operation.
+
+Owner operations require a claimed device and a sealed SEC2 BLE session.
+For compatible unadopted media, show the inspected store to the owner and
+call `await stores.adopt(info.ref, confirmed=True)` after the owner agrees.
+Adoption preserves the medium's bytes. On an eligible raw store, call
+`prepared = await stores.prepare_initialize(info.ref)` and show
+`prepared.prompt` to the owner. After separate consent to erase the approved
+region, call `await stores.confirm_initialize(prepared, confirmed=True)`
+before the preparation expires. For an incompatible layout the prompt
+includes the option to try earlier matching firmware or configuration to
+recover images. Adoption and initialization each return a fresh reference.
+
+`write(ref, slot, data)` accepts an uncompressed full frame already encoded
+for the device. It uses Direct by default and supports `pipe=True` for a
+store advertising PIPE. Pass `replace_digest=` with the current ordinary
+image's digest to explicitly replace it. `write_named(ref, slot, frames,
+mode=..., passes=..., scheme=...)` accepts prepared passes for the device's
+configured mode. To restart an unfinished matching SD reservation, pass
+its inspected `restart_fingerprint=`. Both write methods wait for the
+device's store completion.
+
+`display(ref, slot)` reads the current slot guards and queues the image.
+`erase(ref, slot)` and `erase_all(ref)` perform logical deletion on the
+selected store. An unusable reply closes the connection. Reconnect and
+inspect the original store before deciding what to do about an uncertain
+operation. The legacy methods keep their existing single-store scope.
+
+When advertised, `reset_report()` returns the durable report for the current
+owner, including incomplete and unsanitized outcomes. Report entries have
+durable indexes and can share the same historical store ID. Use the report
+epoch and the exact entry index with `retry_reset(epoch, entry)` or
+`retire(epoch, entry)`. These operations require trusted physical
+confirmation on the device. The report carries no historical geometry, so
+`retry_reset()` waits up to ten minutes for a reply and accepts a `timeout=`
+override in seconds. Read the report again before any further recovery action.
+
 ## Action tables and slideshows
 
 ```python

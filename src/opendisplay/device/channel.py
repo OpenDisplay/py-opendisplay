@@ -31,6 +31,7 @@ from ..exceptions import (
     ClaimModeError,
     FrameTooLongError,
     IntegrityCheckError,
+    InvalidResponseError,
     OpenDisplayConnectionError,
     OpenDisplayTimeoutError,
     ProtocolError,
@@ -68,6 +69,15 @@ TIMEOUT_AUTH = 5.0
 _MAX_DISCARDED_FRAMES = 8
 _SEC2_RECORD_REFUSALS = (Refusal.ENGINE_FAULT, Refusal.RECORD, Refusal.REPLAY, Refusal.INTEGRITY)
 _FLASH_ERASE_ALL_ACK = bytes([0, CommandCode.FLASH_ERASE, FLASH_ERASE_ALL])
+_CONFIG_OR_BOOT_WRITES = frozenset(
+    int(command).to_bytes(2, "big")
+    for command in (
+        CommandCode.WRITE_CONFIG,
+        CommandCode.WRITE_CONFIG_CHUNK,
+        CommandCode.CONFIG_CLEAR,
+        CommandCode.REBOOT,
+    )
+)
 
 
 class Session(Protocol):
@@ -240,6 +250,7 @@ class SecureChannel:
         self.renew: Callable[[], Awaitable[None]] | None = None
         self._guard: Callable[[], None] | None = None
         self._generation = 0
+        self.configuration_generation = 0
         self._retired = False
 
     async def authenticate(self, key: bytes) -> None:
@@ -347,6 +358,9 @@ class SecureChannel:
         self._check_guard()
         if self.session is not None and self._guard is None:
             await self._reauthenticate_if_needed()
+        if frame[:2] in _CONFIG_OR_BOOT_WRITES:
+            # A lost write acknowledgement can still mean a new config or boot.
+            self.configuration_generation += 1
         await self.transport.write_command(self._seal(frame), response=response)
         self._check_guard()
 
@@ -425,6 +439,13 @@ class SecureChannel:
                     f"Device rejected command 0x{command:04x}: "
                     "decryption/integrity check failed (command not executed) — likely a dropped or corrupted packet"
                 )
+        return raw
+
+    async def read_store_reply(self, timeout: float) -> bytes:
+        """Read a qualified reply with its application sealing enforced."""
+        raw, opened = await self._read_session_frame(timeout)
+        if self.session is not None and not opened and raw != bytes([0, CommandCode.STORE, 0xFE]):
+            raise InvalidResponseError("Qualified store reply was not sealed by the active session")
         return raw
 
     async def _read_session_frame(self, timeout: float) -> tuple[bytes, bool]:

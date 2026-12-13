@@ -25,7 +25,15 @@ from opendisplay import OpenDisplayDevice
 
 SNAPSHOT = Path(__file__).parent / "data" / "public_api.json"
 
-DEVICE_MODULE_EXPORTS = ("OpenDisplayDevice", "prepare_image", "preview_image")
+DEVICE_MODULE_EXPORTS = (
+    "OpenDisplayDevice",
+    "QualifiedStoreView",
+    "StoreDirectory",
+    "StoreInitialization",
+    "StoreResetReport",
+    "prepare_image",
+    "preview_image",
+)
 
 HA_IMPORTS = {
     "opendisplay": [

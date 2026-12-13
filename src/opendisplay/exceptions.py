@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .models.stores import StoreCommand
 
 
 class OpenDisplayError(Exception):
@@ -540,3 +544,42 @@ class DriveRuntimeError(InvalidResponseError):
     def __init__(self, mode: int) -> None:
         self.mode = mode
         super().__init__(f"Live drive mode {mode} failed during panel operations (0x0c).")
+
+
+class StoreErrorCode(IntEnum):
+    """Application refusal codes for qualified image stores."""
+
+    MALFORMED = 0x01
+    UNSUPPORTED = 0x02
+    UNKNOWN_STORE = 0x03
+    UNAVAILABLE = 0x04
+    STALE = 0x05
+    FORBIDDEN = 0x06
+    BUSY = 0x07
+    CONFLICT = 0x08
+    CAPACITY = 0x09
+    IO = 0x0A
+    RECOVERY = 0x0B
+    CONFIRMATION = 0x0C
+    MTU = 0x0D
+
+
+class StoreDiscoveryRequiredError(ProtocolError):
+    """The current connection and session require successful qualified store discovery."""
+
+
+class StoreNotSupportedError(ProtocolError):
+    """The peer refused store discovery or did not advertise a qualified capability."""
+
+
+class StoreRefusedError(ProtocolError):
+    """The peer returned an application NACK echoing the requested STORE subcommand."""
+
+    def __init__(self, command: StoreCommand, code: int) -> None:
+        self.command = command
+        try:
+            self.code: StoreErrorCode | int = StoreErrorCode(code)
+        except ValueError:
+            self.code = code
+        reason = self.code.name if isinstance(self.code, StoreErrorCode) else f"0x{code:02x}"
+        super().__init__(f"The device refused STORE {command.name} ({reason}).")
