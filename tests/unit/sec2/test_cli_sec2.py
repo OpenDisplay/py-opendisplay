@@ -171,3 +171,12 @@ def test_claim_says_so_when_the_hold_did_not_restart_the_display(
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     assert "did not restart" in " ".join(capsys.readouterr().err.split())
+
+
+async def test_waiting_for_the_hold_gives_up_when_the_link_stays_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No reset within the timeout: ``False``, and the link is still open."""
+    from opendisplay.device import security
+
+    monkeypatch.setattr(security, "_HOLD_POLL_S", 0)
+    async with opendisplay.connect(transport=RefDevice(dflags=0x11)) as dev:
+        assert await dev.security.wait_for_button_hold(timeout=0.01) is False

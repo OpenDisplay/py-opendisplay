@@ -252,6 +252,24 @@ async def test_a_hold_claim_without_the_accept_hold_is_not_accepted(monkeypatch:
     assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]  # never deleted on device evidence
 
 
+async def test_another_error_while_awaiting_the_accept_hold_is_raised_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only BAD_STATE after ACCEPT_PENDING means the window closed; anything else stays itself."""
+    monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
+    row = VECTORS["V3_claim"][0]
+    busy = bytes([0xFF, 0x55, wire.ClaimSub.CONFIRM, wire.SecErr.BUSY])
+    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [busy]])
+    flow = _flow(row, transport, MemoryKeyStore())
+    await flow.begin()
+    await flow.exchange_nonces()
+
+    with pytest.raises(errors.Sec2DeviceError) as err:
+        await flow.confirm(row["code"])
+    assert err.value.err == wire.SecErr.BUSY
+    assert not isinstance(err.value, errors.ClaimNotAcceptedError)
+
+
 async def test_a_claim_reports_kind_hold_from_the_begin_reply() -> None:
     row = VECTORS["V3_claim"][0]
     flow = _flow(row, _ScriptedTransport(_replies(row, "BEGIN", "NONCE")), MemoryKeyStore())
