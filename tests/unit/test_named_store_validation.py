@@ -141,7 +141,7 @@ def _render_bytes(frames, image, _config, _mode):
 def test_named_payload_verifies_rendered_length_before_compression():
     plan = _plan()
     render = partial(_render_bytes, bytes(plan.total - 1))
-    with pytest.raises(ImageEncodingError, match="Named renderer returned 11 bytes, expected 12"):
+    with pytest.raises(ImageEncodingError, match="Multi-pass renderer returned 11 bytes, expected 12"):
         NamedStorePayload.render(render, Image.new("RGB", (8, 2)), _CONFIG, plan)
 
 
@@ -199,6 +199,12 @@ def test_raw_group_with_conflicting_member_identity_is_occupied():
         (FlashStoreStatus.RECOVERY_BLOCKED, 4, "Restore the original flash part"),
         (FlashStoreStatus.RECOVERY_BLOCKED, 5, "preserve it and try a valid matching config"),
         (FlashStoreStatus.UNKNOWN_VERSION, 0x7E, "version 0x7E; use compatible firmware"),
+        (FlashStoreStatus.NORMAL, 0, "Indexed detail could not confirm multi-pass image storage"),
+        (
+            FlashStoreStatus.NAMED_UNSUPPORTED,
+            0,
+            "Multi-pass image storage is unavailable with this medium or firmware build",
+        ),
     ],
 )
 def test_unmounted_backend_diagnostic_preserves_evidence(status, arg, message):

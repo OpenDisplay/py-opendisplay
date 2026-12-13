@@ -471,7 +471,7 @@ class OTAError(OpenDisplayError):
 
 
 class FlashNamedPreloadReason(IntEnum):
-    """Application refusal codes for a named FLASH_PRELOAD."""
+    """Application refusal codes for FLASH_PRELOAD during multi-pass image storage."""
 
     IDENTIFICATION_PENDING = 1
     IDENTIFICATION_FAILED = 2
@@ -501,7 +501,10 @@ class FlashNamedPreloadError(ProtocolError):
         self.slot = slot
         self.mode = mode
         self.reason = reason
-        super().__init__(f"Named preload for slot {slot}, mode {mode} refused. {self._MESSAGES[reason]}.")
+        super().__init__(
+            f"The device refused PRELOAD for multi-pass image storage at slot {slot} in mode {mode} "
+            f"because {self._MESSAGES[reason]}."
+        )
 
 
 class NamedStoreStartError(SlotStoreStartError):
@@ -522,11 +525,13 @@ class NamedStoreStartError(SlotStoreStartError):
         self.code = code
         self.mode = mode
         name = self._MESSAGES.get(code, "unrecognized refusal")
-        super().__init__(f"Named store START for mode {mode} refused with 0x{code:02x} ({name}).")
+        super().__init__(
+            f"The device refused START for multi-pass image storage in mode {mode} with 0x{code:02x} ({name})."
+        )
 
 
 class NamedStoreCommitError(ProtocolError):
-    """Storage reported failure after END was acknowledged."""
+    """Multi-pass image storage failed after END was acknowledged."""
 
 
 class DriveRuntimeError(InvalidResponseError):

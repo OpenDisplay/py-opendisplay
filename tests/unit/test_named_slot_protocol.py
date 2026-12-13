@@ -62,7 +62,9 @@ def test_preload_rejects_legacy_or_mismatched_ack(frame):
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("reason", list(FlashNamedPreloadReason))
 def test_named_refusal_keeps_reason_and_echo(restart, reason):
-    with pytest.raises(FlashNamedPreloadError) as exc:
+    with pytest.raises(
+        FlashNamedPreloadError, match="refused PRELOAD for multi-pass image storage at slot 2 in mode 1"
+    ) as exc:
         validate_flash_named_preload_response(bytes([0xFF, 0x4A, 2, 1, reason]), 2, 1, 3, restart=restart)
     assert (exc.value.slot, exc.value.mode, exc.value.reason) == (2, 1, reason)
 
@@ -102,7 +104,9 @@ def test_invalid_marked_start_reply(frame):
 
 
 def test_marked_start_and_live_refusals():
-    with pytest.raises(NamedStoreStartError) as exc:
+    with pytest.raises(
+        NamedStoreStartError, match="refused START for multi-pass image storage in mode 1 with 0x0b"
+    ) as exc:
         validate_named_store_start_response(bytes.fromhex("FF 85 0B 01"), 1, 3)
     assert (exc.value.code, exc.value.mode) == (0x0B, 1)
     with pytest.raises(SlotStoreStartError):
