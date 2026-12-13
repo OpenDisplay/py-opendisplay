@@ -6,6 +6,7 @@ import struct
 from typing import TYPE_CHECKING
 
 from ..models.panel_drive import _order_panel_candidates
+from ..models.stores import PACKET_TYPE_STORE_BINDINGS
 
 if TYPE_CHECKING:
     from ..models.config import (
@@ -694,7 +695,8 @@ def serialize_config(config: GlobalConfig) -> bytes:
     # Length-prefixed packets (0x80+) go back verbatim. Writers must place them
     # after every legacy packet: a legacy reader stops at the first id it does not
     # know, so with these last it still sees the whole config it understands.
-    for packet in _order_panel_candidates(config.length_prefixed_packets):
+    ordered = _order_panel_candidates(config.length_prefixed_packets)
+    for packet in sorted(ordered, key=lambda packet: packet.packet_type == PACKET_TYPE_STORE_BINDINGS):
         packet_data += packet.to_bytes()
 
     # Packets the parser could not read go back verbatim, after everything else for

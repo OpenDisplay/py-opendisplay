@@ -1,12 +1,17 @@
-"""Warnings shared by device writes and install-time config writes."""
+"""Config write helpers for device and install-time configuration."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final
 
+from ..protocol.actions import added_store_action_steps, edit_action_table_config
+
 if TYPE_CHECKING:
+    from ..models.actions import ActionEntry, ActionStep
     from ..models.config import GlobalConfig
+    from .facade import OpenDisplayDevice
 
 _LOGGER = logging.getLogger(__name__)
 _SD_CARD_TYPE: Final = 1  # OD_FLASH_IC_SD_CARD
@@ -29,3 +34,27 @@ def warn_flash_config_counts(config: GlobalConfig) -> None:
             "and may use none. Remove all but one.",
             sd_count,
         )
+
+
+async def write_action_config(
+    device: OpenDisplayDevice,
+    raw: bytes,
+    edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None],
+) -> bytes:
+    """Commit an action edit, checking qualified support for newly authored store steps."""
+    qualified_steps: tuple[ActionStep, ...] = ()
+
+    def capture_qualified_steps(entries: tuple[ActionEntry, ...] | None) -> Sequence[ActionEntry] | None:
+        nonlocal qualified_steps
+        updated = edit(entries)
+        qualified_steps = added_store_action_steps(entries or (), updated or ())
+        return updated
+
+    updated = edit_action_table_config(raw, capture_qualified_steps)
+    if updated != raw:
+        if qualified_steps:
+            async with device.stores._qualified_action_write(raw, qualified_steps):  # pylint: disable=protected-access
+                await device._write_config_bytes(updated, previous=raw)  # pylint: disable=protected-access
+        else:
+            await device._write_config_bytes(updated, previous=raw)  # pylint: disable=protected-access
+    return updated

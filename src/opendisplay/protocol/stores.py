@@ -1,4 +1,4 @@
-"""Wire framing for qualified image stores (OpenDisplay protocol 2.14, section 13)."""
+"""Wire framing for qualified image stores (OpenDisplay protocol sections 13 and 14)."""
 
 from enum import IntEnum
 from struct import Struct
@@ -16,6 +16,11 @@ from ..models.slots import FlashSlot, FlashSlotDetail, FlashSlotState
 from ..models.stores import (
     STORE_BINDING_SIZE,
     ZERO_STORE_BINDING,
+    SlideshowCursor,
+    SlideshowGlass,
+    SlideshowMode,
+    SlideshowPreference,
+    SlideshowStatus,
     StoreBackend,
     StoreCapability,
     StoreCommand,
@@ -67,6 +72,9 @@ _WRITE_GUARD = Struct("<BBII")
 _PIPE_START = Struct("<BBBBHI")
 _PIPE_ACK = Struct("<BBBHB")
 _DK = Struct("<II")
+_SLIDESHOW_CURSOR = 0x01
+_SLIDESHOW_GLASS = 0x02
+_SLIDESHOW_SLOT_SIZE = _REF_SIZE + 1
 _REPORT_REQUEST = Struct("<HB")
 _REPORT_PAGE = Struct("<QBHB")
 _REPORT_ENTRY = Struct("<BBB")
@@ -178,6 +186,60 @@ def parse_store_list(data: bytes, start: int, limit: int) -> StoreListPage:
     ):
         raise _invalid(command, "recovery controls require reporting")
     return StoreListPage(capabilities, next_start, ids)
+
+
+def build_store_slideshow_info_command() -> bytes:
+    """Read the saved source order and known draw status."""
+    return _request(StoreCommand.SLIDESHOW_INFO, b"")
+
+
+def _slideshow_preference_bytes(preference: SlideshowPreference) -> bytes:
+    return bytes([preference.mode, len(preference.ids), *preference.ids])
+
+
+def build_store_slideshow_config_command(preference: SlideshowPreference) -> bytes:
+    """Request atomic publication of an owner preference."""
+    return _request(StoreCommand.SLIDESHOW_CONFIG, _slideshow_preference_bytes(preference))
+
+
+def parse_store_slideshow_config(data: bytes, preference: SlideshowPreference) -> SlideshowPreference:
+    """Check the exact echo confirming publication of the source preference."""
+    _exact_response(data, StoreCommand.SLIDESHOW_CONFIG, _slideshow_preference_bytes(preference))
+    return preference
+
+
+def _parse_slideshow_slot(body: bytes) -> SlideshowCursor:
+    ref = StoreRef(body[0], body[1:_REF_SIZE])
+    slot = body[_REF_SIZE]
+    validate_slot_index(slot)
+    return SlideshowCursor(ref, slot)
+
+
+def parse_store_slideshow_info(data: bytes) -> SlideshowStatus:
+    """Parse one coherent status snapshot, including independent optional identities."""
+    command = StoreCommand.SLIDESHOW_INFO
+    body = _response(data, command)
+    if len(body) < 3 or len(body) < 3 + body[1]:
+        raise _invalid(command, "short preference or missing flags")
+    end = 2 + body[1]
+    flags, identities = body[end], body[end + 1 :]
+    if flags & ~(_SLIDESHOW_CURSOR | _SLIDESHOW_GLASS):
+        raise _invalid(command, "unknown status flags")
+    cursor_size = _SLIDESHOW_SLOT_SIZE if flags & _SLIDESHOW_CURSOR else 0
+    glass_size = _SLIDESHOW_SLOT_SIZE + _DK.size if flags & _SLIDESHOW_GLASS else 0
+    if len(identities) != cursor_size + glass_size:
+        raise _invalid(command, "wrong status length")
+    try:
+        preference = SlideshowPreference(SlideshowMode(body[0]), tuple(body[2:end]))
+        cursor = _parse_slideshow_slot(identities) if cursor_size else None
+        glass = None
+        if glass_size:
+            slot = _parse_slideshow_slot(identities[cursor_size:])
+            digest, fingerprint = _DK.unpack_from(identities, cursor_size + _SLIDESHOW_SLOT_SIZE)
+            glass = SlideshowGlass(slot.ref, slot.slot, digest, fingerprint)
+    except ValueError as err:
+        raise _invalid(command, str(err)) from err
+    return SlideshowStatus(preference, cursor, glass)
 
 
 def build_store_info_command(store_id: int) -> bytes:

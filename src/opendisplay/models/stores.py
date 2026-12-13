@@ -4,8 +4,10 @@ from dataclasses import dataclass
 from enum import IntEnum, IntFlag
 from functools import cached_property
 
+PACKET_TYPE_STORE_BINDINGS = 0xB6
 _STORE_ID_END = 0xFF
 STORE_BINDING_SIZE = 8
+SLIDESHOW_SOURCE_MAX = 8
 ZERO_STORE_BINDING = bytes(STORE_BINDING_SIZE)
 
 
@@ -26,6 +28,8 @@ class StoreCommand(IntEnum):
     RESET_REPORT = 0x0C
     RESET_RETRY = 0x0D
     RETIRE = 0x0E
+    SLIDESHOW_INFO = 0x0F
+    SLIDESHOW_CONFIG = 0x10
 
 
 class StoreCapability(IntFlag):
@@ -34,6 +38,38 @@ class StoreCapability(IntFlag):
     RESET_REPORT = 0x0001
     RESET_RETRY = 0x0002
     RETIRE = 0x0004
+    SLIDESHOW = 0x0008
+    BINDINGS = 0x0010
+    ACTION = 0x0020
+
+
+class SlideshowMode(IntEnum):
+    """Selection of the legacy source or an explicit playback order."""
+
+    LEGACY = 0
+    ORDERED = 1
+
+
+@dataclass(frozen=True)
+class SlideshowPreference:
+    """An owner preference made up of stable store IDs in playback order."""
+
+    mode: SlideshowMode
+    ids: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        mode = SlideshowMode(self.mode)
+        ids = tuple(self.ids)
+        if mode is SlideshowMode.LEGACY and ids:
+            raise ValueError("Legacy slideshow mode takes no source IDs")
+        if mode is SlideshowMode.ORDERED and not 1 <= len(ids) <= SLIDESHOW_SOURCE_MAX:
+            raise ValueError(f"Ordered slideshow mode takes 1 to {SLIDESHOW_SOURCE_MAX} source IDs")
+        if any(not isinstance(store_id, int) or not 0 <= store_id < _STORE_ID_END for store_id in ids):
+            raise ValueError("Slideshow source IDs must be integers between 0 and 254")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Slideshow source IDs must be distinct")
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "ids", ids)
 
 
 class StoreFlag(IntFlag):
@@ -127,6 +163,33 @@ class StoreRef:
             or self.binding == ZERO_STORE_BINDING
         ):
             raise ValueError("Store binding must be a nonzero eight-byte value")
+
+
+@dataclass(frozen=True)
+class SlideshowCursor:
+    """A qualified slot accepted for playback, which may still be pending."""
+
+    ref: StoreRef
+    slot: int
+
+
+@dataclass(frozen=True)
+class SlideshowGlass:
+    """The qualified image the device reports having drawn completely."""
+
+    ref: StoreRef
+    slot: int
+    digest: int
+    fingerprint: int
+
+
+@dataclass(frozen=True)
+class SlideshowStatus:
+    """The persisted preference and independently known cursor and glass identities."""
+
+    preference: SlideshowPreference
+    cursor: SlideshowCursor | None = None
+    glass: SlideshowGlass | None = None
 
 
 @dataclass(frozen=True)

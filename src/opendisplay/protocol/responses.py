@@ -30,7 +30,7 @@ from ..exceptions import (
 )
 from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.firmware import FirmwareVersion
-from ..models.ident import DeviceIdent, FirmwareTarget, IdentDisplay
+from ..models.ident import SLIDESHOW_MIN_PROTO_MINOR, DeviceIdent, FirmwareTarget, IdentDisplay
 from .commands import RESPONSE_HIGH_BIT_FLAG, CommandCode
 
 # Status bytes returned in AUTHENTICATE responses
@@ -605,6 +605,8 @@ def parse_read_ident(data: bytes) -> DeviceIdent:
     if not matches_command_echo(data, CommandCode.READ_IDENT):
         raise InvalidResponseError(f"READ_IDENT echo mismatch: got 0x{unpack_command_code(data):04x}")
     proto_minor, raw_target, count = data[2], data[3], data[4]
+    if proto_minor >= SLIDESHOW_MIN_PROTO_MINOR and count > 4:
+        raise InvalidResponseError(f"READ_IDENT response has too many display records ({count})")
     records_end = _IDENT_HEADER_LEN + count * _IDENT_RECORD.size
     if len(data) < records_end:
         raise InvalidResponseError(
@@ -626,7 +628,12 @@ def parse_read_ident(data: bytes) -> DeviceIdent:
             f"READ_IDENT tail cut short: {len(rest)} byte(s) after the display records (need {_IDENT_TAIL.size})"
         )
     flags, max_config, max_seq_steps, escapes = _IDENT_TAIL.unpack_from(rest)
-    board, extra = _ident_board(rest[_IDENT_TAIL.size :])
+    board_field = rest[_IDENT_TAIL.size :]
+    if proto_minor >= SLIDESHOW_MIN_PROTO_MINOR and board_field:
+        board_len = board_field[0]
+        if board_len > _IDENT_BOARD_MAX or len(board_field) <= board_len:
+            raise InvalidResponseError("Invalid READ_IDENT board field length")
+    board, extra = _ident_board(board_field)
     return DeviceIdent(
         proto_minor=proto_minor,
         fw_target=fw_target,

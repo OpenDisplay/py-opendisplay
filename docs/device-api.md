@@ -351,6 +351,42 @@ confirmation on the device. The report carries no historical geometry, so
 `retry_reset()` waits up to ten minutes for a reply and accepts a `timeout=`
 override in seconds. Read the report again before any further recovery action.
 
+## Slideshow sources and status
+
+A device that reports protocol 2.15 or later and advertises
+`StoreCapability.SLIDESHOW` supports persistent source order. Use
+`configure_slideshow()` on a claimed SEC2 BLE owner connection. This preference
+is stored separately from the board configuration. Read status on any
+connection that can discover the extension.
+
+```python
+from opendisplay import SlideshowMode, SlideshowPreference, StoreCapability, connect
+
+async with connect("OD4064C9", key_store=key_store) as dev:
+    stores = dev.stores
+    directory = await stores.discover()
+    if directory is not None and directory.capabilities & StoreCapability.SLIDESHOW:
+        await stores.configure_slideshow(SlideshowPreference(SlideshowMode.ORDERED, (7, 0)))
+        status = await stores.slideshow_info()
+        print(status.preference.ids, status.cursor, status.glass)
+```
+
+Choose up to eight distinct configured store IDs in playback order, including
+locations whose media are currently unavailable. Playback skips unavailable
+stores. Status preserves saved IDs even after their locations are removed from
+the directory. Compare `status.preference.ids` with `directory.ids` and
+`stores.info(id)` to distinguish removed locations from configured ones with
+unavailable media. Select `SlideshowPreference(SlideshowMode.LEGACY)` to restore
+the default single-store playback.
+
+The cursor advances when the device accepts a draw for playback. The glass
+identity describes a completed draw and includes its digest and mode
+fingerprint. Either field can independently be `None` if the identity is
+unknown. Use `stores.info(id)` to inspect the current medium before acting on a
+status reference. After a lost or unusable configuration reply, reconnect,
+rediscover and read the persisted preference before deciding whether to write
+again.
+
 ## Action tables and slideshows
 
 ```python
@@ -386,6 +422,14 @@ first non-empty packet.
 `opendisplay.protocol.actions` convert the packet body and preserve unknown
 values. A malformed table raises `ConfigParseError` because an edit would lose bytes.
 
+For an explicit qualified action, first discover a device advertising
+`StoreCapability.ACTION`, then pass
+`ActionStep(ActionEffect.DISPLAY_STORE_SLOT, store_id, local_slot)` in an
+entry to `write_action_table()`. The action targets the current eligible
+image at that configured location even when it is outside the slideshow
+order. If the target is unavailable, the step draws nothing.
+`DISPLAY_SLOT` continues to address the legacy store.
+
 `read_action_info()` returns `ActionInfo`, including `inactive`, the count of
 entries with unsupported values, and `tables`, which is `None` on older runners.
 The support counts wrap at 256. Writes check for the runner before sending
@@ -394,7 +438,8 @@ config and read the counts after a commit. A two-byte unsupported reply raises
 `opendisplay.slideshow.slideshow_messages(entries, config, info, target=...)`
 returns playback descriptions and warnings using the config and runner counts.
 A lost reply after committing can leave the new config in effect.
-A config commit resets runner and slideshow state. On ESP32
+A config commit resets the runner. The saved source preference survives ordinary
+config writes and clears. On ESP32
 it also clears a temporary RTC sleep cycle and restores the stored interval.
 `fire_action(host_id=0)` records a HOST event with ID 0–253. Use
 `read_action_info()` to see whether a sequence started.

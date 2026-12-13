@@ -1,4 +1,4 @@
-"""Qualified image-store operations on one connection (protocol 2.14, § 13)."""
+"""Qualified image-store operations on one connection (protocol §§ 13–14)."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from weakref import WeakValueDictionary
 from ..exceptions import (
     AuthenticationError,
     ClaimModeError,
+    ConfigReadOnlyError,
     FrameTooLongError,
     IdentNotSupportedError,
+    NotPermittedError,
     OpenDisplayConnectionError,
     ProtocolError,
     Sec2RequiredError,
@@ -23,8 +25,12 @@ from ..exceptions import (
     StoreNotSupportedError,
     StoreRefusedError,
 )
+from ..models.actions import ActionStep
+from ..models.ident import SLIDESHOW_MIN_PROTO_MINOR
 from ..models.slots import FlashSlot, FlashSlotAvailability, FlashSlotDetail, FlashSlotRole, FlashSlotState
 from ..models.stores import (
+    SlideshowPreference,
+    SlideshowStatus,
     StoreBackend,
     StoreCapability,
     StoreFlag,
@@ -36,6 +42,7 @@ from ..models.stores import (
     StoreResetRecord,
     StoreState,
 )
+from ..protocol.config_parser import parse_config_response
 from ..protocol.slots import validate_slot_index
 from ..protocol.stores import (
     STORE_CONFIRM_WINDOW_S,
@@ -54,6 +61,8 @@ from ..protocol.stores import (
     build_store_reset_report_command,
     build_store_reset_retry_command,
     build_store_retire_command,
+    build_store_slideshow_config_command,
+    build_store_slideshow_info_command,
     build_store_slot_detail_command,
     build_store_slot_list_command,
     parse_store_adopt,
@@ -67,6 +76,8 @@ from ..protocol.stores import (
     parse_store_reset_report,
     parse_store_reset_retry,
     parse_store_retire,
+    parse_store_slideshow_config,
+    parse_store_slideshow_info,
     parse_store_slot_detail,
     parse_store_slot_list,
 )
@@ -79,6 +90,7 @@ if TYPE_CHECKING:
     from .channel import SecureChannel, Session
     from .facade import OpenDisplayDevice
 
+_SECTION_14_CAPABILITIES = StoreCapability.SLIDESHOW | StoreCapability.BINDINGS | StoreCapability.ACTION
 _MIN_ERASE_TIMEOUT_S = 120.0
 _RESET_RETRY_TIMEOUT_S = 600.0
 _UNRESOLVED_OUTCOMES = frozenset(
@@ -261,9 +273,44 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 capabilities = page.capabilities
                 ids.extend(page.ids)
                 if page.next_start == STORE_LIST_END:
+                    if ident.proto_minor < SLIDESHOW_MIN_PROTO_MINOR:
+                        capabilities = StoreCapability(int(capabilities) & ~int(_SECTION_14_CAPABILITIES))
                     self._directory = StoreDirectory(capabilities, tuple(ids))
                     return self._directory
                 start = page.next_start
+
+    async def slideshow_info(self) -> SlideshowStatus:
+        """Read persisted source order and the independently known cursor and completed draw."""
+        async with self._operation():
+            self._require_capability(StoreCapability.SLIDESHOW)
+            return await self._exchange(build_store_slideshow_info_command(), parse_store_slideshow_info)
+
+    async def configure_slideshow(self, preference: SlideshowPreference) -> SlideshowPreference:
+        """Persist playback order after qualified discovery on a SEC2 BLE owner session."""
+        async with self._owner():
+            self._require_capability(StoreCapability.SLIDESHOW)
+            directory = self._require_discovery()
+            for store_id in preference.ids:
+                if store_id not in directory.ids:
+                    raise ValueError(f"Store {store_id} was not present in the current directory")
+            return await self._exchange(
+                build_store_slideshow_config_command(preference),
+                lambda data: parse_store_slideshow_config(data, preference),
+            )
+
+    @asynccontextmanager
+    async def _qualified_action_write(self, raw: bytes, steps: tuple[ActionStep, ...]) -> AsyncIterator[None]:
+        async with self._operation():
+            self._require_capability(StoreCapability.ACTION)
+            if parse_config_response(raw, require_display=False).manufacturer.config_read_only:
+                raise ConfigReadOnlyError()
+            if self._device._third_party:  # pylint: disable=protected-access
+                raise NotPermittedError("Third-party displays only accept plain config packets")
+            for step in steps:
+                if not 0 <= step.arg0 < STORE_LIST_END:
+                    raise ValueError("Store action ID must be between 0 and 254")
+                validate_slot_index(step.arg1)
+            yield
 
     async def info(self, store_id: int) -> StoreInfo:
         """Inspect one configured store without mounting or writing it."""

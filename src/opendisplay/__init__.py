@@ -182,6 +182,11 @@ from .models.slots import (
     FlashTemperatureSource,
 )
 from .models.stores import (
+    SlideshowCursor,
+    SlideshowGlass,
+    SlideshowMode,
+    SlideshowPreference,
+    SlideshowStatus,
     StoreBackend,
     StoreCapability,
     StoreFlag,
@@ -259,6 +264,11 @@ __all__ = [
     "ActionStep",
     "ActionTrigger",
     "SlideshowConfig",
+    "SlideshowCursor",
+    "SlideshowGlass",
+    "SlideshowMode",
+    "SlideshowPreference",
+    "SlideshowStatus",
     "apply_slideshow",
     # Transports
     "Transport",
