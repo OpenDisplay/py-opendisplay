@@ -10,7 +10,8 @@ from __future__ import annotations
 import hmac
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -30,6 +31,7 @@ from ..exceptions import (
     ClaimModeError,
     FrameTooLongError,
     IntegrityCheckError,
+    OpenDisplayConnectionError,
     OpenDisplayTimeoutError,
     ProtocolError,
 )
@@ -236,6 +238,9 @@ class SecureChannel:
         self._session_timeout = session_timeout
         # Set by whoever opens a SEC2 session: runs a fresh handshake with the same key.
         self.renew: Callable[[], Awaitable[None]] | None = None
+        self._guard: Callable[[], None] | None = None
+        self._generation = 0
+        self._retired = False
 
     async def authenticate(self, key: bytes) -> None:
         """Establish a 2.x session with ``key``; later frames are encrypted and decrypted.
@@ -253,6 +258,70 @@ class SecureChannel:
         """
         self.session = None
         self.renew = None
+        self._generation += 1
+
+    @property
+    def link_identity(self) -> tuple[int, object]:
+        """Identify the current link including reconnects on the same transport."""
+        return self._generation, getattr(self.transport, "link_identity", self.transport)
+
+    def require_link(self, identity: tuple[int, object]) -> None:
+        """Reject a retired or replaced link before another command can use it."""
+        if self._retired or not self.transport.is_connected or self.link_identity != identity:
+            raise OpenDisplayConnectionError("Named storage connection changed; start a fresh attempt")
+
+    async def retire(self, identity: tuple[int, object]) -> None:
+        """Retire the original connection after an ambiguous mutation."""
+        if self.link_identity == identity:
+            # The next facade attachment creates a new channel.
+            self._retired = True
+            try:
+                await self.transport.disconnect()
+            finally:
+                self.reset()
+
+    @contextmanager
+    def pin_session(
+        self, require_owner: Callable[[], None], legacy_timeout: Callable[[], int | None]
+    ) -> Iterator[None]:
+        """Check the original owner, link and session before every exchange."""
+        session = self.session
+
+        def check() -> None:
+            require_owner()
+            if self.session is not session:
+                raise AuthenticationRequiredError("Named storage session changed; start a fresh attempt")
+            self.require_session_budget(0, legacy_timeout=legacy_timeout())
+
+        check()
+        self._guard = check
+        try:
+            yield
+        finally:
+            self._guard = None
+
+    async def prepare_session(self) -> None:
+        """Renew a session if needed before beginning a pinned transaction."""
+        await self._reauthenticate_if_needed()
+
+    def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
+        """Require enough session lifetime before the proactive renewal boundary."""
+        session = self.session
+        if session is None:
+            return
+        lifetime = getattr(session, "timeout_s", None)
+        if lifetime is None:
+            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
+        if lifetime and session.established_at + lifetime * 0.9 - time.monotonic() <= needed:
+            raise AuthenticationRequiredError(
+                "The session has insufficient time for named storage; start a fresh authenticated attempt"
+            )
+
+    def _check_guard(self) -> None:
+        if self._retired:
+            raise OpenDisplayConnectionError("The connection was retired; reconnect before sending commands")
+        if self._guard is not None:
+            self._guard()
 
     def _seal(self, frame: bytes) -> bytes:
         """Wrap ``frame`` under the active session, or return it unchanged without one.
@@ -271,9 +340,11 @@ class SecureChannel:
                 Without Response (used for 0x71 data chunks); applies whether or not
                 the frame is encrypted.
         """
-        if self.session is not None:
+        self._check_guard()
+        if self.session is not None and self._guard is None:
             await self._reauthenticate_if_needed()
         await self.transport.write_command(self._seal(frame), response=response)
+        self._check_guard()
 
     async def write_stream_frame(self, frame: bytes, *, response: bool) -> None:
         """Encrypt (no re-auth) and write a live PIPE_WRITE stream frame.
@@ -283,7 +354,9 @@ class SecureChannel:
         (response=True). Re-authentication is intentionally skipped: it runs once
         before 0x0080 and never mid-stream (Part 1 §1.6).
         """
+        self._check_guard()
         await self.transport.write_command(self._seal(frame), response=response, drain_stale=False)
+        self._check_guard()
 
     async def _reauthenticate_if_needed(self) -> None:
         """Re-authenticate proactively at 90% of the session's lifetime.
@@ -366,6 +439,7 @@ class SecureChannel:
         """
         discarded_refusal: bytes | None = None
         for _ in range(_MAX_DISCARDED_FRAMES + 1):
+            self._check_guard()
             try:
                 raw = await self.transport.read_response(timeout=timeout)
             except OpenDisplayTimeoutError as err:
@@ -376,6 +450,7 @@ class SecureChannel:
                     "discarded (firmware before Firmware_Unified 6ad0ee0 does not seal refusals; update it "
                     "to see the reason)"
                 ) from err
+            self._check_guard()
             session = self.session
             if session is None:
                 return raw, False
@@ -409,7 +484,7 @@ class SecureChannel:
         """
         return self.session.direct_chunk_size if self.session is not None else MAX_START_PAYLOAD
 
-    def direct_chunk_size(self) -> int:
+    def direct_chunk_size(self, max_frame: int | None = None) -> int:
         """Data bytes per 0x71 DIRECT_WRITE chunk for the current session and transport.
 
         Encrypted BLE session -> ENCRYPTED_CHUNK_SIZE (154); plain BLE ->
@@ -418,11 +493,13 @@ class SecureChannel:
         wire frame.
         """
         if self.session is not None:
-            return self.session.direct_chunk_size
-        max_frame = self.transport.max_frame
-        if max_frame > DEFAULT_MAX_FRAME:
-            return max_frame - 2
-        return CHUNK_SIZE
+            size = self.session.direct_chunk_size
+        elif self.transport.max_frame > DEFAULT_MAX_FRAME:
+            size = self.transport.max_frame - 2
+        else:
+            size = CHUNK_SIZE
+        # DIRECT DATA has one fewer header byte than PIPE DATA.
+        return size if max_frame is None else min(size, self.pipe_data_size(max_frame) + 1)
 
     def pipe_data_size(self, frame_eff: int) -> int:
         """Chunk data capacity for a pipe frame at ``frame_eff`` bytes.

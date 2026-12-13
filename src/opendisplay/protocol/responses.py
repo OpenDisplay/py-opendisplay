@@ -18,6 +18,7 @@ from ..exceptions import (
     DriveEtagMismatchError,
     DriveModeTemperatureError,
     DriveModeUnavailableError,
+    DriveRuntimeError,
     DriveSequenceUnsupportedError,
     InvalidResponseError,
     NeedsMigrationError,
@@ -481,6 +482,8 @@ DRIVE_NACK_SEQ_UNSUPPORTED = 0x07
 DRIVE_NACK_PANEL_BUSY = 0x08
 # Protocol 2.5: the ETAG flag's old_etag is not the displayed etag; the device has cleared it.
 DRIVE_NACK_ETAG_MISMATCH = 0x09
+DRIVE_NACK_STORE_REFUSED = 0x0B
+DRIVE_NACK_RUNTIME = 0x0C
 _DRIVE_NACK_NAMES = {
     DRIVE_NACK_BAD_ARGS: "bad arguments",
     DRIVE_NACK_BAD_SIZE: "declared size is not passes x frame",
@@ -509,6 +512,8 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         PanelBusyError: 0x08, transient.
         NeedsMigrationError: 0x02, no display or no drive data.
         DriveEtagMismatchError: 0x09, the etag claim is not what the panel shows.
+        SlotStoreStartError: 0x0B, a named arm prevents the live START.
+        DriveRuntimeError: 0x0C, executing a live drive failed before START ACK.
         InvalidResponseError: Any other refusal (code named), or a malformed answer.
     """
     if len(data) >= 4 and data[0] == 0xFF and data[1] == 0x85:
@@ -523,6 +528,10 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
             raise PanelBusyError()
         if err == DRIVE_NACK_NO_CONFIG:
             raise NeedsMigrationError()
+        if err == DRIVE_NACK_STORE_REFUSED:
+            raise SlotStoreStartError(f"Named slot arm prevented live drive START for mode {mode} (0x0b)")
+        if err == DRIVE_NACK_RUNTIME:
+            raise DriveRuntimeError(mode)
         name = _DRIVE_NACK_NAMES.get(err, "unknown error")
         error = DriveEtagMismatchError if err == DRIVE_NACK_ETAG_MISMATCH else InvalidResponseError
         raise error(f"Drive write START for mode {mode} refused: 0x{err:02x} ({name})")

@@ -98,6 +98,7 @@ from ..protocol.responses import (
     is_compressed_failure_frame,
     raise_for_upload_start_refusal,
 )
+from ..protocol.slots import validate_named_store_data_response
 from .channel import SecureChannel
 
 _LOGGER = logging.getLogger(__name__)
@@ -898,6 +899,9 @@ class Uploader:
         self,
         image_data: bytes,
         progress_callback: Callable[[int, int], None] | None = None,
+        *,
+        named_store_timeout: float | None = None,
+        max_frame: int | None = None,
     ) -> bool:
         """Send image data chunks, waiting for ACK after each.
 
@@ -918,7 +922,8 @@ class Uploader:
         bytes_sent = 0
         chunks_sent = 0
 
-        chunk_size = self._channel.direct_chunk_size()
+        chunk_size = self._channel.direct_chunk_size(max_frame)
+        timeout = self._timeouts.TIMEOUT_DIRECT_WRITE_DATA_ACK if named_store_timeout is None else named_store_timeout
         while bytes_sent < len(image_data):
             chunk_data = image_data[bytes_sent : bytes_sent + chunk_size]
 
@@ -934,7 +939,10 @@ class Uploader:
             if progress_callback is not None:
                 progress_callback(bytes_sent, len(image_data))
 
-            response = await self._channel.read(self._timeouts.TIMEOUT_DIRECT_WRITE_DATA_ACK)
+            response = await self._channel.read(timeout)
+            if named_store_timeout is not None:
+                validate_named_store_data_response(response)
+                continue
             command, _ = check_response_type(response)
 
             if command == CommandCode.DIRECT_WRITE_END:
