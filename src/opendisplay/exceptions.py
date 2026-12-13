@@ -219,6 +219,10 @@ class SlotStoreNotSupportedError(ProtocolError):
     """The device does not implement the requested image slot store feature."""
 
 
+class ActionRunnerNotSupportedError(ProtocolError):
+    """The device does not implement the action runner."""
+
+
 class SlotStoreStartError(ProtocolError):
     """An armed START could not open its slot or spent an invalidated arm."""
 

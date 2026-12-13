@@ -36,6 +36,28 @@ opendisplay reboot --device AA:BB:CC:DD:EE:FF
 opendisplay sleep --device AA:BB:CC:DD:EE:FF --first 07:00 --every 1800
 ```
 
+## On-device slideshow
+
+```bash
+opendisplay slideshow show --device OD4064C9
+opendisplay slideshow set --device OD4064C9 --next-button 0 --prev-button 1 --timer 30
+opendisplay slideshow set --device OD4064C9 --wake --shuffle
+opendisplay slideshow off --device OD4064C9
+```
+
+Use `--timer MINUTES` for awake playback. It cannot wake a device from deep sleep.
+Use `--wake` on a battery ESP32 to advance on unattended timer wakes at the
+device's stored deep-sleep interval. Writing the table leaves the stored interval
+intact and clears any temporary deep-sleep cycle on ESP32.
+Buttons use IDs 0–7. Each `set` replaces the previous slideshow settings. If an
+existing action would match the same event, the command reports the conflict
+before writing. `off` removes the slideshow entries and keeps other actions.
+
+On ESP32, a non-empty action table disables the built-in LED and buzzer feedback
+on button presses. `show` and `set` describe playback timing and warn about missing
+buttons and entries with unsupported values. See [the action-table API](device-api.md#action-tables-and-slideshows)
+for the exact entries managed by the slideshow commands.
+
 ## Configuration
 
 ```bash

@@ -572,6 +572,13 @@ class Device:
         self.firmware = FirmwareView(self)
         self.security.config_view = self.config  # whether the key is shown on the panel
         self._profile: DeviceProfile | None = None
+        self.legacy._on_action_config = self._adopt_action_config  # pylint: disable=protected-access
+
+    def _adopt_action_config(self, config: GlobalConfig | None) -> None:
+        """Keep the views current when an action edit commits through the facade."""
+        self.config._cached = config  # pylint: disable=protected-access
+        if (profile := self._profile) is not None:
+            self._profile = build_profile(profile.firmware, config, profile.ident, ident_missing=profile.ident_missing)
 
     @property
     def profile(self) -> DeviceProfile:

@@ -237,6 +237,54 @@ upload can be stored in the armed slot instead of being shown. The protocol
 does not define a safe host abort command to clear an idle legacy arm.
 A malformed INFO reply raises `InvalidResponseError`.
 
+## Action tables and slideshows
+
+```python
+from opendisplay import SlideshowConfig, connect
+
+async with connect("OD4064C9") as dev:
+    device = dev.legacy
+    info = await device.set_slideshow(SlideshowConfig(next_button=0, prev_button=1, timer_minutes=30))
+    print(info.inactive)
+    entries = await device.read_action_table()
+    await device.set_slideshow(None)
+```
+
+Choose `timer_minutes` for awake playback or `on_wake=True` for unattended
+timer wakes, or use only buttons. The awake timer cannot wake a sleeping device.
+On a battery ESP32, wake playback runs at the configured deep-sleep interval.
+`shuffle=True` applies to advances. Previous follows the device's playback history.
+
+The helper owns enabled, single-step `DISPLAY_NEXT` and `DISPLAY_SHUFFLE` actions
+on a single button, positive `TIMER`, or zero-argument `WAKE`, and single-step
+`DISPLAY_PREV` actions on a single button. Owned entries have zero step arguments
+and delay and only the enabled flag set. A manually authored entry with this
+exact shape is treated the same way. Other entries retain their order. If one
+would shadow a requested action, the edit raises `ValueError`. On ESP32, a non-empty
+action table disables built-in LED and buzzer feedback on button presses.
+
+`read_action_table()` returns the first non-empty table as a tuple of `ActionEntry` values
+or `None` if absent. `write_action_table(entries)` replaces it and removes any
+duplicate packets. Pass `None` to remove the table or an empty sequence to store
+an empty packet, which the runner skips. `GlobalConfig.action_table` exposes the
+first non-empty packet.
+`parse_action_table(body)` and `serialize_action_table(entries)` in
+`opendisplay.protocol.actions` convert the packet body and preserve unknown
+values. A malformed table raises `ConfigParseError` because an edit would lose bytes.
+
+`read_action_info()` returns `ActionInfo`, including `inactive`, the count of
+entries with unsupported values, and `tables`, which is `None` on older runners.
+The support counts wrap at 256. Writes check for the runner before sending
+config and read the counts after a commit. A two-byte unsupported reply raises
+`ActionRunnerNotSupportedError`, as does silence on older firmware.
+`opendisplay.slideshow.slideshow_messages(entries, config, info, target=...)`
+returns playback descriptions and warnings using the config and runner counts.
+A lost reply after committing can leave the new config in effect.
+A config commit resets runner and slideshow state. On ESP32
+it also clears a temporary RTC sleep cycle and restores the stored interval.
+`fire_action(host_id=0)` records a HOST event with ID 0–253. Use
+`read_action_info()` to see whether a sequence started.
+
 ## Power: reboot, power-off, deep sleep
 
 ```python

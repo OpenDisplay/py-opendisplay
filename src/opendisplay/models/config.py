@@ -41,7 +41,6 @@ from .enums import (
 )
 from .frame_layout import FrameLayout
 from .panel_drive import (
-    PACKET_TYPE_ACTION_TABLE,
     PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_LUT,
@@ -1471,8 +1470,8 @@ class GlobalConfig:
 
     @property
     def action_table(self) -> LengthPrefixedPacket | None:
-        """The action table (packet 0xB2), raw. A config has at most one; the first wins."""
-        return next((p for p in self.length_prefixed_packets if p.packet_type == PACKET_TYPE_ACTION_TABLE), None)
+        """The first non-empty action table (packet 0xB2), raw."""
+        return next((p for p in self.length_prefixed_packets if p.packet_type == 0xB2 and p.body), None)
 
     @property
     def display_controllers(self) -> list[LengthPrefixedPacket]:
