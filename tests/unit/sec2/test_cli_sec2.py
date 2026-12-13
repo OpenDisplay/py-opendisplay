@@ -134,3 +134,40 @@ def test_a_claimed_device_without_a_known_key_is_explained(
         _run(tmp_path, "rotate-key")
 
     assert "factory-reset" in " ".join(capsys.readouterr().err.split())
+
+
+def test_claim_by_button_holds_the_display_into_claim_mode_then_accepts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Kind HOLD: the entry hold on an open link, the code, then the accept hold."""
+    from opendisplay.device import security
+    from opendisplay.sec2 import claim
+
+    monkeypatch.setattr(security, "_HOLD_POLL_S", 0)
+    monkeypatch.setattr(claim, "_ACCEPT_POLL_S", 0)
+    device = RefDevice(dflags=0x11)
+    device.hold_after_polls, device.accept_pending_replies = 2, 2
+    calls = _patch(monkeypatch, device)
+    monkeypatch.setattr(cli_sec2, "_input", lambda prompt: device.shown_code or "")
+
+    _run(tmp_path, "claim")
+
+    assert device.claimed and len(calls) == 2  # reconnected after the hold's reset
+    out = " ".join(capsys.readouterr().err.split())  # the console writes to stderr
+    assert "Hold the display's button" in out and "hold the display's button again" in out
+
+
+def test_claim_says_so_when_the_hold_did_not_restart_the_display(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from opendisplay.device.security import SecurityView
+
+    async def no_reset(self: SecurityView, timeout: float = 60.0) -> bool:
+        return False
+
+    monkeypatch.setattr(SecurityView, "wait_for_button_hold", no_reset)
+    _patch(monkeypatch, RefDevice(dflags=0x11))
+
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert "did not restart" in " ".join(capsys.readouterr().err.split())

@@ -324,3 +324,18 @@ async def test_an_upgrade_with_a_usb_port_installs_without_pausing(
     assert "run the same command again" not in out
     assert "10%" in out and "50%" in out and "100%" in out  # in 10% steps: 55 shows as 50
     assert "set up" in out.lower()
+
+
+def test_a_button_claim_asks_for_both_holds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from opendisplay.setup import requests as rq  # pylint: disable=import-outside-toplevel
+
+    prompts = _answers(monkeypatch, "", "123456")
+    args = _args(["setup", "--device", "OD1"])
+
+    assert cli_setup._answer(rq.NeedGesture("button_hold"), args) is None
+    assert cli_setup._answer(rq.NeedClaimCode(accept_hold=True), args) == "123456"
+
+    assert "hold its button" in prompts[0]
+    assert "hold the button again" in " ".join(capsys.readouterr().err.split())

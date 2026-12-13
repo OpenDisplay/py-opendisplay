@@ -22,7 +22,7 @@ from opendisplay.firmware.releases import ReleaseManifest
 from opendisplay.models.config import GlobalConfig, SecurityConfig
 from opendisplay.models.enums import ColorScheme, ICType
 from opendisplay.models.ident import FirmwareTarget
-from opendisplay.sec2.errors import Sec2CodeMismatchError
+from opendisplay.sec2.errors import ClaimNotAcceptedError, Sec2CodeMismatchError
 from opendisplay.sec2.wire import SecState, SecStatus
 from opendisplay.setup import Step
 from opendisplay.setup import requests as rq
@@ -62,6 +62,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
     calls: list[str] = dataclasses.field(default_factory=list)
     on_wired_install: Any = None  # what the USB install leaves behind
     untested: bool = False  # the move's drive data needs the user's confirmation
+    not_accepted: bool = False  # kind HOLD: the accept hold did not come
 
     def status(self) -> SecStatus | None:
         if self.major < 3:
@@ -93,6 +94,8 @@ class _Flow:
         if "".join(typed.split()) != self.world.code:  # as kdf.normalize_typed_code ignores spaces
             await self.abort()  # as ClaimFlow.confirm does
             raise Sec2CodeMismatchError()
+        if self.world.not_accepted:
+            raise ClaimNotAcceptedError()
         self.world.calls.append("claim_confirm")
         self.world.state, self.world.claim_mode, self.world.fresh = SecState.CLAIMED, False, False
 
@@ -291,6 +294,16 @@ async def test_a_display_with_a_button_is_held_into_claim_mode_on_an_open_link()
     code = await run.run_until_input(_factory(world))
     assert isinstance(code, rq.NeedClaimCode) and code.accept_hold
     assert world.calls.index("wait_for_button_hold") < world.calls.index("disconnect")
+
+
+async def test_a_claim_that_was_not_accepted_stops_the_run_with_the_reason() -> None:
+    world = _World(claim_mode=True, config=_keyed(), hold=True, not_accepted=True)
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+
+    req = await run.run_until_input(_factory(world))
+    run.answer(req, "123456")
+    with pytest.raises(SetupError, match="not accept"):
+        await run.run_until_input(_factory(world))
 
 
 async def test_a_wrong_claim_code_is_asked_again() -> None:

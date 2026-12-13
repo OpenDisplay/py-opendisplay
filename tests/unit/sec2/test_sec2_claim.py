@@ -259,3 +259,21 @@ async def test_a_claim_reports_kind_hold_from_the_begin_reply() -> None:
     code = await flow.exchange_nonces()
     expected = bool(_h(row["messages"]["BEGIN"]["d2h_body"])[0] & wire.DFLAG_HOLD)
     assert flow.accept_hold is code.accept_hold is expected
+
+
+async def test_a_hold_claim_gives_up_after_the_window_and_aborts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No answer but ACCEPT_PENDING past the window: ABORT, and the key stays a candidate."""
+    monkeypatch.setattr(claim_mod, "_ACCEPT_POLL_S", 0)
+    monkeypatch.setattr(claim_mod, "_ACCEPT_WAIT_S", -1)
+    row = VECTORS["V3_claim"][0]
+    store = MemoryKeyStore()
+    abort = [bytes([0x00, 0x55, wire.ClaimSub.ABORT, 0x80])]
+    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_ACCEPT_PENDING], [_ACCEPT_PENDING], abort])
+    flow = _flow(row, transport, store)
+    await flow.begin()
+    await flow.exchange_nonces()
+
+    with pytest.raises(errors.ClaimNotAcceptedError):
+        await flow.confirm(row["code"])
+    assert transport.written[-1][2] == wire.ClaimSub.ABORT
+    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]
