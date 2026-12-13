@@ -969,6 +969,14 @@ class Uploader:
         _LOGGER.debug("All data chunks sent (%d chunks total)", chunks_sent)
         return False
 
+    def qualified_pipe_start(self, total_size: int, max_frame: int, *, compressed: bool) -> bytes:
+        """Build a full-frame PIPE START with a DATA ACK for every frame."""
+        frame = min(max_frame, DEFAULT_MAX_FRAME)
+        if self._channel.pipe_data_size(frame) < 1:
+            raise ProtocolError("The connection cannot carry qualified PIPE_WRITE DATA")
+        window = max(1, min(self._max_queue_size, 32))
+        return build_pipe_write_start_command(compressed, window, 1, frame, total_size)
+
     async def negotiate_pipe(
         self,
         compressed: bool,
@@ -1248,6 +1256,7 @@ class Uploader:
         progress_callback: Callable[[int, int], None] | None = None,
         *,
         stored: bool = False,
+        qualified: bool = False,
     ) -> bool:
         """QUIC-style selective-repeat sender for PIPE_WRITE data frames.
 
@@ -1357,6 +1366,8 @@ class Uploader:
                 err, _hs, _mask = parse_pipe_data_nack(resp)
                 raise ProtocolError(f"PIPE_WRITE data NACK err=0x{err:02x} (fatal)")
             if kind == PIPE_FRAME_END_ACK:
+                if qualified and (explicit_end or next_to_send != n):
+                    raise ProtocolError("Unexpected END ACK during qualified PIPE_WRITE DATA")
                 # Unsolicited auto-complete: the receiver confirms it holds the full
                 # image (accepted total reached total_size), so it is authoritative
                 # and terminal — even if a final local ACK was lost. Mirrors legacy

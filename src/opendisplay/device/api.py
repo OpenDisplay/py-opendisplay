@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from ..models.ident import DeviceIdent
     from ..models.panel_drive import DisplayMode
     from ..transport.base import Transport
+    from .stores import QualifiedStoreView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -579,6 +580,11 @@ class Device:
         self.config._cached = config  # pylint: disable=protected-access
         if (profile := self._profile) is not None:
             self._profile = build_profile(profile.firmware, config, profile.ident, ident_missing=profile.ident_missing)
+
+    @property
+    def stores(self) -> QualifiedStoreView:
+        """Qualified image stores, available after explicit discovery."""
+        return self.legacy.stores
 
     @property
     def profile(self) -> DeviceProfile:

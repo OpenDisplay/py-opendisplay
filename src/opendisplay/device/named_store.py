@@ -12,7 +12,13 @@ from PIL import Image
 from ..encoding.compression import FIRMWARE_ZLIB_WINDOW_BITS, compress_image_data, zlib_window_bits
 from ..encoding.layout import frame_size
 from ..encoding.multipass import SCHEME_BWRY16
-from ..exceptions import FrameLayoutError, ImageEncodingError, ProtocolError, SlotStoreNotSupportedError
+from ..exceptions import (
+    ConfigParseError,
+    FrameLayoutError,
+    ImageEncodingError,
+    ProtocolError,
+    SlotStoreNotSupportedError,
+)
 from ..models.config import DisplayConfig, GlobalConfig
 from ..models.enums import ColorScheme
 from ..models.firmware_form import honours_frame_layout
@@ -39,6 +45,8 @@ from ..models.slots import (
     FlashStoreStatus,
     FlashTemperatureSource,
 )
+from ..protocol.config_parser import iter_config_packets, parse_config_response
+from ..protocol.config_serializer import calculate_config_crc
 from .drive_write import mode_scheme
 from .imaging import _bwry_codes, _capabilities_from_config, _gray4_codes
 
@@ -132,8 +140,23 @@ class NamedStorePlan:
         compress: bool,
         allow_experimental: bool,
     ) -> NamedStorePlan:
-        """Reject unsupported modes and sizes before rendering."""
+        """Reject unsupported modes and sizes before rendering for the legacy store."""
         mode = find_drive_mode(config, name)
+        plan = cls.from_mode(config, ident, mode, compress=compress, allow_experimental=allow_experimental)
+        cls._check_capacity(info, ident, plan.total // mode.passes, plan.total)
+        return plan
+
+    @classmethod
+    def from_mode(
+        cls,
+        config: GlobalConfig,
+        ident: DeviceIdent,
+        mode: DisplayMode,
+        *,
+        compress: bool,
+        allow_experimental: bool,
+    ) -> NamedStorePlan:
+        """Validate the installed mode and calculate the complete wire payload size."""
         display = config.displays[0]
         if not 1 <= mode.mode_index <= 255 or not 2 <= mode.passes <= 8:
             raise ValueError("Multi-pass image storage requires a nonzero drive mode with 2 to 8 passes")
@@ -159,7 +182,6 @@ class NamedStorePlan:
         total = mode.passes * size
         if size <= 0 or total > 0xFFFFFFFF:
             raise ImageEncodingError("Multi-pass image exceeds the wire size limit")
-        cls._check_capacity(info, ident, size, total)
         return cls(mode, scheme, total, compress and display.supports_streaming_decompression)
 
     @staticmethod
@@ -182,6 +204,19 @@ class NamedStorePlan:
                     "The image can be stored. Playback waits for a usable reading inside its qualified range.",
                     mode.name,
                 )
+
+
+def parse_named_store_config(raw_config: bytes) -> GlobalConfig:
+    """Require a complete stored configuration before planning a named write."""
+    config = parse_config_response(raw_config)
+    packets = raw_config[3:-2]
+    if (
+        calculate_config_crc(raw_config[:-2]) != int.from_bytes(raw_config[-2:], "little")
+        or config.unparsed_tail
+        or sum(len(packet) for _, packet in iter_config_packets(packets)) != len(packets)
+    ):
+        raise ConfigParseError("Multi-pass image storage requires a complete stored config with valid CRC")
+    return config
 
 
 @dataclass(frozen=True)

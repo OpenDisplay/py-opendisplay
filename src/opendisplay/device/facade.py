@@ -89,6 +89,7 @@ from .imaging import _capabilities_from_config
 from .nfc import write_nfc_record
 from .sleep import deep_sleep_cycle, deep_sleep_short, power_off, require_deep_sleep_cycle
 from .slots import SlotStore, SlotStoreCommands
+from .stores import QualifiedStoreView
 from .transaction import serialized as _serialized
 from .upload import Uploader, UploadTarget
 
@@ -252,6 +253,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         self._attached_channel: SecureChannel | None = None  # created with the transport, in _attach()
         self._attached_uploader: Uploader | None = None  # created with the channel, in _attach()
         self._attached_slots: SlotStore | None = None
+        self.stores = QualifiedStoreView(self)
 
         # Sliding-window (PIPE_WRITE) tuning + per-connection capability cache.
         self._blocks_per_ack = blocks_per_ack

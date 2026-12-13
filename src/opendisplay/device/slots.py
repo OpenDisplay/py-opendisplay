@@ -17,7 +17,6 @@ from .. import redraw
 from ..exceptions import (
     AuthenticationError,
     ClaimModeError,
-    ConfigParseError,
     FlashNamedPreloadError,
     FrameTooLongError,
     InvalidResponseError,
@@ -43,8 +42,7 @@ from ..models.slots import (
     FlashStoreStatus,
 )
 from ..protocol.commands import CommandCode, build_direct_write_end_command
-from ..protocol.config_parser import iter_config_packets, parse_config_response
-from ..protocol.config_serializer import calculate_config_crc
+from ..protocol.config_parser import parse_config_response
 from ..protocol.slots import (
     FLASH_ERASE_ALL,
     FLASH_INFO_MIN_PROTO_MINOR,
@@ -87,6 +85,7 @@ from .named_store import (
     NamedStoreVerificationError,
     check_replacement,
     diagnostic_message,
+    parse_named_store_config,
     replay_config_evidence,
     store_identity_changes,
 )
@@ -98,9 +97,15 @@ _CARD_ERASE_TIMEOUT = 120.0
 _LOGGER = logging.getLogger(__name__)
 
 
+def raw_erase_timeout(byte_count: int, erase_bytes: int) -> float:
+    """Budget 400 ms per erase unit and 20 s for other work and the reply."""
+    erase_units = math.ceil(byte_count / erase_bytes) if erase_bytes else 0
+    return erase_units * 0.4 + 20.0
+
+
 def slot_write_timeout(info: FlashInfo) -> float:
     """Allow one full stride erase or card file reservation before the ACK."""
-    return max(10.0, info.slot_stride / 4096 * 0.4 + 20.0)
+    return raw_erase_timeout(info.slot_stride, 4096)
 
 
 def require_slot(info: FlashInfo, slot: int | None = None) -> None:
@@ -506,14 +511,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
             if restart_sd and info.backend != 1:
                 raise ValueError("Only an SD backend supports restarting an unfinished reservation")
             raw_config = await self._read_config_bytes(retry=False)
-            config = parse_config_response(raw_config)
-            packets = raw_config[3:-2]
-            if (
-                calculate_config_crc(raw_config[:-2]) != int.from_bytes(raw_config[-2:], "little")
-                or config.unparsed_tail
-                or sum(len(packet) for _, packet in iter_config_packets(packets)) != len(packets)
-            ):
-                raise ConfigParseError("Multi-pass image storage requires a complete stored config with valid CRC")
+            config = parse_named_store_config(raw_config)
             legacy_timeout = config.security_config.session_timeout_seconds if config.security_config is not None else 0
             plan = NamedStorePlan.from_config(
                 config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
