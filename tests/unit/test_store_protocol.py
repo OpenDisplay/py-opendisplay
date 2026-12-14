@@ -1,4 +1,4 @@
-"""Replay opendisplay-protocol's STORE vectors from commit 844aef0 offline."""
+"""Replay opendisplay-protocol's STORE vectors from commit 7db730c offline."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ def _exchange(name):
     ):
         store_id, opaque_binding, *body = fields
         fields = (StoreRef(store_id, bytes.fromhex(opaque_binding)), *body)
-    if command is StoreCommand.INITIALIZE_CONFIRM:
-        fields = (fields[0], bytes.fromhex(fields[1]))
+    if command is StoreCommand.INITIALIZE:
+        fields = (fields[0], StoreState(fields[1]))
     if command is StoreCommand.WRITE_START:
         fields = (*fields[:-2], int(fields[-2].replace(" ", ""), 16), bytes.fromhex(fields[-1]))
 
@@ -42,7 +42,7 @@ def _exchange(name):
             echoed = (*fields, EXCHANGES["available_info"]["reply_fields"][5])
         case StoreCommand.DISPLAY | StoreCommand.ERASE:
             echoed = fields[:2]
-        case StoreCommand.INITIALIZE_CONFIRM:
+        case StoreCommand.INITIALIZE:
             echoed = fields[:1]
         case StoreCommand.WRITE_START:
             echoed = (*fields[:2], *fields[-2:])
@@ -56,12 +56,15 @@ def _exchange(name):
 
 @pytest.mark.parametrize("name", EXCHANGES)
 def test_store_exchange(name) -> None:
-    _, builder, fields, parser, echoed = _exchange(name)
+    command, builder, fields, parser, echoed = _exchange(name)
     vector = EXCHANGES[name]
     assert builder(*fields) == bytes.fromhex(vector["request"])
     result = parser(bytes.fromhex(vector["reply"]), *echoed)
     if name.startswith("write_"):
         assert result == bytes.fromhex(vector["reply_fields"][-1])
+    if command is StoreCommand.INITIALIZE:
+        new_id, new_binding = vector["reply_fields"]
+        assert result == StoreRef(new_id, bytes.fromhex(new_binding))
 
 
 @pytest.mark.parametrize(
@@ -106,8 +109,8 @@ def _assert_store_refusal(name: str, reply: str) -> None:
     "reply",
     [pytest.param(reply, id=name) for name, reply in VECTORS["initialization_refusals"].items()],
 )
-def test_initialization_confirmation_refusals(reply) -> None:
-    _assert_store_refusal("initialize_confirm", reply)
+def test_initialization_refusals(reply) -> None:
+    _assert_store_refusal("initialize", reply)
 
 
 @pytest.mark.parametrize("name", VECTORS["refusal_exchanges"])
@@ -269,11 +272,18 @@ def test_store_slot_list_rejects_empty_page_before_end() -> None:
         parser(reply, *echoed)
 
 
-@pytest.mark.parametrize("token", [bytes(8), b"short"])
-def test_store_confirm_rejects_invalid_outbound_token(token: bytes) -> None:
-    _, builder, (ref, _), _, _ = _exchange("initialize_confirm")
-    with pytest.raises(ValueError, match="nonzero eight-byte token"):
-        builder(ref, token)
+@pytest.mark.parametrize("state", [StoreState.BLANK, StoreState.FOREIGN, StoreState.INCOMPATIBLE])
+def test_store_initialize_sends_the_expected_state_byte(state: StoreState) -> None:
+    _, builder, (ref, _), _, _ = _exchange("initialize")
+    request = bytes.fromhex(EXCHANGES["initialize"]["request"])
+    assert builder(ref, state) == request[:-1] + bytes([state])
+
+
+@pytest.mark.parametrize("state", [StoreState.AVAILABLE, StoreState.READ_ONLY, StoreState.ABSENT])
+def test_store_initialize_rejects_unusable_expected_state(state: StoreState) -> None:
+    _, builder, (ref, _), _, _ = _exchange("initialize")
+    with pytest.raises(ValueError, match="expected blank, foreign or incompatible"):
+        builder(ref, state)
 
 
 @pytest.mark.parametrize(

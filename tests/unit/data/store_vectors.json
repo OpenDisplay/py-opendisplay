@@ -111,19 +111,12 @@
       "reply_fields": [7, "21 32 43 54 65 76 87 98"],
       "reply": "00 58 05 07 21 32 43 54 65 76 87 98"
     },
-    "initialize_prepare": {
+    "initialize": {
       "subcommand": 6,
-      "request_fields": [7, "11 22 33 44 55 66 77 88"],
-      "request": "00 58 06 07 11 22 33 44 55 66 77 88",
-      "reply_fields": [7, "11 22 33 44 55 66 77 88", "0D 1C 2B 3A 49 58 67 76"],
-      "reply": "00 58 06 07 11 22 33 44 55 66 77 88 0D 1C 2B 3A 49 58 67 76"
-    },
-    "initialize_confirm": {
-      "subcommand": 7,
-      "request_fields": [7, "11 22 33 44 55 66 77 88", "0D 1C 2B 3A 49 58 67 76"],
-      "request": "00 58 07 07 11 22 33 44 55 66 77 88 0D 1C 2B 3A 49 58 67 76",
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 1],
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 01",
       "reply_fields": [7, "91 82 73 64 55 46 37 28"],
-      "reply": "00 58 07 07 91 82 73 64 55 46 37 28"
+      "reply": "00 58 06 07 91 82 73 64 55 46 37 28"
     },
     "write_direct": {
       "subcommand": 8,
@@ -245,7 +238,8 @@
     "write_auth_required": ["write_named", "00 58 FE", "auth"],
     "write_claim_refusal": ["write_named", "FF 58 FD", "gate"],
     "old_owner_in_claim_mode": ["reset_report", "FF 58 FD", "gate"],
-    "empty_initialization_token": ["initialize_prepare", "00 58 06 07 11 22 33 44 55 66 77 88 00 00 00 00 00 00 00 00", "invalid"],
+    "initialize_unchanged_binding_ack": ["initialize", "00 58 06 07 11 22 33 44 55 66 77 88", "invalid"],
+    "initialize_ack_seventeen_byte_body": ["initialize", "00 58 06 07 11 22 33 44 55 66 77 88 0D 1C 2B 3A 49 58 67 76", "invalid"],
     "wrong_operation_ack": ["display", "00 58 0A 07 11 22 33 44 55 66 77 88 EE", "invalid"],
     "wrong_echo_ack": ["display", "00 4B EE", "invalid"],
     "legacy_decrypt_collision": ["erase_all", "00 49 FF", "invalid"],
@@ -341,6 +335,18 @@
     "trailing_report_byte": {
       "request": "00 58 0C 02 00 02 00",
       "reply": "FF 58 01 0C"
+    },
+    "initialize_nine_byte_body": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88",
+      "reply": "FF 58 01 06"
+    },
+    "reserved_07_seventeen_byte_body": {
+      "request": "00 58 07 07 11 22 33 44 55 66 77 88 0D 1C 2B 3A 49 58 67 76",
+      "reply": "FF 58 02 07"
+    },
+    "initialize_available_state": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 04",
+      "reply": "FF 58 01 06"
     }
   },
   "state_exchanges": {
@@ -366,8 +372,10 @@
     "provisioning_metadata_full": ["adopt", "full", "FF 58 09 05"],
     "stale_quarantined_store": ["display", "stale_and_quarantined", "FF 58 05 09"],
     "quarantined_store": ["display", "quarantined", "FF 58 0B 09"],
-    "initialize_compatible_store": ["initialize_prepare", "compatible_layout", "FF 58 08 06"],
-    "initialize_confirmation_missing": ["initialize_confirm", "no_preparation", "FF 58 0C 07"],
+    "initialize_compatible_store": ["initialize", "compatible_layout", "FF 58 08 06"],
+    "initialize_offer_missing": ["initialize", "no_offer", "FF 58 0C 06"],
+    "initialize_sd_store": ["initialize", "sd_initialize", "FF 58 02 06"],
+    "initialize_format_sector_changed": ["initialize", "changed_format_sector", "FF 58 05 06"],
     "report_capability_absent": ["reset_report", "no_recovery_operations", "FF 58 02 0C"],
     "retry_capability_absent": ["reset_retry", "no_recovery_operations", "FF 58 02 0D"],
     "retire_capability_absent": ["retire", "no_recovery_operations", "FF 58 02 0E"],
@@ -392,15 +400,30 @@
     "detail_mtu_shortfall": ["slot_detail", "small_mtu", "FF 58 0D 04"]
   },
   "initialization_refusals": {
-    "expired": "FF 58 0C 07",
-    "different_session": "FF 58 0C 07",
-    "changed_medium": "FF 58 05 07",
-    "changed_bounds": "FF 58 05 07",
-    "wrong_token": "FF 58 0C 07",
-    "zero_token": "FF 58 0C 07",
-    "auth_before_shape": "FF 58 06 07",
-    "malformed": "FF 58 01 07",
-    "replay": "FF 58 0C 07"
+    "changed_medium": "FF 58 05 06",
+    "known_stale_while_busy": "FF 58 05 06",
+    "known_recovery": "FF 58 0B 06",
+    "unavailable_continuity_proven": "FF 58 04 06",
+    "unavailable_continuity_uncertain": "FF 58 05 06",
+    "busy": "FF 58 07 06",
+    "lock_stale_while_busy": "FF 58 07 06",
+    "read_failure_continuity_proven": "FF 58 0A 06",
+    "read_failure_continuity_lost": "FF 58 05 06",
+    "changed_format_sector": "FF 58 05 06",
+    "new_recovery_evidence": "FF 58 05 06",
+    "wrong_expected_state": "FF 58 08 06",
+    "capacity": "FF 58 09 06",
+    "info_refused": "FF 58 0C 06",
+    "current_adoption": "FF 58 08 06",
+    "old_reference_after_success": "FF 58 05 06",
+    "different_session": "FF 58 0C 06",
+    "sleep": "FF 58 0C 06",
+    "offer_replaced": "FF 58 0C 06",
+    "not_offered": "FF 58 0C 06",
+    "auth_before_shape": "FF 58 06 06",
+    "malformed": "FF 58 01 06",
+    "replay": "FF 58 0C 06",
+    "replay_stale": "FF 58 05 06"
   },
   "recovery_confirmation_refusals": {
     "proof_requires_confirmation": "FF 58 0C 0D",

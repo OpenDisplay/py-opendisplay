@@ -24,7 +24,7 @@ from opendisplay import (
     StoreNotSupportedError,
 )
 from opendisplay.device.api import Device
-from opendisplay.models.stores import StoreBackend, StoreFlag, StoreResetOutcome, StoreState
+from opendisplay.models.stores import StoreBackend, StoreFlag, StoreRef, StoreResetOutcome, StoreState
 from opendisplay.protocol.stores import StoreRefusedError
 from opendisplay.sec2.session import Sec2Session, open_h2d
 from opendisplay.transport import BLEConnection, TcpTransport
@@ -42,6 +42,9 @@ def _request(name: str) -> bytes:
 
 def _reply(name: str) -> bytes:
     return _H(EXCHANGES[name]["reply"])
+
+
+_INITIALIZED_REF = StoreRef(EXCHANGES["initialize"]["reply_fields"][0], _H(EXCHANGES["initialize"]["reply_fields"][1]))
 
 
 def _device(transport) -> OpenDisplayDevice:
@@ -150,12 +153,10 @@ async def test_adopt_requires_consent_and_returns_new_binding(fake_transport, mo
 
 
 @pytest.mark.parametrize("consent", [False, True])
-async def test_initialize_requires_separate_consent_after_prepare(fake_transport, monkeypatch, consent) -> None:
+async def test_initialize_requires_consent_and_sends_one_request(fake_transport, monkeypatch, consent) -> None:
     info = _reply("blank_info")
     info = info[:18] + (8 * 1024**2).to_bytes(4, "little") + info[22:]
-    fake = fake_transport(
-        [_IDENT, *_sealed(_INVENTORY, info, info, _reply("initialize_prepare"), _reply("initialize_confirm"))]
-    )
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, info, info, _reply("initialize"))])
     async with _device(_ble(monkeypatch, fake)) as dev:
         _owner_session(dev)
         await dev.stores.discover()
@@ -163,11 +164,11 @@ async def test_initialize_requires_separate_consent_after_prepare(fake_transport
         assert ref is not None
         prepared = await dev.stores.prepare_initialize(ref)
         before = list(fake.written)
-        assert _owner_commands(fake)[-1] == _request("initialize_prepare")
+        assert _owner_commands(fake)[-2:] == [_request("blank_info"), _request("blank_info")]
         if consent:
             initialized = await dev.stores.confirm_initialize(prepared, confirmed=True)
-            assert initialized.id == ref.id and initialized.binding != ref.binding
-            assert _owner_commands(fake)[-1] == _request("initialize_confirm")
+            assert initialized == _INITIALIZED_REF
+            assert _owner_commands(fake)[-2:] == [_request("blank_info"), _request("initialize")]
             assert fake.timeouts[-1] == pytest.approx(839.2)
             after = list(fake.written)
             with pytest.raises((ValueError, ProtocolError)):
@@ -302,16 +303,35 @@ async def test_list_slots_advances_by_short_page_count(fake_transport) -> None:
 async def test_incompatible_initialization_prompt_names_device_and_recovery(fake_transport, monkeypatch) -> None:
     blank = _reply("blank_info")
     incompatible = blank[:6] + bytes([StoreState.INCOMPATIBLE]) + blank[7:]
-    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, incompatible, incompatible, _reply("initialize_prepare"))])
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, incompatible, incompatible, _reply("initialize"))])
     async with _device(_ble(monkeypatch, fake)) as dev:
         _owner_session(dev)
         await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
         assert ref is not None
         prepared = await dev.stores.prepare_initialize(ref)
-        for detail in ("store 7", "module", "AA:BB:CC:DD:EE:FF", "incompatible", "erases", "may recover"):
+        for detail in ("store 7", "module", "AA:BB:CC:DD:EE:FF", "incompatible", "are lost", "may recover"):
             assert detail in prepared.prompt
-    assert _owner_commands(fake)[-1] == _request("initialize_prepare")
+        assert "format sector was read" not in prepared.prompt
+        assert await dev.stores.confirm_initialize(prepared, confirmed=True) == _INITIALIZED_REF
+    assert _owner_commands(fake)[-2:] == [
+        _request("blank_info"),
+        _request("initialize")[:-1] + bytes([StoreState.INCOMPATIBLE]),
+    ]
+
+
+async def test_blank_initialization_prompt_claims_only_the_format_sector(fake_transport, monkeypatch) -> None:
+    blank = _reply("blank_info")
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, blank, blank)])
+    async with _device(_ble(monkeypatch, fake)) as dev:
+        _owner_session(dev)
+        await dev.stores.discover()
+        ref = (await dev.stores.info(7)).ref
+        assert ref is not None
+        prompt = (await dev.stores.prepare_initialize(ref)).prompt
+        assert "observed state is blank" in prompt
+        assert "Only the format sector was read and found erased" in prompt
+        assert "erases the approved" not in prompt and "may recover" not in prompt
 
 
 async def test_reset_report_restarts_after_epoch_change(fake_transport, monkeypatch) -> None:
@@ -359,21 +379,70 @@ async def test_reset_recovery_requires_current_report_between_actions(fake_trans
     assert _owner_commands(fake)[-3:] == [_request("reset_retry"), _H("00 58 0C 00 00 20"), _request("retire")]
 
 
-async def test_expired_initialization_requires_new_preparation(fake_transport, monkeypatch) -> None:
-    from opendisplay.device import stores as qualified_stores
+_TWO_STORE_INVENTORY = _H("00 58 01 07 00 FF 02 02 07")
 
-    info = _reply("blank_info")
-    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, info, info, _reply("initialize_prepare"))])
+
+async def test_initialize_rereads_info_after_another_store_was_read(fake_transport, monkeypatch) -> None:
+    blank = _reply("blank_info")
+    fake = fake_transport(
+        [_IDENT, *_sealed(_TWO_STORE_INVENTORY, blank, blank, _reply("absent_info"), blank, _reply("initialize"))]
+    )
     async with _device(_ble(monkeypatch, fake)) as dev:
         _owner_session(dev)
         await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
         assert ref is not None
         prepared = await dev.stores.prepare_initialize(ref)
-        monkeypatch.setattr(qualified_stores, "time", SimpleNamespace(monotonic=lambda: prepared.expires_at))
-        with pytest.raises(ValueError, match="expired"):
+        await dev.stores.info(2)
+        initialized = await dev.stores.confirm_initialize(prepared, confirmed=True)
+        assert initialized == _INITIALIZED_REF
+    assert _owner_commands(fake)[-3:] == [_request("absent_info"), _request("blank_info"), _request("initialize")]
+
+
+@pytest.mark.parametrize("changed", ["binding", "state"])
+async def test_initialize_refuses_when_reread_differs_from_prompt(fake_transport, monkeypatch, changed) -> None:
+    blank = _reply("blank_info")
+    reread = (
+        blank[:-8] + _H("01 02 03 04 05 06 07 08")
+        if changed == "binding"
+        else blank[:6] + bytes([StoreState.FOREIGN]) + blank[7:]
+    )
+    fake = fake_transport([_IDENT, *_sealed(_TWO_STORE_INVENTORY, blank, blank, _reply("absent_info"), reread)])
+    async with _device(_ble(monkeypatch, fake)) as dev:
+        _owner_session(dev)
+        await dev.stores.discover()
+        ref = (await dev.stores.info(7)).ref
+        assert ref is not None
+        prepared = await dev.stores.prepare_initialize(ref)
+        await dev.stores.info(2)
+        with pytest.raises(ProtocolError, match="changed since the owner saw it"):
             await dev.stores.confirm_initialize(prepared, confirmed=True)
-    assert _owner_commands(fake)[-1] == _request("initialize_prepare")
+        before = list(fake.written)
+        with pytest.raises(ValueError, match="prompt is not current"):
+            await dev.stores.confirm_initialize(prepared, confirmed=True)
+        assert fake.written == before
+    assert _owner_commands(fake)[-2:] == [_request("absent_info"), _request("blank_info")]
+
+
+async def test_refused_initialize_is_not_retried(fake_transport, monkeypatch) -> None:
+    blank = _reply("blank_info")
+    refusal = _H(VECTORS["initialization_refusals"]["not_offered"])
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, blank, blank, refusal)])
+    async with _device(_ble(monkeypatch, fake)) as dev:
+        _owner_session(dev)
+        await dev.stores.discover()
+        ref = (await dev.stores.info(7)).ref
+        assert ref is not None
+        prepared = await dev.stores.prepare_initialize(ref)
+        with pytest.raises(StoreRefusedError) as refused:
+            await dev.stores.confirm_initialize(prepared, confirmed=True)
+        assert refused.value.code == StoreErrorCode.CONFIRMATION
+        before = list(fake.written)
+        with pytest.raises(ValueError, match="prompt is not current"):
+            await dev.stores.confirm_initialize(prepared, confirmed=True)
+        assert fake.written == before
+    assert _owner_commands(fake)[-1] == _request("initialize")
+    assert _owner_commands(fake).count(_request("initialize")) == 1
 
 
 async def test_old_session_reference_is_refused_after_rediscovery(fake_transport, monkeypatch) -> None:
@@ -613,11 +682,9 @@ async def test_ordinary_slot_guard_without_detail(fake_transport, monkeypatch, o
     ]
 
 
-async def test_reinspection_invalidates_preparation_when_medium_changes(fake_transport, monkeypatch) -> None:
+async def test_reinspection_invalidates_prompt_when_medium_changes(fake_transport, monkeypatch) -> None:
     blank = _reply("blank_info")
-    fake = fake_transport(
-        [_IDENT, *_sealed(_INVENTORY, blank, blank, _reply("initialize_prepare"), _reply("initialized_info"))]
-    )
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, blank, blank, _reply("initialized_info"))])
     async with _device(_ble(monkeypatch, fake)) as dev:
         _owner_session(dev)
         await dev.stores.discover()
@@ -626,7 +693,7 @@ async def test_reinspection_invalidates_preparation_when_medium_changes(fake_tra
         prepared = await dev.stores.prepare_initialize(ref)
         assert (await dev.stores.info(7)).ref != ref
         before = list(fake.written)
-        with pytest.raises(ValueError, match="preparation is not current"):
+        with pytest.raises(ValueError, match="prompt is not current"):
             await dev.stores.confirm_initialize(prepared, confirmed=True)
         assert fake.written == before
 

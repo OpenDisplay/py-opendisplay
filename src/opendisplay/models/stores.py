@@ -19,8 +19,7 @@ class StoreCommand(IntEnum):
     SLOT_LIST = 0x03
     SLOT_DETAIL = 0x04
     ADOPT = 0x05
-    INITIALIZE_PREPARE = 0x06
-    INITIALIZE_CONFIRM = 0x07
+    INITIALIZE = 0x06
     WRITE_START = 0x08
     DISPLAY = 0x09
     ERASE = 0x0A
