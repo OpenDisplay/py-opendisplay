@@ -60,7 +60,6 @@ STORE_MIN_PROTO_MINOR = 14
 STORE_PAGE_MAX = 32
 STORE_LIST_END = 0xFF
 STORE_REPORT_END = 0xFFFF
-STORE_CONFIRM_WINDOW_S = 30
 
 _ACK = CommandCode.STORE.to_bytes(2, "big")
 _NACK = bytes([0xFF, CommandCode.STORE])
@@ -147,10 +146,6 @@ def _slot_byte(slot: int) -> bytes:
 def _page_limit(limit: int) -> None:
     if not 1 <= limit <= STORE_PAGE_MAX:
         raise ValueError(f"Store page limit must be between 1 and {STORE_PAGE_MAX}")
-
-
-def _nonzero_token(token: bytes) -> bool:
-    return isinstance(token, bytes) and len(token) == 8 and any(token)
 
 
 def _known_value[T: IntEnum](enum: type[T], value: int) -> T | int:
@@ -350,30 +345,16 @@ def parse_store_adopt(data: bytes, ref: StoreRef) -> StoreRef:
     return _parse_new_ref(data, StoreCommand.ADOPT, ref)
 
 
-def build_store_initialize_prepare_command(ref: StoreRef) -> bytes:
-    """Build an INITIALIZE_PREPARE request."""
-    return _request(StoreCommand.INITIALIZE_PREPARE, _ref_bytes(ref))
+def build_store_initialize_command(ref: StoreRef, expected_state: StoreState) -> bytes:
+    """Build INITIALIZE for the reference and INFO state the owner consented to."""
+    if expected_state not in _UNUSABLE_LAYOUTS:
+        raise ValueError("Store initialization requires an expected blank, foreign or incompatible state")
+    return _request(StoreCommand.INITIALIZE, _ref_bytes(ref) + bytes([expected_state]))
 
 
-def parse_store_initialize_prepare(data: bytes, ref: StoreRef) -> bytes:
-    """Return a nonzero eight-byte token addressed to the current reference."""
-    command = StoreCommand.INITIALIZE_PREPARE
-    token = _exact_response(data, command, _ref_bytes(ref), 8)
-    if not _nonzero_token(token):
-        raise _invalid(command, "empty preparation token")
-    return token
-
-
-def build_store_initialize_confirm_command(ref: StoreRef, token: bytes) -> bytes:
-    """Build INITIALIZE_CONFIRM after explicit consent for this prepared store."""
-    if not _nonzero_token(token):
-        raise ValueError("Store initialization requires a nonzero eight-byte token")
-    return _request(StoreCommand.INITIALIZE_CONFIRM, _ref_bytes(ref) + token)
-
-
-def parse_store_initialize_confirm(data: bytes, ref: StoreRef) -> StoreRef:
+def parse_store_initialize(data: bytes, ref: StoreRef) -> StoreRef:
     """Return the fresh reference after verified initialization."""
-    return _parse_new_ref(data, StoreCommand.INITIALIZE_CONFIRM, ref)
+    return _parse_new_ref(data, StoreCommand.INITIALIZE, ref)
 
 
 def _validate_start_body(start_command: CommandCode, body: bytes, slot: int) -> None:

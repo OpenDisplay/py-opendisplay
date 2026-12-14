@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
@@ -45,7 +44,6 @@ from ..models.stores import (
 from ..protocol.config_parser import parse_config_response
 from ..protocol.slots import validate_slot_index
 from ..protocol.stores import (
-    STORE_CONFIRM_WINDOW_S,
     STORE_LIST_END,
     STORE_MIN_PROTO_MINOR,
     STORE_PAGE_MAX,
@@ -55,8 +53,7 @@ from ..protocol.stores import (
     build_store_erase_all_command,
     build_store_erase_command,
     build_store_info_command,
-    build_store_initialize_confirm_command,
-    build_store_initialize_prepare_command,
+    build_store_initialize_command,
     build_store_list_command,
     build_store_reset_report_command,
     build_store_reset_retry_command,
@@ -70,8 +67,7 @@ from ..protocol.stores import (
     parse_store_erase,
     parse_store_erase_all,
     parse_store_info,
-    parse_store_initialize_confirm,
-    parse_store_initialize_prepare,
+    parse_store_initialize,
     parse_store_list,
     parse_store_reset_report,
     parse_store_reset_retry,
@@ -114,12 +110,11 @@ class StoreDirectory:
 
 @dataclass(frozen=True)
 class StoreInitialization:
-    """Read-only evidence to present to the owner before destructive initialization."""
+    """Local prompt describing a destructive initialization for the owner. Nothing is sent to the device."""
 
     device: str
     info: StoreInfo
-    expires_at: float
-    _token: bytes = field(repr=False)
+    _info_read: int
 
     @property
     def prompt(self) -> str:
@@ -129,11 +124,15 @@ class StoreInitialization:
         state = self.info.state
         state_label = state.name.lower() if isinstance(state, StoreState) else f"state code {state}"
         details = (
-            f"Initialize store {self.info.id} ({label}) on device {self.device}? "
-            f"The observed state is {state_label}. "
-            f"Initialization erases the approved {self.info.region_bytes}-byte image region."
+            f"Initialize store {self.info.id} ({label}) on device {self.device}? The observed state is {state_label}. "
         )
-        if self.info.state == StoreState.INCOMPATIBLE:
+        if state == StoreState.BLANK:
+            details += "Only the format sector was read and found erased; the rest of the region was not read. "
+        details += (
+            f"Initialization rewrites the format of the approved {self.info.region_bytes}-byte image region; "
+            "any images or other data in that region are lost."
+        )
+        if state == StoreState.INCOMPATIBLE:
             details += " Earlier matching configuration or firmware may recover the existing images."
         return details
 
@@ -157,6 +156,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._directory: StoreDirectory | None = None
         self._issued: WeakValueDictionary[int, StoreRef] = WeakValueDictionary()
         self._prepared: StoreInitialization | None = None
+        self._info_reads = 0
         self._report: StoreResetReport | None = None
 
     @property
@@ -335,6 +335,8 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             self._prepared = None
 
     async def _read_info(self, store_id: int) -> StoreInfo:
+        # Every INFO replaces the device's single initialization offer for this session.
+        self._info_reads += 1
         info = await self._exchange(build_store_info_command(store_id), lambda data: parse_store_info(data, store_id))
         for key, issued in list(self._issued.items()):
             if issued.id == store_id and issued != info.ref:
@@ -401,7 +403,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             return self._issue(replacement)
 
     async def prepare_initialize(self, ref: StoreRef) -> StoreInitialization:
-        """Prepare initialization without writing the medium. Present the returned prompt for consent."""
+        """Inspect the store and return a prompt for the owner. INFO grants the offer; nothing is written."""
         async with self._owner():
             self._prepared = None
             info = await self._require_info(ref, StoreFlag.INITIALIZE)
@@ -414,31 +416,31 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             device = self._device.mac_address or getattr(self._channel.transport, "mac_address", None)
             if not device:
                 raise ProtocolError("Initialization requires a device address to show the owner")
-            expires_at = time.monotonic() + STORE_CONFIRM_WINDOW_S
-            token = await self._exchange(
-                build_store_initialize_prepare_command(ref), lambda data: parse_store_initialize_prepare(data, ref)
-            )
-            self._prepared = StoreInitialization(device, info, expires_at, token)
+            self._prepared = StoreInitialization(device, info, self._info_reads)
             return self._prepared
 
     async def confirm_initialize(self, prepared: StoreInitialization, *, confirmed: bool) -> StoreRef:
-        """Initialize the exact prepared region after showing its prompt and obtaining consent."""
+        """Initialize the prompted store once after the owner consented. Never retried; a refusal needs a new prompt."""
         async with self._owner():
             if prepared is not self._prepared:
-                raise ValueError("Initialization preparation is not current on this connection and session")
+                raise ValueError("Initialization prompt is not current on this connection and session")
             self._prepared = None
             if confirmed is not True:
-                raise ValueError("Initialization needs separate explicit consent after inspecting the preparation")
-            if time.monotonic() >= prepared.expires_at:
-                raise ValueError("Initialization preparation expired. Inspect and ask for consent again")
-            ref = prepared.info.ref
-            assert ref is not None  # The preparation's INFO matched a nonzero reference.
+                raise ValueError("Initialization needs separate explicit consent after showing the prompt")
+            seen = prepared.info
+            ref = seen.ref
+            assert ref is not None and isinstance(seen.state, StoreState)  # Checked when the prompt was made.
+            if self._info_reads != prepared._info_read:  # pylint: disable=protected-access
+                # Another INFO replaced the device's offer; re-read to restore it for the same evidence.
+                info = await self._read_info(ref.id)
+                if info.ref != ref or info.state != seen.state or not info.supports(StoreFlag.INITIALIZE):
+                    raise ProtocolError(
+                        f"Store {ref.id} changed since the owner saw it; inspect it and ask for consent again"
+                    )
             replacement = await self._exchange(
-                build_store_initialize_confirm_command(ref, prepared._token),  # pylint: disable=protected-access
-                lambda data: parse_store_initialize_confirm(data, ref),
-                timeout=max(
-                    _MIN_ERASE_TIMEOUT_S, raw_erase_timeout(prepared.info.region_bytes, prepared.info.erase_bytes)
-                ),
+                build_store_initialize_command(ref, seen.state),
+                lambda data: parse_store_initialize(data, ref),
+                timeout=max(_MIN_ERASE_TIMEOUT_S, raw_erase_timeout(seen.region_bytes, seen.erase_bytes)),
             )
             self._forget(ref)
             return self._issue(replacement)

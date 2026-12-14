@@ -321,11 +321,15 @@ For compatible unadopted media, show the inspected store to the owner and
 call `await stores.adopt(info.ref, confirmed=True)` after the owner agrees.
 Adoption preserves the medium's bytes. On an eligible raw store, call
 `prepared = await stores.prepare_initialize(info.ref)` and show
-`prepared.prompt` to the owner. After separate consent to erase the approved
-region, call `await stores.confirm_initialize(prepared, confirmed=True)`
-before the preparation expires. For an incompatible layout the prompt
-includes the option to try earlier matching firmware or configuration to
-recover images. Adoption and initialization each return a fresh reference.
+`prepared.prompt` to the owner. This only re-reads INFO; nothing is written.
+After separate consent to reformat the approved region, call
+`await stores.confirm_initialize(prepared, confirmed=True)`. It sends one
+INITIALIZE carrying the reference and state the owner saw, re-reading INFO
+first if another INFO was read since and refusing if either changed. It is
+never retried: after any failure, inspect again and ask for consent again.
+For an incompatible layout the prompt includes the option to try earlier
+matching firmware or configuration to recover images. Adoption and
+initialization each return a fresh reference.
 
 `write(ref, slot, data)` accepts an uncompressed full frame already encoded
 for the device. It uses Direct by default and supports `pipe=True` for a
