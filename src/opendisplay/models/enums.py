@@ -46,6 +46,26 @@ class ColorScheme(IntEnum):
         return "red"
 
 
+class WakeCause(IntEnum):
+    """Why the device is awake (MsdWakeInfo byte 0, bits 0-3; structs 2.16).
+
+    Mirrors ``enum WakeCause`` in opendisplay_structs.h. Values 10-14 are
+    reserved; decode them as OTHER.
+    """
+
+    UNKNOWN = 0
+    POWER_ON = 1  # battery in, USB plugged, power switch or rocker
+    TIMER = 2  # deep-sleep timer
+    BUTTON = 3  # button or other GPIO wake from deep sleep
+    RTC_POWER_ON = 4  # external RTC (PCF8563) switched the power back on
+    RESET_PIN = 5
+    SOFTWARE = 6  # reboot command, OTA, config write
+    WATCHDOG = 7  # watchdog, panic or lockup
+    BROWNOUT = 8
+    NFC_FIELD = 9
+    OTHER = 15
+
+
 class RefreshMode(IntEnum):
     """Display refresh modes.
 

@@ -7,12 +7,33 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from .enums import WakeCause
+
 # SHT40 temperature/humidity readings, bit-packed into 3 bytes of the v1 dynamic
 # block. Firmware writes them as a 24-bit little-endian word (21 bits used):
 #   v = (rh_deci & 0x3FF) | ((t_deci + 400) << 10)
 # See sensor_sht40.cpp write_sht40_msd() / opendisplay_sensor_sht40.c.
 SHT40_MSD_LENGTH = 3
 SHT40_DEFAULT_MSD_START = 7  # firmware default when msd_data_start_byte is 0 or 0xFF
+
+# MsdWakeInfo block (structs 2.16), 4 bytes at PowerOption.published_wake_info_byte_index:
+#   [0] bits 0-3 WakeCause, bit 4 EXTERNAL_POWER, bit 5 SLEEP_OVERRIDE, bits 6-7 reserved
+#   [1] seconds until sleep, 0-254; 0xFF = no sleep scheduled
+#   [2:4] next sleep (SleepSpan, u16 LE): bit 15 = minutes, else seconds;
+#         0x0000 = no timed wake, 0xFFFF = unknown
+WAKE_INFO_LENGTH = 4
+WAKE_INFO_MAX_START = 7
+_WAKE_CAUSE_MASK = 0x0F
+_WAKE_FLAG_EXTERNAL_POWER = 0x10
+_WAKE_FLAG_SLEEP_OVERRIDE = 0x20
+_WAKE_SLEEP_IN_NONE = 0xFF
+_SLEEP_SPAN_MINUTES = 0x8000
+_SLEEP_SPAN_VALUE_MASK = 0x7FFF
+_SLEEP_SPAN_UNKNOWN = 0xFFFF
+# A device unseen for longer than this and then advertising again has slept and
+# woken. Battery tags sleep for minutes; continuously advertising devices never
+# go this quiet unless they rebooted or dropped off the air.
+WAKE_GAP_SECONDS = 60.0
 
 # Status byte (v1 byte 13). Bit 2 was CONNECTION_REQUESTED and bit 3 ENCRYPTION_ENABLED on 2.x.
 _STATUS_CLAIM_MODE = 0x04
@@ -191,6 +212,21 @@ class AdvertisementData:
             return None
         return decode_sht40(self.dynamic_data[start_byte : start_byte + SHT40_MSD_LENGTH], start_byte)
 
+    def wake_info(self, start_byte: int) -> WakeInfo | None:
+        """Decode the 4-byte MsdWakeInfo block at ``start_byte`` (v1 only).
+
+        Pass ``PowerOption.published_wake_info_byte_index`` from the device
+        config. Returns None for legacy or unconfigured advertisements, or when
+        the block does not fit.
+        """
+        if self.format_version != "v1" or self.unconfigured:
+            return None
+        if not 0 <= start_byte <= WAKE_INFO_MAX_START:
+            return None
+        if start_byte + WAKE_INFO_LENGTH > len(self.dynamic_data):
+            return None
+        return decode_wake_info(self.dynamic_data[start_byte : start_byte + WAKE_INFO_LENGTH])
+
 
 @dataclass(frozen=True)
 class ButtonEventData:
@@ -321,6 +357,191 @@ def decode_sht40(raw: bytes, start_byte: int = SHT40_DEFAULT_MSD_START) -> Sht40
         humidity_percent=rh_deci / 10.0,
         raw=bytes(raw),
     )
+
+
+def decode_wake_cause(raw: int) -> WakeCause:
+    """Decode the low nibble of an MsdWakeInfo byte 0 (reserved values -> OTHER)."""
+    try:
+        return WakeCause(raw & _WAKE_CAUSE_MASK)
+    except ValueError:
+        return WakeCause.OTHER
+
+
+def decode_sleep_span(raw: int) -> int | None:
+    """Decode a SleepSpan to seconds: 0 = no timed wake, None = unknown."""
+    if raw == _SLEEP_SPAN_UNKNOWN:
+        return None
+    value = raw & _SLEEP_SPAN_VALUE_MASK
+    return value * 60 if raw & _SLEEP_SPAN_MINUTES else value
+
+
+def encode_sleep_span(seconds: int | None) -> int:
+    """Encode seconds as a SleepSpan (inverse of decode_sleep_span; minutes round up)."""
+    if seconds is None:
+        return _SLEEP_SPAN_UNKNOWN
+    seconds = max(seconds, 0)
+    if seconds <= _SLEEP_SPAN_VALUE_MASK:
+        return seconds
+    # 32767 minutes would read as 0xFFFF, the UNKNOWN marker.
+    return _SLEEP_SPAN_MINUTES | min(-(-seconds // 60), _SLEEP_SPAN_VALUE_MASK - 1)
+
+
+@dataclass(frozen=True)
+class WakeInfo:
+    """The 4-byte MsdWakeInfo block.
+
+    Attributes:
+        cause: why the device is awake (constant for the wake window).
+        external_power: on USB/mains; the device is not counting down to sleep.
+        sleep_override: the coming sleep length comes from a 0x0053 command,
+            not the stored deep_sleep_time_seconds.
+        seconds_until_sleep: seconds until the device sleeps, counted from when
+            this advertisement was sent; None = no sleep scheduled (external
+            power, a host connected, deep sleep off). 254 means "254 or more".
+        sleep_seconds: length of the coming sleep; 0 = no timed wake (button or
+            power-on only), None = unknown.
+    """
+
+    cause: WakeCause
+    external_power: bool
+    sleep_override: bool
+    seconds_until_sleep: int | None
+    sleep_seconds: int | None
+
+
+def decode_wake_info(raw: bytes) -> WakeInfo:
+    """Decode a 4-byte MsdWakeInfo block."""
+    if len(raw) < WAKE_INFO_LENGTH:
+        raise ValueError(f"wake info needs {WAKE_INFO_LENGTH} bytes, got {len(raw)}")
+    return WakeInfo(
+        cause=decode_wake_cause(raw[0]),
+        external_power=bool(raw[0] & _WAKE_FLAG_EXTERNAL_POWER),
+        sleep_override=bool(raw[0] & _WAKE_FLAG_SLEEP_OVERRIDE),
+        seconds_until_sleep=None if raw[1] == _WAKE_SLEEP_IN_NONE else raw[1],
+        sleep_seconds=decode_sleep_span(raw[2] | (raw[3] << 8)),
+    )
+
+
+# Causes inferred from the reboot flag when the device does not publish a
+# wake-info block: "scheduled" = timer or RTC wake (flag clear at wake),
+# "restart" = power-on, reset, crash or any other reboot (flag set).
+WAKE_CAUSE_SCHEDULED = "scheduled"
+WAKE_CAUSE_RESTART = "restart"
+
+
+@dataclass(frozen=True)
+class WakeChangeEvent:
+    """A newly observed device wake (see :class:`WakeTracker`).
+
+    ``cause`` is a lower-case WakeCause name ("rtc_power_on", "timer", ...) when
+    the device publishes a wake-info block, else "scheduled" / "restart".
+    """
+
+    address: str
+    cause: str
+    previous_cause: str | None
+    reason: str  # "gap" | "cause_changed" | "rebooted"
+    timestamp: float
+    info: WakeInfo | None = None
+
+
+class WakeTracker:
+    """Detect new wakes and keep the current wake cause per device.
+
+    - ``byte_index`` set: the cause comes from the device's wake-info block at
+      that dynamic-data offset.
+    - ``byte_index`` None (any firmware): the cause is inferred from the reboot
+      flag as it reads on the FIRST advertisement of a wake, since firmware
+      clears the flag on the first connection inside the window. A mid-window
+      False -> True edge is a restart.
+
+    A new wake is reported when the device is seen again after ``gap_seconds``
+    of silence, when the published cause changes, or on a reboot-flag rise. The
+    first advertisement for an address only primes the tracker. Best effort: a
+    wake whose whole window the scanner missed is not reported.
+    """
+
+    def __init__(self, byte_index: int | None = None, gap_seconds: float = WAKE_GAP_SECONDS) -> None:
+        """Track the wake-info block at ``byte_index``, or the reboot flag if None."""
+        self._byte_index = byte_index
+        self._gap_seconds = gap_seconds
+        self._last: dict[str, tuple[str, bool | None, float]] = {}
+
+    @property
+    def byte_index(self) -> int | None:
+        """The wake-info offset in use, None in reboot-flag mode."""
+        return self._byte_index
+
+    def current(self, address: str) -> str | None:
+        """The cause of the device's current/last wake, None before any advertisement."""
+        last = self._last.get(address)
+        return None if last is None else last[0]
+
+    def reset(self, address: str | None = None) -> None:
+        """Forget state for one device or all devices."""
+        if address is None:
+            self._last.clear()
+        else:
+            self._last.pop(address, None)
+
+    def touch(self, address: str, timestamp: float | None = None) -> None:
+        """Mark the device as known-awake without an advertisement.
+
+        A connected device stops advertising; call this while the host holds a
+        connection so the silence is not taken for a sleep and the next
+        advertisement for a new wake.
+        """
+        last = self._last.get(address)
+        if last is not None:
+            now = timestamp if timestamp is not None else time.time()
+            self._last[address] = (last[0], last[1], now)
+
+    def update(
+        self,
+        address: str,
+        advertisement: AdvertisementData,
+        timestamp: float | None = None,
+    ) -> WakeChangeEvent | None:
+        """Process one advertisement; return the wake it reveals, if any."""
+        if advertisement.format_version != "v1":
+            return None
+        info: WakeInfo | None = None
+        if self._byte_index is not None:
+            info = advertisement.wake_info(self._byte_index)
+            if info is None:
+                return None
+        flag = advertisement.reboot_flag
+        now = timestamp if timestamp is not None else time.time()
+        previous = self._last.get(address)
+        flag_cause = WAKE_CAUSE_RESTART if flag else WAKE_CAUSE_SCHEDULED
+        published = None if info is None else info.cause.name.lower()
+        if previous is None:
+            self._last[address] = (published or flag_cause, flag, now)
+            return None
+        prev_cause, prev_flag, prev_seen = previous
+
+        reason: str | None = None
+        cause = prev_cause
+        if now - prev_seen > self._gap_seconds:
+            reason = "gap"
+            cause = published or flag_cause
+        elif published is not None and published != prev_cause:
+            reason = "cause_changed"
+            cause = published
+        elif flag and prev_flag is False:
+            reason = "rebooted"
+            cause = published or WAKE_CAUSE_RESTART
+        self._last[address] = (cause, flag, now)
+        if reason is None:
+            return None
+        return WakeChangeEvent(
+            address=address,
+            cause=cause,
+            previous_cause=prev_cause,
+            reason=reason,
+            timestamp=now,
+            info=info,
+        )
 
 
 class AdvertisementTracker:
