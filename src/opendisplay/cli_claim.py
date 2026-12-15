@@ -68,6 +68,7 @@ async def _input(read: Callable[[bool], str], flow: ClaimFlow, *, selection: boo
     while True:
         flow.check_active()
         if not selection:
+            await flow.poll_entry()
             seconds = math.ceil(flow.remaining)
             if seconds <= 0:
                 raise OpenDisplayError("Claim code expired")

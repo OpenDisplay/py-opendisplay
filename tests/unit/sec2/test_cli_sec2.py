@@ -15,7 +15,7 @@ from refdevice import ClaimPeer, RefDevice
 import opendisplay
 from opendisplay import cli, cli_claim, cli_sec2, cli_setup
 from opendisplay.protocol.config_parser import parse_config_response
-from opendisplay.sec2 import claim
+from opendisplay.sec2 import claim, wire
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
 
 NAME = "OD4064C9"
@@ -240,6 +240,24 @@ def test_disconnect_closes_idle_prompt(terminal, peer, tmp_path, capsys, selecte
         _run(tmp_path, "claim")
     assert peer.events.count("start") == int(selected) and not peer.attempts
     assert "connection lost" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+@pytest.mark.parametrize("enter", [False, True])
+def test_end_closes_entry_before_a_share(terminal, peer, tmp_path, capsys, argv, enter):
+    def idle(master):
+        os.write(master, b"004729")
+        loop = asyncio.get_running_loop()
+        loop.call_soon(peer.reply, wire.ClaimKind.END, b"\x02\0\0")
+        if enter:
+            loop.call_soon(os.write, master, b"\n")
+        loop.call_later(1, peer.advance, 120)  # bound a missing End handler
+
+    terminal.extend([b"1", idle])
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    assert "Claim ended" in capsys.readouterr().err
+    assert not peer.attempts and "share_a" not in peer.events
 
 
 def test_expiry_closes_input_without_enter(terminal, peer, tmp_path, capsys):

@@ -363,9 +363,32 @@ class ClaimFlow:
             return None
         return proof.verify(body[1:], challenge.serial, submission, attempt)
 
+    async def poll_entry(self) -> None:
+        """Consume queued controls between input events, without leaving a reader racing submit."""
+        if self._reading or self.phase != Phase.READY:
+            raise Sec2Error("Claim input is closed")
+        self._reading = True
+        try:
+            async with self._transaction():
+                while True:
+                    try:
+                        kind, _, _, _ = await self._read(self.entry_deadline, poll_at=0)
+                    except (OpenDisplayTimeoutError, TimeoutError):
+                        if self.remaining <= 0:
+                            raise OpenDisplayTimeoutError("Claim code expired") from None
+                        return
+                    # Ready and earlier submissions have already completed.
+                    if kind not in (Kind.ACCEPTED, Kind.READY) and kind not in wire.SUBMISSIONS:
+                        raise Sec2FragmentError("Unexpected message during claim entry")
+        except BaseException:
+            await self.abort()
+            raise
+        finally:
+            self._reading = False
+
     async def submit(self, code: str) -> bool:
         """True only after live mutual authentication. False requests correction on this link."""
-        if self.phase != Phase.READY or self._challenge is None:
+        if self._reading or self.phase != Phase.READY or self._challenge is None:
             raise Sec2Error("Claim input is closed")
         click = claim_time()
         if click >= self.entry_deadline:
