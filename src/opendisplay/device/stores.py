@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -36,9 +35,6 @@ from ..models.stores import (
     StoreInfo,
     StoreLocation,
     StoreRef,
-    StoreResetFlag,
-    StoreResetOutcome,
-    StoreResetRecord,
     StoreState,
 )
 from ..protocol.config_parser import parse_config_response
@@ -47,7 +43,6 @@ from ..protocol.stores import (
     STORE_LIST_END,
     STORE_MIN_PROTO_MINOR,
     STORE_PAGE_MAX,
-    STORE_REPORT_END,
     build_store_adopt_command,
     build_store_display_command,
     build_store_erase_all_command,
@@ -55,9 +50,6 @@ from ..protocol.stores import (
     build_store_info_command,
     build_store_initialize_command,
     build_store_list_command,
-    build_store_reset_report_command,
-    build_store_reset_retry_command,
-    build_store_retire_command,
     build_store_slideshow_config_command,
     build_store_slideshow_info_command,
     build_store_slot_detail_command,
@@ -69,9 +61,6 @@ from ..protocol.stores import (
     parse_store_info,
     parse_store_initialize,
     parse_store_list,
-    parse_store_reset_report,
-    parse_store_reset_retry,
-    parse_store_retire,
     parse_store_slideshow_config,
     parse_store_slideshow_info,
     parse_store_slot_detail,
@@ -88,16 +77,6 @@ if TYPE_CHECKING:
 
 _SECTION_14_CAPABILITIES = StoreCapability.SLIDESHOW | StoreCapability.BINDINGS | StoreCapability.ACTION
 _MIN_ERASE_TIMEOUT_S = 120.0
-_RESET_RETRY_TIMEOUT_S = 600.0
-_UNRESOLVED_OUTCOMES = frozenset(
-    (
-        StoreResetOutcome.PENDING,
-        StoreResetOutcome.ABSENT,
-        StoreResetOutcome.UNPROVEN,
-        StoreResetOutcome.IO,
-        StoreResetOutcome.METADATA,
-    )
-)
 
 
 @dataclass(frozen=True)
@@ -115,6 +94,7 @@ class StoreInitialization:
     device: str
     info: StoreInfo
     _info_read: int
+    scrub: bool = False
 
     @property
     def prompt(self) -> str:
@@ -127,23 +107,18 @@ class StoreInitialization:
             f"Initialize store {self.info.id} ({label}) on device {self.device}? The observed state is {state_label}. "
         )
         if state == StoreState.BLANK:
-            details += "Only the format sector was read and found erased; the rest of the region was not read. "
+            details += "Only the format sector was read and found erased. The rest of the region was not read. "
         details += (
-            f"Initialization rewrites the format of the approved {self.info.region_bytes}-byte image region; "
-            "any images or other data in that region are lost."
+            f"Initialization rewrites the format of the approved {self.info.region_bytes}-byte image region. "
+            "Existing images are lost."
         )
+        if self.scrub:
+            details += " Full scrub requested. Every sector of the image region will be erased and verified."
+        else:
+            details += " No scrub requested. Only format and slot header sectors are erased. Payload bytes can remain."
         if state == StoreState.INCOMPATIBLE:
             details += " Earlier matching configuration or firmware may recover the existing images."
         return details
-
-
-@dataclass(frozen=True)
-class StoreResetReport:
-    """One coherent, durable reset report. A zero epoch denotes no report."""
-
-    epoch: int
-    flags: StoreResetFlag
-    records: tuple[StoreResetRecord, ...]
 
 
 class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-public-methods
@@ -157,7 +132,6 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._issued: WeakValueDictionary[int, StoreRef] = WeakValueDictionary()
         self._prepared: StoreInitialization | None = None
         self._info_reads = 0
-        self._report: StoreResetReport | None = None
 
     @property
     def _channel(self) -> SecureChannel:
@@ -167,7 +141,6 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._directory = None
         self._issued.clear()
         self._prepared = None
-        self._report = None
 
     @asynccontextmanager
     async def _operation(self, *, owner: bool = False) -> AsyncIterator[None]:
@@ -402,8 +375,10 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             self._forget(ref)
             return self._issue(replacement)
 
-    async def prepare_initialize(self, ref: StoreRef) -> StoreInitialization:
-        """Inspect the store and return a prompt for the owner. INFO grants the offer; nothing is written."""
+    async def prepare_initialize(self, ref: StoreRef, *, scrub: bool = False) -> StoreInitialization:
+        """Read INFO and prepare a prompt. The scrub option requests full erasure only on confirmation."""
+        if not isinstance(scrub, bool):
+            raise ValueError("Scrub must be a boolean")
         async with self._owner():
             self._prepared = None
             info = await self._require_info(ref, StoreFlag.INITIALIZE)
@@ -416,7 +391,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             device = self._device.mac_address or getattr(self._channel.transport, "mac_address", None)
             if not device:
                 raise ProtocolError("Initialization requires a device address to show the owner")
-            self._prepared = StoreInitialization(device, info, self._info_reads)
+            self._prepared = StoreInitialization(device, info, self._info_reads, scrub)
             return self._prepared
 
     async def confirm_initialize(self, prepared: StoreInitialization, *, confirmed: bool) -> StoreRef:
@@ -433,12 +408,12 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             if self._info_reads != prepared._info_read:  # pylint: disable=protected-access
                 # Another INFO replaced the device's offer; re-read to restore it for the same evidence.
                 info = await self._read_info(ref.id)
-                if info.ref != ref or info.state != seen.state or not info.supports(StoreFlag.INITIALIZE):
+                if info != seen:
                     raise ProtocolError(
                         f"Store {ref.id} changed since the owner saw it; inspect it and ask for consent again"
                     )
             replacement = await self._exchange(
-                build_store_initialize_command(ref, seen.state),
+                build_store_initialize_command(ref, seen.state, scrub=prepared.scrub),
                 lambda data: parse_store_initialize(data, ref),
                 timeout=max(_MIN_ERASE_TIMEOUT_S, raw_erase_timeout(seen.region_bytes, seen.erase_bytes)),
             )
@@ -512,67 +487,3 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
     def _require_capability(self, capability: StoreCapability) -> None:
         if not self._require_discovery().capabilities & capability:
             raise StoreNotSupportedError(f"The device does not advertise {capability.name}")
-
-    async def reset_report(self) -> StoreResetReport:
-        """Read the current owner's reset report, restarting if an epoch changes during pagination."""
-        async with self._owner():
-            self._require_capability(StoreCapability.RESET_REPORT)
-            self._report = None
-            for _ in range(3):
-                report = await self._read_reset_report()
-                if report is not None:
-                    self._report = report
-                    return report
-            raise ProtocolError("Reset report kept changing during enumeration; read it again")
-
-    async def _read_reset_report(self) -> StoreResetReport | None:
-        start = 0
-        report = await self._exchange(
-            build_store_reset_report_command(start, STORE_PAGE_MAX),
-            lambda data: parse_store_reset_report(data, start, STORE_PAGE_MAX),
-        )
-        epoch, flags = report.epoch, report.flags
-        records = list(report.records)
-        while report.next_start != STORE_REPORT_END:
-            start = report.next_start
-            report = await self._exchange(
-                build_store_reset_report_command(start, STORE_PAGE_MAX),
-                lambda data: parse_store_reset_report(data, start, STORE_PAGE_MAX),
-            )
-            if report.epoch != epoch or report.flags != flags:
-                return None
-            records.extend(report.records)
-        return StoreResetReport(report.epoch, report.flags, tuple(records))
-
-    def _take_reset_record(self, epoch: int, entry: int) -> None:
-        report, self._report = self._report, None
-        if report is None or epoch != report.epoch or not 0 <= entry < len(report.records):
-            raise ValueError("Read the current reset report before selecting an entry")
-        if report.records[entry].outcome not in _UNRESOLVED_OUTCOMES:
-            raise ValueError("The selected reset entry is resolved or has an unrecognized outcome")
-
-    async def retry_reset(self, epoch: int, entry: int, *, timeout: float = _RESET_RETRY_TIMEOUT_S) -> None:
-        """Retry deletion of the original medium after exact device-local physical confirmation.
-
-        The report carries no historical geometry. Override the ten-minute reply
-        timeout when the known original medium needs a different budget.
-        """
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("Reset retry timeout must be positive and finite")
-        async with self._owner():
-            self._require_capability(StoreCapability.RESET_RETRY)
-            self._take_reset_record(epoch, entry)
-            await self._exchange(
-                build_store_reset_retry_command(epoch, entry),
-                lambda data: parse_store_reset_retry(data, epoch, entry),
-                timeout=timeout,
-            )
-
-    async def retire(self, epoch: int, entry: int) -> None:
-        """Retire an irretrievably missing medium after exact device-local physical confirmation."""
-        async with self._owner():
-            self._require_capability(StoreCapability.RETIRE)
-            self._take_reset_record(epoch, entry)
-            await self._exchange(
-                build_store_retire_command(epoch, entry), lambda data: parse_store_retire(data, epoch, entry)
-            )

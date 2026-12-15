@@ -474,70 +474,6 @@ class OTAError(OpenDisplayError):
     pass
 
 
-class FlashNamedPreloadReason(IntEnum):
-    """Application refusal codes for FLASH_PRELOAD during multi-pass image storage."""
-
-    IDENTIFICATION_PENDING = 1
-    IDENTIFICATION_FAILED = 2
-    MODE_UNAVAILABLE = 3
-    DESTINATION_UNAVAILABLE = 4
-    BUSY = 5
-    INSUFFICIENT_RESOURCES = 6
-    BACKEND_UNAVAILABLE = 7
-
-
-class FlashNamedPreloadError(ProtocolError):
-    """The device returned a recognized refusal echoing the requested slot and mode."""
-
-    _MESSAGES = {
-        FlashNamedPreloadReason.IDENTIFICATION_PENDING: (
-            "controller identification was requested. Retry explicitly on the same connection after five seconds"
-        ),
-        FlashNamedPreloadReason.IDENTIFICATION_FAILED: "controller identification failed or could not finish",
-        FlashNamedPreloadReason.MODE_UNAVAILABLE: "the mode, recipe or compatible controller set is unavailable",
-        FlashNamedPreloadReason.DESTINATION_UNAVAILABLE: "the requested destination is unavailable",
-        FlashNamedPreloadReason.BUSY: "the store is busy. Retry explicitly once the busy condition resolves",
-        FlashNamedPreloadReason.INSUFFICIENT_RESOURCES: "the store has insufficient space, memory or time",
-        FlashNamedPreloadReason.BACKEND_UNAVAILABLE: "the backend is unavailable, read-only or has a read failure",
-    }
-
-    def __init__(self, slot: int, mode: int, reason: FlashNamedPreloadReason) -> None:
-        self.slot = slot
-        self.mode = mode
-        self.reason = reason
-        super().__init__(
-            f"The device refused PRELOAD for multi-pass image storage at slot {slot} in mode {mode} "
-            f"because {self._MESSAGES[reason]}."
-        )
-
-
-class NamedStoreStartError(SlotStoreStartError):
-    """The device returned an exact marked START refusal for the requested mode."""
-
-    _MESSAGES = {
-        0x01: "bad arguments",
-        0x02: "missing or unusable configuration",
-        0x03: "mode unavailable",
-        0x04: "pass count or uncompressed size mismatch",
-        0x05: "unqualified mode or unsupported compression",
-        0x07: "unusable sequence or insufficient marker budget",
-        0x08: "device busy",
-        0x0B: "arm or backend refused",
-    }
-
-    def __init__(self, code: int, mode: int) -> None:
-        self.code = code
-        self.mode = mode
-        name = self._MESSAGES.get(code, "unrecognized refusal")
-        super().__init__(
-            f"The device refused START for multi-pass image storage in mode {mode} with 0x{code:02x} ({name})."
-        )
-
-
-class NamedStoreCommitError(ProtocolError):
-    """Multi-pass image storage failed after END was acknowledged."""
-
-
 class DriveRuntimeError(InvalidResponseError):
     """A live drive stopped after attempting panel operations."""
 
@@ -559,7 +495,6 @@ class StoreErrorCode(IntEnum):
     CONFLICT = 0x08
     CAPACITY = 0x09
     IO = 0x0A
-    RECOVERY = 0x0B
     CONFIRMATION = 0x0C
     MTU = 0x0D
 

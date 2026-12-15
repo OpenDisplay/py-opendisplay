@@ -30,7 +30,6 @@ DEVICE_MODULE_EXPORTS = (
     "QualifiedStoreView",
     "StoreDirectory",
     "StoreInitialization",
-    "StoreResetReport",
     "prepare_image",
     "preview_image",
 )

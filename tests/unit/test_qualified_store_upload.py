@@ -14,7 +14,17 @@ from test_device_slots import _KEY_D2H, _KEY_H2D, _sealed
 from test_drive_write import ALPHA, _config_reply
 from test_named_store import _detail, _frames
 
-from opendisplay import InvalidResponseError, OpenDisplayDevice, OpenDisplayTimeoutError, ProtocolError
+from opendisplay import (
+    AuthenticationRequiredError,
+    DitherMode,
+    ImageEncodingError,
+    InvalidResponseError,
+    OpenDisplayConnectionError,
+    OpenDisplayDevice,
+    OpenDisplayTimeoutError,
+    ProtocolError,
+)
+from opendisplay.device import qualified_upload
 from opendisplay.device.named_store import NamedStoreVerificationError
 from opendisplay.encoding.multipass import SCHEME_BWRY16
 from opendisplay.exceptions import StoreRefusedError
@@ -46,7 +56,7 @@ def _info(
 
 
 def _qualified_detail(slot: int, **kwargs) -> bytes:
-    return _H("00 58 04") + _REF + _detail(slot, **kwargs)[2:]
+    return _H("00 58 04") + _REF + _detail(slot, **kwargs)
 
 
 def _start_ack(family: bytes, body: bytes = b"") -> bytes:
@@ -138,9 +148,12 @@ def _prepared_named(*, streaming: bool = True) -> tuple[GlobalConfig, bytes]:
     return config, _frames(config, Image.new("RGB", (8, 2)))
 
 
+@pytest.mark.parametrize("render", [False, True])
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("compressed", [False, True])
-async def test_qualified_named_write_validates_config_and_verifies_commit(restart: bool, compressed: bool) -> None:
+async def test_qualified_named_write_validates_config_and_verifies_commit(
+    render: bool, restart: bool, compressed: bool
+) -> None:
     config, frames = _prepared_named()
     digest = zlib.crc32(frames)
     info = _info(
@@ -155,6 +168,7 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(restar
     device, ble = _setup(
         info,
         _config_reply(config),
+        *([_config_reply(config)] if render else []),
         detail,
         *remaining,
         _start_ack(_H("00 85"), _H("01 03 7f")),
@@ -164,9 +178,24 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(restar
     )
     async with device:
         ref = await _ref(device)
-        result = await device.stores.write_named(
-            ref, 1, frames, compressed=compressed, restart_fingerprint=0x9A02D9FC if restart else None, **mode
-        )
+        fingerprint = 0x9A02D9FC if restart else None
+        if render:
+            rendered = await device.stores.store_drive_image(
+                ref,
+                1,
+                Image.new("RGB", (8, 2)),
+                mode="colour16",
+                dither_mode=DitherMode.NONE,
+                compress=compressed,
+                restart_fingerprint=fingerprint,
+            )
+            assert rendered.processed.size == (8, 2)
+            result = rendered.detail
+        else:
+            result = await device.stores.write_named(
+                ref, 1, frames, compressed=compressed, restart_fingerprint=fingerprint, **mode
+            )
+    assert all(cmd[:2] not in (_H("00 4A"), _H("00 85")) for cmd in _commands(ble))
     assert result.digest == digest
     start, data, end, verify = _commands(ble)[-4:]
     guard = b"\x02" + struct.pack("<II", 0, 0x9A02D9FC) if restart else bytes(9)
@@ -415,3 +444,133 @@ async def test_qualified_pipe_write_rejects_early_end_ack(compressed: bool) -> N
             await device.stores.write(ref, 1, _FRAME, pipe=True, compressed=compressed)
         ble.disconnect.assert_awaited_once()
     assert [cmd[:2] for cmd in _commands(ble)[-2:]] == [_H("00 58"), _H("00 81")]
+
+
+def _slot_page(start: int, states: list[int]) -> bytes:
+    return (
+        _H("00 58 03")
+        + _REF
+        + bytes([start, len(states)])
+        + b"".join(struct.pack("<BBI", start + i, state, 0) for i, state in enumerate(states))
+    )
+
+
+async def test_rendered_upload_selects_first_run_across_pages_and_keeps_playback_restrictions():
+    config, frames = _prepared_named()
+    info = _info(flags=_FLAGS | StoreFlag.SLOT_LIST | StoreFlag.WRITE_NAMED)
+    device, ble = _setup(
+        info,
+        _config_reply(config),
+        _config_reply(config),
+        _slot_page(0, [0xFC, 0xFF]),
+        _slot_page(2, [0xFF] * 3),
+        *(_qualified_detail(i) for i in (1, 2, 3)),
+        _start_ack(_H("00 85"), _H("01 03 7F")),
+        *_DATA_END_COMPLETE,
+        _qualified_detail(
+            1,
+            state=0xFC,
+            role=1,
+            mode=1,
+            passes=3,
+            scheme=SCHEME_BWRY16,
+            status=3,
+            limits=(20, 29),
+            digest=zlib.crc32(frames),
+        ),
+        info=info,
+    )
+    async with device:
+        ref = await _ref(device)
+        result = await device.stores.store_drive_image(
+            ref,
+            None,
+            Image.new("RGB", (8, 2)),
+            mode="colour16",
+            dither_mode=DitherMode.NONE,
+        )
+    assert result.detail.index == 1 and result.detail.availability == 3
+    assert (result.detail.sensor_min_c, result.detail.sensor_max_c) == (20, 29)
+    assert _commands(ble)[-4][:22] == _H("00 58 08") + _REF + _SLOT + bytes(9)
+
+
+@pytest.mark.parametrize(
+    ("backend", "state", "role", "status", "fingerprint"),
+    [
+        (StoreBackend.RAW, 0xFC, 1, 0, None),
+        (StoreBackend.RAW, 0, 0, 1, None),
+        (StoreBackend.SD, 0xFC, 1, 0, None),
+        (StoreBackend.SD, 0, 0, 7, None),
+        (StoreBackend.SD, 0, 0, 7, 0x12345678),
+    ],
+)
+async def test_rendered_upload_never_overwrites_an_occupied_slot(backend, state, role, status, fingerprint):
+    config, _ = _prepared_named()
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED, backend=backend)
+    detail = _qualified_detail(1, state=state, role=role, mode=1, passes=3, scheme=SCHEME_BWRY16, status=status)
+    device, ble = _setup(info, _config_reply(config), _config_reply(config), detail, info=info)
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(ProtocolError, match="occupied|no matching"):
+            await device.stores.store_drive_image(
+                ref,
+                1,
+                Image.new("RGB", (8, 2)),
+                mode="colour16",
+                restart_fingerprint=fingerprint,
+            )
+    assert _commands(ble)[-1] == _H("00 58 04") + _REF + _SLOT
+
+
+@pytest.mark.parametrize("failure", ["render", "config", "session"])
+async def test_rendered_upload_stops_before_start_on_failure(monkeypatch, failure):
+    config, _ = _prepared_named()
+    other, _ = _prepared_named(streaming=False)
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    device, ble = _setup(
+        info,
+        _config_reply(config),
+        _config_reply(other if failure == "config" else config),
+        *(_qualified_detail(i) for i in (1, 2, 3)),
+        info=info,
+    )
+    async with device:
+        ref = await _ref(device)
+        if failure == "render":
+            monkeypatch.setattr(qualified_upload, "prepare_multipass", lambda image, *_args, **_kw: (b"", image))
+            error, match = ImageEncodingError, "renderer returned"
+        elif failure == "session":
+            device._channel.session.timeout_s = 60
+            error, match = AuthenticationRequiredError, "insufficient time"
+        else:
+            error, match = ProtocolError, "changed during rendering"
+        with pytest.raises(error, match=match):
+            await device.stores.store_drive_image(ref, 1, Image.new("RGB", (8, 2)), mode="colour16")
+    assert all(cmd[:3] in (_H("00 58 01"), _H("00 58 02"), _H("00 58 04"), _H("00 40")) for cmd in _commands(ble))
+
+
+@pytest.mark.parametrize("failure", ["connection", "session"])
+async def test_rendered_upload_does_not_cross_an_attachment_or_session_change(monkeypatch, failure):
+    config, _ = _prepared_named()
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    device, ble = _setup(info, _config_reply(config), info=info)
+    async with device:
+        ref = await _ref(device)
+        render = qualified_upload.prepare_multipass
+
+        def swap(*args, **kwargs):
+            result = render(*args, **kwargs)
+            if failure == "connection":
+                device._attached_channel = MagicMock()
+            else:
+                device._channel.session = None
+            return result
+
+        monkeypatch.setattr(qualified_upload, "prepare_multipass", swap)
+        original = device._channel
+        try:
+            with pytest.raises((OpenDisplayConnectionError, AuthenticationRequiredError), match="changed"):
+                await device.stores.store_drive_image(ref, 1, Image.new("RGB", (8, 2)), mode="colour16")
+        finally:
+            device._attached_channel = original
+    assert _commands(ble)[-1] == _H("00 40")

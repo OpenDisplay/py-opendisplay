@@ -205,7 +205,9 @@ full page needs a BLE ATT MTU of at least 198 bytes in plaintext or 215 with SEC
 and returns the processed image after the device confirms the slot commit. The
 panel keeps showing its previous image until a display command or device action
 changes it. `flash_display()` returns once the device queues the refresh.
-`flash_erase()` without an index erases every slot.
+`flash_erase()` without an index erases every slot on the legacy source.
+On adopted media, erase and PRELOAD arm requests require a claimed device
+and an authenticated session. These commands leave the ownership mark intact.
 In an encrypted session on released firmware through 3.4.0, a refused erase or
 display of slot 0 surfaces as `Sec2RecordError` because index 0 is
 indistinguishable from SEC2 record error code `0x00`.
@@ -237,55 +239,41 @@ upload can be stored in the armed slot instead of being shown. The protocol
 does not define a safe host abort command to clear an idle legacy arm.
 A malformed INFO reply raises `InvalidResponseError`.
 
-### Multi-pass Playback
+### Multi-pass playback
 
-For stored multi-pass playback, pass the config-declared drive mode explicitly when you upload.
+Use the qualified store view for multi-pass images. After discovery and inspection
+on a SEC2 BLE owner connection, pass the selected reference and installed mode
+to `dev.stores.store_drive_image()`. This replaces the single-store
+`device.store_drive_image()` call. A named upload goes through STORE WRITE_START
+and never arms PRELOAD.
 
 ```python
-result = await device.store_drive_image(None, image, mode="colour16")
-print(result.detail.index, result.detail.availability)
+from opendisplay import StoreFlag
+
+required = StoreFlag.WRITE_NAMED | StoreFlag.SLOT_DETAIL | StoreFlag.SLOT_LIST
+if info.ref is not None and info.supports(required):
+    result = await dev.stores.store_drive_image(info.ref, None, image, mode="colour16")
+    print(result.detail.index, result.detail.availability)
 ```
 
-The upload stores a replayable image without refreshing the panel. It uses the
-installed mode and calibration, encodes a full frame per pass, and returns the
-processed image only after the device confirms commit and a fresh slot detail
-matches the expected mode, pass count, scheme and digest. Experimental modes
-require `allow_experimental=True`. A temporary playback restriction can coexist
-with a verified commit. Read `result.detail.sensor_min_c` and
-`result.detail.sensor_max_c` for the effective sensor window when the firmware
-reports one.
+Passing `None` requires SLOT_LIST and selects the first reusable run on the
+chosen store. Raw flash needs adjacent slots, one per pass. SD needs one free
+slot. You can also specify an index. To replace a committed multi-pass image,
+inspect the head with `stores.slot_detail(ref, slot)` and explicitly erase it
+first. To restart a matching unfinished SD reservation, supply its index and
+`restart_fingerprint=detail.fingerprint`. Experimental modes require
+`allow_experimental=True`.
 
-Passing `None` chooses the lowest suitable free or reusable run on raw flash, or
-the lowest free index on SD. Raw flash needs one adjacent slot per pass. To
-replace an existing raw group in place, supply its head index explicitly and
-use the same pass count. To restart an unfinished SD reservation, supply its
-index and `restart_sd=True`. Replacing a committed SD image requires a separate
-explicit erase. Confirm the current occupant before any erase and keep
-exclusive writer control through discovery and erase. A torn, ungrouped BAD
-index can block raw reuse and must be handled separately from its neighbors.
+The method returns the processed image after commit and verification of the
+head, mode, pass count, scheme and digest. A stored image can still be outside
+its playback temperature window. Read `result.detail.sensor_min_c` and
+`result.detail.sensor_max_c` for the reported limits. A config edit can make
+stored images unavailable. The host compares configurations for potential
+playback changes without probing media.
 
-`flash_slot_detail(slot)` reads the physical index's role, stored identity and
-playback availability. Check the head index before calling `flash_display()`.
-That call confirms queueing. Firmware checks availability again before drawing.
-`flash_store_diagnostic()` reads backend status even when the store is
-unmounted. Multi-pass image storage requires protocol 2.13 or newer and successful indexed
-discovery on the mounted backend. A diagnostic can identify a read-only store,
-possible prior color map, recovery block or unsupported medium. Preserve the
-store when the map or layout is uncertain. If a config edit changes the store
-layout or the records that define a multi-pass image, the edit can leave allocated
-images unavailable until the matching config returns or the images are re-uploaded.
-
-After a lost reply, reconnect if the library retired the connection and
-rediscover the store with `flash_info()` and `flash_slot_detail()` before deciding
-whether to upload again. Matching metadata after an uncertain attempt gives
-evidence about the current occupant. When `NamedStoreUnconfirmedError` carries
-the intended identity, use `error.expected.matches(detail)` on the fresh
-record. An explicit retry reads the config and
-renders the image again. `NamedStoreVerificationError` means the device sent its
-commit confirmation and the host could not verify the resulting metadata.
-Custom transports used for this operation must deliver ordered commands and may
-expose a `link_identity` property that changes on reconnect. Requests must stay
-on the connection that submitted them.
+If commit was confirmed but the metadata could not be verified, the host raises
+`NamedStoreVerificationError`. After an uncertain upload, reconnect, rediscover
+and inspect the same store and slot before deciding whether to retry.
 
 ## Qualified image stores
 
@@ -319,17 +307,28 @@ new medium before choosing another operation.
 Owner operations require a claimed device and a sealed SEC2 BLE session.
 For compatible unadopted media, show the inspected store to the owner and
 call `await stores.adopt(info.ref, confirmed=True)` after the owner agrees.
-Adoption preserves the medium's bytes. On an eligible raw store, call
-`prepared = await stores.prepare_initialize(info.ref)` and show
-`prepared.prompt` to the owner. This only re-reads INFO; nothing is written.
-After separate consent to reformat the approved region, call
+Adoption writes an ownership mark on the medium and preserves every image
+byte. On SD it only replaces `/OD/OWNER.ODM`. SD supports adoption only for
+setup. Unclaim and config clear leave ownership marks in place.
+
+For a raw store advertising INITIALIZE, first consider matching firmware or
+configuration that could recover images on an incompatible layout. Choose the
+erase policy **before** showing the owner the prompt.
+
+- `prepared = await stores.prepare_initialize(info.ref)` uses the default
+  layout rewrite. It erases and verifies the format and slot header sectors.
+  Existing images become inaccessible, but payload bytes may remain.
+- `prepared = await stores.prepare_initialize(info.ref, scrub=True)` requests
+  a full scrub. Choose this when every sector in the approved image region
+  must be erased and verified before the new layout is published.
+
+Preparation only reads INFO. Show `prepared.prompt` to the owner, including
+the chosen policy, and obtain explicit consent. Then call
 `await stores.confirm_initialize(prepared, confirmed=True)`. It sends one
-INITIALIZE carrying the reference and state the owner saw, re-reading INFO
-first if another INFO was read since and refusing if either changed. It is
-never retried: after any failure, inspect again and ask for consent again.
-For an incompatible layout the prompt includes the option to try earlier
-matching firmware or configuration to recover images. Adoption and
-initialization each return a fresh reference.
+INITIALIZE with the inspected reference, state and options. An intervening
+INFO requires another matching inspection, which the library performs before
+sending. After any failure, inspect again and obtain fresh consent. Adoption
+and initialization each return a new reference.
 
 `write(ref, slot, data)` accepts an uncompressed full frame already encoded
 for the device. It uses Direct by default and supports `pipe=True` for a
@@ -346,14 +345,11 @@ selected store. An unusable reply closes the connection. Reconnect and
 inspect the original store before deciding what to do about an uncertain
 operation. The legacy methods keep their existing single-store scope.
 
-When advertised, `reset_report()` returns the durable report for the current
-owner, including incomplete and unsanitized outcomes. Report entries have
-durable indexes and can share the same historical store ID. Use the report
-epoch and the exact entry index with `retry_reset(epoch, entry)` or
-`retire(epoch, entry)`. These operations require trusted physical
-confirmation on the device. The report carries no historical geometry, so
-`retry_reset()` waits up to ten minutes for a reply and accepts a `timeout=`
-override in seconds. Read the report again before any further recovery action.
+Factory reset attempts to erase and verify configured fixed raw stores.
+An interrupted reset resumes on boot. It leaves SD files and ownership marks
+untouched, even on an inserted card. Reset completes despite fixed-store
+hardware faults, so data can survive. There is no per-store reset report.
+Inspect each medium again after reset.
 
 ## Slideshow sources and status
 

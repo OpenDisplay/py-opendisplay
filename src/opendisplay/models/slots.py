@@ -68,20 +68,6 @@ class FlashSlotAvailability(IntEnum):
     READ_ONLY = 8
 
 
-class FlashStoreStatus(IntEnum):
-    """Reason reported by the backend diagnostic."""
-
-    NORMAL = 0
-    LEGACY_READ_ONLY = 1
-    MAP_ONLY_CHANGE = 2
-    IDENTITY_UNCERTAIN = 3
-    RECOVERY_BLOCKED = 4
-    RESET_INCOMPLETE = 5
-    UNAVAILABLE = 6
-    NAMED_UNSUPPORTED = 7
-    UNKNOWN_VERSION = 8
-
-
 @dataclass(frozen=True)
 class FlashSlotDetail:
     """Indexed metadata and availability snapshot, without scanning the stored image.
@@ -104,11 +90,3 @@ class FlashSlotDetail:
     fingerprint: int
     sensor_min_c: int | None
     sensor_max_c: int | None
-
-
-@dataclass(frozen=True)
-class FlashStoreDiagnostic:
-    """Evaluated backend status and its reason-specific argument."""
-
-    status: FlashStoreStatus
-    arg: int

@@ -17,7 +17,6 @@ from ..exceptions import (
     FrameLayoutError,
     ImageEncodingError,
     ProtocolError,
-    SlotStoreNotSupportedError,
 )
 from ..models.config import DisplayConfig, GlobalConfig
 from ..models.enums import ColorScheme
@@ -36,15 +35,13 @@ from ..models.panel_drive import (
 )
 from ..models.profile import find_drive_mode
 from ..models.slots import (
-    FlashInfo,
     FlashSlotAvailability,
     FlashSlotDetail,
     FlashSlotRole,
     FlashSlotState,
-    FlashStoreDiagnostic,
-    FlashStoreStatus,
     FlashTemperatureSource,
 )
+from ..models.stores import StoreBackend, StoreInfo
 from ..protocol.config_parser import iter_config_packets, parse_config_response
 from ..protocol.config_serializer import calculate_config_crc
 from .drive_write import mode_scheme
@@ -61,14 +58,6 @@ class NamedStoreResult:
 
     detail: FlashSlotDetail
     processed: Image.Image
-
-
-class NamedStoreUnavailableError(SlotStoreNotSupportedError):
-    """Discovery could not establish writable storage for multi-pass images."""
-
-    def __init__(self, message: str, diagnostic: FlashStoreDiagnostic | None = None) -> None:
-        self.diagnostic = diagnostic
-        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -100,16 +89,6 @@ class NamedStoreIdentity:
         )
 
 
-class NamedStoreUnconfirmedError(ProtocolError):
-    """END was sent and the device's verified completion is unknown."""
-
-    def __init__(self, expected: NamedStoreIdentity) -> None:
-        self.expected = expected
-        super().__init__(
-            f"Multi-pass image storage is unconfirmed at slot {expected.slot}. Rediscover with INFO and indexed detail."
-        )
-
-
 class NamedStoreVerificationError(ProtocolError):
     """The device confirmed commit, but the host could not verify the metadata."""
 
@@ -134,16 +113,19 @@ class NamedStorePlan:
         cls,
         config: GlobalConfig,
         ident: DeviceIdent,
-        info: FlashInfo,
+        info: StoreInfo,
         name: str,
         *,
         compress: bool,
         allow_experimental: bool,
     ) -> NamedStorePlan:
-        """Reject unsupported modes and sizes before rendering for the legacy store."""
+        """Reject unsupported modes and sizes before rendering for the selected store."""
         mode = find_drive_mode(config, name)
         plan = cls.from_mode(config, ident, mode, compress=compress, allow_experimental=allow_experimental)
-        cls._check_capacity(info, ident, plan.total // mode.passes, plan.total)
+        if info.backend == StoreBackend.RAW:
+            header = 256 if ident.fw_target == FirmwareTarget.NRF52840 else 32
+            if plan.total // mode.passes > info.stride_bytes - header:
+                raise ImageEncodingError("One pass exceeds the raw store slot payload size")
         return plan
 
     @classmethod
@@ -184,18 +166,8 @@ class NamedStorePlan:
             raise ImageEncodingError("Multi-pass image exceeds the wire size limit")
         return cls(mode, scheme, total, compress and display.supports_streaming_decompression)
 
-    @staticmethod
-    def _check_capacity(info: FlashInfo, ident: DeviceIdent, size: int, total: int) -> None:
-        if info.backend == 1:
-            if total + 40 > info.capacity:
-                raise ImageEncodingError("Multi-pass image exceeds the SD store capacity")
-        else:
-            header = 256 if ident.fw_target == FirmwareTarget.NRF52840 else 32
-            if size > info.slot_stride - header:
-                raise ImageEncodingError("One pass exceeds the raw store slot payload size")
-
     def warn_temperature(self, detail: FlashSlotDetail) -> None:
-        """Explain playback restrictions before arming without gating uploads on temperature."""
+        """Explain playback restrictions before writing without gating uploads on temperature."""
         mode = self.mode
         if mode.temp_policy and (mode.temp_min_c, mode.temp_max_c) != (0, 0):
             if detail.temperature_source != FlashTemperatureSource.FRESH:
@@ -221,7 +193,7 @@ def parse_named_store_config(raw_config: bytes) -> GlobalConfig:
 
 @dataclass(frozen=True)
 class NamedStorePayload:
-    """All inputs to START and DATA, rendered and checked before PRELOAD."""
+    """All inputs to START and DATA, rendered and checked before WRITE_START."""
 
     data: bytes
     digest: int
@@ -254,76 +226,6 @@ class NamedStorePayload:
         if not inflater.eof or inflater.unused_data or decoded != frames:
             raise ImageEncodingError("Multi-pass image compression did not encode exactly the rendered bytes")
         return cls(compressed, digest, processed)
-
-
-def check_replacement(details: list[FlashSlotDetail], info: FlashInfo, plan: NamedStorePlan, *, restart: bool) -> None:
-    """Validate the full chosen run, without allocating or authorizing an erase."""
-    head = details[0]
-    if info.backend == 1:
-        if restart:
-            if (
-                head.role == FlashSlotRole.UNGROUPED
-                and head.state == FlashSlotState.BAD
-                and head.availability == FlashSlotAvailability.SD_RESERVATION
-                and (head.mode, head.passes, head.scheme) == (plan.mode.mode_index, plan.mode.passes, plan.scheme)
-            ):
-                return
-            raise ProtocolError(f"Slot {head.index} has no matching unfinished SD reservation")
-        if head.role == FlashSlotRole.UNGROUPED and head.state == FlashSlotState.FREE:
-            return
-        raise ProtocolError(f"SD slot {head.index} is occupied; an explicit erase is required before replacement")
-    reusable = (FlashSlotState.FREE, FlashSlotState.WRITING)
-    if all(detail.role == FlashSlotRole.UNGROUPED and detail.state in reusable for detail in details):
-        return
-    if (
-        head.role == FlashSlotRole.HEAD
-        and head.passes == plan.mode.passes
-        and all(
-            item.role == FlashSlotRole.MEMBER
-            and (item.head, item.mode, item.passes, item.scheme, item.digest, item.fingerprint)
-            == (head.index, head.mode, head.passes, head.scheme, head.digest, head.fingerprint)
-            for item in details[1:]
-        )
-    ):
-        return
-    blockers = [
-        str(item.index) for item in details if item.role == FlashSlotRole.UNGROUPED and item.state == FlashSlotState.BAD
-    ]
-    if blockers:
-        raise ProtocolError(
-            f"Ungrouped BAD raw slots block reuse: {', '.join(blockers)}. "
-            "Confirm each current occupant before an explicit single-slot erase, then rediscover."
-        )
-    raise ProtocolError(f"The run at slot {head.index} overlaps occupied slots")
-
-
-def diagnostic_message(diagnostic: FlashStoreDiagnostic, config: GlobalConfig | None) -> str:
-    """Explain the firmware's diagnostic while leaving recovery to an explicit action."""
-    status, arg = diagnostic.status, diagnostic.arg
-    if status == FlashStoreStatus.MAP_ONLY_CHANGE:
-        old_map = tuple((arg >> shift) & 3 for shift in range(0, 8, 2))
-        current = _installed_map(config.displays[0], config) if config is not None and config.displays else None
-        return f"The store reports a possible saved map 0x{arg:02X} {old_map}; installed map {current or 'unavailable'}"
-    if status == FlashStoreStatus.RECOVERY_BLOCKED:
-        return {
-            1: "Correct the key or media access fault, then rediscover",
-            2: "Restore a valid matching config, then rediscover",
-            3: "Recovery evidence is corrupt or unresolved; preserve the store for inspection",
-            4: "Restore the original flash part, selected store and range",
-            5: "The raw layout is damaged or unresolved; preserve it and try a valid matching config",
-        }[arg]
-    if status == FlashStoreStatus.UNKNOWN_VERSION:
-        return f"The raw store has version 0x{arg:02X}; use compatible firmware to access it"
-    return {
-        FlashStoreStatus.NORMAL: "The store is mounted. Indexed detail could not confirm multi-pass image storage",
-        FlashStoreStatus.LEGACY_READ_ONLY: "The installed config has a read-only legacy store map",
-        FlashStoreStatus.IDENTITY_UNCERTAIN: "Store identity is incomplete or conflicting. Check the config and media",
-        FlashStoreStatus.RESET_INCOMPLETE: "Complete the previously authorized factory reset",
-        FlashStoreStatus.UNAVAILABLE: "No usable image store is available",
-        FlashStoreStatus.NAMED_UNSUPPORTED: (
-            "Multi-pass image storage is unavailable with this medium or firmware build"
-        ),
-    }[status]
 
 
 def _installed_map(display: DisplayConfig, config: GlobalConfig) -> tuple[int, ...] | None:

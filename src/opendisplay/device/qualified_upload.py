@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import zlib
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+from epaper_dithering import DitherMode
+
 from ..encoding import FIRMWARE_ZLIB_WINDOW_BITS, compress_image_data
-from ..exceptions import InvalidResponseError, OpenDisplayError, ProtocolError
-from ..models.enums import RefreshMode
+from ..exceptions import InvalidResponseError, OpenDisplayConnectionError, OpenDisplayError, ProtocolError
+from ..models.enums import FitMode, RefreshMode, Rotation
 from ..models.slots import FlashSlotAvailability, FlashSlotRole, FlashSlotState
 from ..models.stores import StoreBackend, StoreFlag, StoreGuard
 from ..protocol import (
@@ -21,15 +25,18 @@ from ..protocol import (
     build_direct_write_start_uncompressed,
 )
 from ..protocol.slots import (
-    build_named_store_start_command,
+    build_named_store_start_body,
     validate_named_store_end_response,
 )
-from ..protocol.stores import build_store_write_start_command, parse_store_write_start
+from ..protocol.stores import STORE_PAGE_MAX, build_store_write_start_command, parse_store_write_start
+from .imaging import prepare_multipass
 from .named_store import (
     NAMED_STORE_ACK_TIMEOUT,
     NAMED_STORE_COMMIT_TIMEOUT,
     NamedStoreIdentity,
+    NamedStorePayload,
     NamedStorePlan,
+    NamedStoreResult,
     NamedStoreVerificationError,
     parse_named_store_config,
 )
@@ -38,6 +45,8 @@ from .slots import raw_erase_timeout
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractAsyncContextManager
+
+    from PIL import Image
 
     from ..models.slots import FlashSlot, FlashSlotDetail
     from ..models.stores import StoreInfo, StoreRef
@@ -176,7 +185,7 @@ class QualifiedUploadCommands:
         if restart_fingerprint is not None and not 0 <= restart_fingerprint <= 0xFFFFFFFF:
             raise ValueError("Restart fingerprint must fit in four unsigned bytes")
         identity = NamedStoreIdentity(slot, mode, passes, scheme, zlib.crc32(frames))
-        start = build_named_store_start_command(
+        body = build_named_store_start_body(
             slot, mode, passes, identity.digest, uncompressed_size=len(frames) if compressed else None
         )
         async with self._owner():
@@ -185,31 +194,129 @@ class QualifiedUploadCommands:
             if len(frames) != plan.total:
                 raise ValueError(f"Multi-pass image has {len(frames)} bytes, expected {plan.total}")
             payload = await _compress(frames) if compressed else frames
-            guard = await self._named_guard(info, ref, identity, restart_fingerprint)
-            frame, _ = await self._frame_budget()
-            await self._send_qualified(
-                ref,
-                slot,
-                guard,
-                0,
-                restart_fingerprint or 0,
-                start,
-                payload,
-                frame,
-                progress_callback,
-                start_timeout=raw_erase_timeout(passes * info.stride_bytes, info.erase_bytes),
+            return await self._commit_named(info, ref, identity, body, payload, restart_fingerprint, progress_callback)
+
+    async def store_drive_image(
+        self,
+        ref: StoreRef,
+        slot: int | None,
+        image: Image.Image,
+        *,
+        mode: str,
+        allow_experimental: bool = False,
+        restart_fingerprint: int | None = None,
+        compress: bool = True,
+        dither_mode: DitherMode = DitherMode.BURKES,
+        serpentine: bool = True,
+        exposure: float = 1.0,
+        saturation: float = 1.0,
+        fit: FitMode = FitMode.CONTAIN,
+        rotate: Rotation = Rotation.ROTATE_0,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> NamedStoreResult:
+        """Render and store a multi-pass image. None selects the first reusable run on this store."""
+        if restart_fingerprint is not None and (slot is None or not 0 <= restart_fingerprint <= 0xFFFFFFFF):
+            raise ValueError("Restart requires an explicit slot and a four-byte fingerprint")
+        async with self._owner():
+            info = await self._require_info(ref, StoreFlag.WRITE_NAMED)
+            ident = self._device._ident  # pylint: disable=protected-access
+            if ident is None:
+                raise ProtocolError("Named writes require a current device identity")
+            raw = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
+            config = parse_named_store_config(raw)
+            plan = NamedStorePlan.from_config(
+                config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
             )
-            try:
-                detail = await self._read_slot_detail(ref, slot)
-            except OpenDisplayError as err:
-                raise NamedStoreVerificationError(
-                    "is inconclusive because indexed detail is unavailable", identity
-                ) from err
-            if not identity.matches(detail):
-                raise NamedStoreVerificationError(
-                    "failed because the indexed metadata differs", identity, detail=detail
-                )
-            return detail
+            render = partial(
+                prepare_multipass,
+                dither_mode=dither_mode,
+                serpentine=serpentine,
+                exposure=exposure,
+                saturation=saturation,
+                fit=fit,
+                rotate=rotate,
+            )
+            channel = self._channel
+            payload = await asyncio.to_thread(NamedStorePayload.render, render, image, config, plan)
+            if channel is not self._channel:
+                raise OpenDisplayConnectionError("The qualified store connection changed during rendering")
+            if raw != await self._device._read_config_bytes(retry=False):  # pylint: disable=protected-access
+                raise ProtocolError("Installed config changed during rendering. Inspect the store again")
+            if slot is None:
+                slot = await self._first_run(info, ref, plan.mode.passes)
+            identity = NamedStoreIdentity(slot, plan.mode.mode_index, plan.mode.passes, plan.scheme, payload.digest)
+            body = build_named_store_start_body(
+                slot,
+                identity.mode,
+                identity.passes,
+                identity.digest,
+                uncompressed_size=plan.total if plan.compress else None,
+            )
+            detail = await self._commit_named(
+                info, ref, identity, body, payload.data, restart_fingerprint, progress_callback, render_plan=plan
+            )
+            return NamedStoreResult(detail, payload.processed)
+
+    async def _first_run(self, info: StoreInfo, ref: StoreRef, passes: int) -> int:
+        if not info.supports(StoreFlag.SLOT_LIST):
+            raise ProtocolError("Automatic slot selection requires SLOT_LIST")
+        count = passes if info.backend == StoreBackend.RAW else 1
+        start = run = 0
+        while start < info.slot_count:
+            page = await self._read_slot_list(info, ref, start, STORE_PAGE_MAX)
+            for record in page:
+                run = run + 1 if _reusable(info, record.state) else 0
+                if run == count:
+                    return record.index + 1 - count
+            start += len(page)
+        raise ProtocolError(f"No reusable run of {count} slots on store {ref.id}")
+
+    async def _commit_named(
+        self,
+        info: StoreInfo,
+        ref: StoreRef,
+        identity: NamedStoreIdentity,
+        body: bytes,
+        payload: bytes,
+        restart_fingerprint: int | None,
+        progress_callback: Callable[[int, int], None] | None,
+        *,
+        render_plan: NamedStorePlan | None = None,
+    ) -> FlashSlotDetail:
+        guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
+        frame, _ = await self._frame_budget()
+        start_timeout = raw_erase_timeout(identity.passes * info.stride_bytes, info.erase_bytes)
+        chunk = self._channel.direct_chunk_size(frame)
+        if render_plan is not None and chunk > 0:
+            # Allow one second per DATA chunk plus START, a DATA stall, END, commit and verification.
+            self._channel.require_session_budget(
+                start_timeout
+                + math.ceil(len(payload) / chunk)
+                + 2 * NAMED_STORE_ACK_TIMEOUT
+                + NAMED_STORE_COMMIT_TIMEOUT
+                + self._device.TIMEOUT_ACK
+            )
+        await self._send_qualified(
+            ref,
+            identity.slot,
+            guard,
+            0,
+            restart_fingerprint or 0,
+            CommandCode.DRIVE_WRITE_START.to_bytes(2, "big") + body,
+            payload,
+            frame,
+            progress_callback,
+            start_timeout=start_timeout,
+        )
+        try:
+            detail = await self._read_slot_detail(ref, identity.slot)
+        except OpenDisplayError as err:
+            raise NamedStoreVerificationError(
+                "is inconclusive because indexed detail is unavailable", identity
+            ) from err
+        if not identity.matches(detail):
+            raise NamedStoreVerificationError("failed because the indexed metadata differs", identity, detail=detail)
+        return detail
 
     async def _named_plan(
         self, identity: NamedStoreIdentity, *, compressed: bool, allow_experimental: bool
@@ -239,13 +346,20 @@ class QualifiedUploadCommands:
         return plan
 
     async def _named_guard(
-        self, info: StoreInfo, ref: StoreRef, identity: NamedStoreIdentity, restart_fingerprint: int | None
+        self,
+        info: StoreInfo,
+        ref: StoreRef,
+        identity: NamedStoreIdentity,
+        restart_fingerprint: int | None,
+        render_plan: NamedStorePlan | None,
     ) -> StoreGuard:
         count = identity.passes if info.backend == StoreBackend.RAW else 1
         _require_slot(info, identity.slot + count - 1)
         if not info.supports(StoreFlag.SLOT_DETAIL):
             raise ProtocolError("Named writes require indexed slot detail")
         head = await self._read_slot_detail(ref, identity.slot)
+        if render_plan is not None:
+            render_plan.warn_temperature(head)
         if head.availability == FlashSlotAvailability.READ_ONLY:
             raise ProtocolError(f"Named writes are unavailable at slot {identity.slot}")
         if restart_fingerprint is not None:

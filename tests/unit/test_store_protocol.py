@@ -1,4 +1,4 @@
-"""Replay opendisplay-protocol's STORE vectors from commit 7db730c offline."""
+"""Replay opendisplay-protocol's STORE vectors from commit c48ffd3 offline."""
 
 from __future__ import annotations
 
@@ -22,13 +22,7 @@ def _exchange(name):
     exchange = EXCHANGES[name]
     command = StoreCommand(exchange["subcommand"])
     fields = tuple(exchange["request_fields"])
-    if command not in (
-        StoreCommand.LIST,
-        StoreCommand.INFO,
-        StoreCommand.RESET_REPORT,
-        StoreCommand.RESET_RETRY,
-        StoreCommand.RETIRE,
-    ):
+    if command not in (StoreCommand.LIST, StoreCommand.INFO):
         store_id, opaque_binding, *body = fields
         fields = (StoreRef(store_id, bytes.fromhex(opaque_binding)), *body)
     if command is StoreCommand.INITIALIZE:
@@ -58,7 +52,8 @@ def _exchange(name):
 def test_store_exchange(name) -> None:
     command, builder, fields, parser, echoed = _exchange(name)
     vector = EXCHANGES[name]
-    assert builder(*fields) == bytes.fromhex(vector["request"])
+    options = {"scrub": bool(vector["request_fields"][-1])} if command is StoreCommand.INITIALIZE else {}
+    assert builder(*fields, **options) == bytes.fromhex(vector["request"])
     result = parser(bytes.fromhex(vector["reply"]), *echoed)
     if name.startswith("write_"):
         assert result == bytes.fromhex(vector["reply_fields"][-1])
@@ -74,6 +69,9 @@ def test_store_exchange(name) -> None:
 )
 def test_classified_store_replies(name, reply, classification) -> None:
     _, _, _, parser, echoed = _exchange(name)
+    if classification == "ack":
+        assert parser(bytes.fromhex(reply), *echoed) == parser(bytes.fromhex(EXCHANGES[name]["reply"]), *echoed)
+        return
     if classification.startswith("invalid"):
         expected = InvalidResponseError
     elif classification == "unsupported":
@@ -138,8 +136,6 @@ def test_store_request_builders_reject_out_of_range_page_limits(name: str) -> No
         stores.build_store_list_command(start, limit)
     with pytest.raises(ValueError, match="page limit"):
         stores.build_store_slot_list_command(StoreRef(7, bytes.fromhex("11 22 33 44 55 66 77 88")), start, limit)
-    with pytest.raises(ValueError, match="page limit"):
-        stores.build_store_reset_report_command(start, limit)
 
 
 @pytest.mark.parametrize("name", ["short_binding", "zero_binding", "reserved_store"])
@@ -175,14 +171,6 @@ def test_store_write_start_builder_rejects_disallowed_forms(name: str) -> None:
         stores.build_store_write_start_command(
             StoreRef(store_id, binding), slot, guard, old_digest, old_fingerprint, start_command, request[24:]
         )
-
-
-@pytest.mark.parametrize(
-    "reply", VECTORS["recovery_confirmation_refusals"].values(), ids=VECTORS["recovery_confirmation_refusals"]
-)
-def test_recovery_confirmation_refusals(reply: str) -> None:
-    command = StoreCommand(bytes.fromhex(reply)[3])
-    _assert_store_refusal(command.name.lower(), reply)
 
 
 def test_incompatible_store_info_allows_initialization_without_current_adoption() -> None:
@@ -246,8 +234,6 @@ def test_store_info_keeps_unknown_backend_without_authorizing_operations() -> No
         ("absent_info", 10, 1, "absent store advertised binding or geometry"),
         ("slot_list", 4, 0xFF, "wrong reference, start or length"),
         ("slot_list_end", 12, 237, "wrong reference, start or length"),
-        ("reset_report", 12, 3, "wrong report cursor"),
-        ("reset_report", 15, 0xFF, "reserved store ID"),
     ],
 )
 def test_store_reply_rejects_invalid_fields(name: str, offset: int, value: int, reason: str) -> None:
@@ -258,8 +244,8 @@ def test_store_reply_rejects_invalid_fields(name: str, offset: int, value: int, 
         parser(bytes(reply), *echoed)
 
 
-@pytest.mark.parametrize("name", ["inventory_page", "reset_report"])
-def test_store_page_rejects_short_header(name: str) -> None:
+def test_store_page_rejects_short_header() -> None:
+    name = "inventory_page"
     _, _, _, parser, echoed = _exchange(name)
     with pytest.raises(InvalidResponseError, match="short page"):
         parser(bytes.fromhex(EXCHANGES[name]["reply"])[:6], *echoed)
@@ -276,7 +262,7 @@ def test_store_slot_list_rejects_empty_page_before_end() -> None:
 def test_store_initialize_sends_the_expected_state_byte(state: StoreState) -> None:
     _, builder, (ref, _), _, _ = _exchange("initialize")
     request = bytes.fromhex(EXCHANGES["initialize"]["request"])
-    assert builder(ref, state) == request[:-1] + bytes([state])
+    assert builder(ref, state) == request[:-2] + bytes([state, 0])
 
 
 @pytest.mark.parametrize("state", [StoreState.AVAILABLE, StoreState.READ_ONLY, StoreState.ABSENT])
@@ -317,20 +303,44 @@ def test_store_write_rejects_invalid_nested_ack(name: str, suffix: bytes, reason
         parser(reply, *echoed)
 
 
-def test_store_reset_report_builder_rejects_terminal_cursor_as_start() -> None:
-    with pytest.raises(ValueError, match="Reset report start"):
-        stores.build_store_reset_report_command(0xFFFF, 1)
+@pytest.mark.parametrize("bad", [1, 2, "false", None])
+def test_scrub_requires_an_explicit_boolean(bad) -> None:
+    _, builder, (ref, state), _, _ = _exchange("initialize")
+    with pytest.raises(ValueError, match="boolean"):
+        builder(ref, state, scrub=bad)
 
 
-@pytest.mark.parametrize(
-    ("epoch", "entry", "reason"),
-    [
-        (0, 0, "Reset report epoch"),
-        (1, 0xFFFF, "Reset report entry"),
-    ],
-)
-def test_store_recovery_request_builders_reject_invalid_report_references(epoch: int, entry: int, reason: str) -> None:
-    with pytest.raises(ValueError, match=reason):
-        stores.build_store_reset_retry_command(epoch, entry)
-    with pytest.raises(ValueError, match=reason):
-        stores.build_store_retire_command(epoch, entry)
+@pytest.mark.parametrize("name", ["available_info", "adopted_read_only_info", "unadopted_info"])
+def test_compatible_layout_cannot_offer_initialize(name) -> None:
+    data = bytearray.fromhex(EXCHANGES[name]["reply"])
+    data[7] |= StoreFlag.INITIALIZE
+    with pytest.raises(InvalidResponseError, match="initialization"):
+        stores.parse_store_info(bytes(data), 7)
+
+
+def test_adopted_store_cannot_offer_adoption() -> None:
+    data = bytearray.fromhex(EXCHANGES["adopted_read_only_info"]["reply"])
+    data[7] |= StoreFlag.ADOPT
+    with pytest.raises(InvalidResponseError, match="adoption"):
+        stores.parse_store_info(bytes(data), 7)
+
+
+def test_reserved_values_grant_no_operations() -> None:
+    for sub in (0x0C, 0x0D, 0x0E):
+        with pytest.raises(ValueError):
+            StoreCommand(sub)
+    reply = bytearray.fromhex(EXCHANGES["blank_info"]["reply"])
+    reply[6:8] = bytes([6, StoreFlag.LEGACY])
+    info = stores.parse_store_info(bytes(reply), 7)
+    assert info.state == 6 and not isinstance(info.state, StoreState)
+    assert not info.supports(StoreFlag.LEGACY)
+    with pytest.raises(stores.StoreRefusedError) as refused:
+        stores.parse_store_list(bytes.fromhex("ff 58 0b 01"), 0, 1)
+    assert type(refused.value.code) is int and refused.value.code == 11
+
+
+def test_sd_cannot_offer_initialization_even_with_raw_geometry() -> None:
+    data = bytearray.fromhex(EXCHANGES["blank_info"]["reply"])
+    data[4] = stores.StoreBackend.SD
+    with pytest.raises(InvalidResponseError, match="SD store"):
+        stores.parse_store_info(bytes(data), 7)
