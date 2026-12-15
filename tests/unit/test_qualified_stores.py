@@ -154,17 +154,18 @@ async def test_adopt_requires_consent_and_returns_new_binding(fake_transport, mo
     ]
 
 
+@pytest.mark.parametrize(("ident", "bench"), [(_IDENT, False), (_H("00 46 0A 03 00"), True)])
 @pytest.mark.parametrize("consent", [False, True])
 @pytest.mark.parametrize(("scrub", "timeout"), [(False, 839.2), (True, 855.2)])
 async def test_initialize_requires_consent_and_sends_one_request(
-    fake_transport, monkeypatch, consent, scrub, timeout
+    fake_transport, monkeypatch, consent, scrub, timeout, ident, bench
 ) -> None:
     info = _reply("blank_info")
     info = info[:18] + (8 * 1024**2).to_bytes(4, "little") + info[22:]
-    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, info, info, _reply("initialize"))])
+    fake = fake_transport([ident, *_sealed(_INVENTORY, info, info, _reply("initialize"))])
     async with _device(_ble(monkeypatch, fake)) as dev:
         _owner_session(dev)
-        await dev.stores.discover()
+        await dev.stores.discover(bench_minor_10=bench)
         ref = (await dev.stores.info(7)).ref
         assert ref is not None
         prepared = await dev.stores.prepare_initialize(ref, scrub=scrub)
@@ -174,6 +175,7 @@ async def test_initialize_requires_consent_and_sends_one_request(
             initialized = await dev.stores.confirm_initialize(prepared, confirmed=True)
             assert initialized == _INITIALIZED_REF
             request = _request("initialize")[:-1] + bytes([scrub])
+            assert len(request[3:]) == 11
             assert _owner_commands(fake)[-2:] == [_request("blank_info"), request]
             assert fake.timeouts[-1] == pytest.approx(timeout)
             after = list(fake.written)

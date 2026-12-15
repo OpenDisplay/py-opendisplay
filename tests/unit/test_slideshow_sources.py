@@ -191,6 +191,43 @@ async def test_info_requires_ident_minor_and_independent_list_capability(fake_tr
     assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST, *([_INFO_REQUEST] if with_slideshow else [])]
 
 
+@pytest.mark.parametrize("minor", [9, 11, 12, 13])
+async def test_bench_only_probes_minor_10_below_store_threshold(fake_transport, minor) -> None:
+    fake = fake_transport([bytes([0, 0x46, minor, 1, 0])])
+    async with _device(fake) as dev:
+        assert await dev.stores.discover(bench_minor_10=True) is None
+    assert fake.written == [_IDENT_REQUEST]
+
+
+async def test_bench_is_local_to_one_discovery(fake_transport) -> None:
+    ident = _H("00 46 0a 01 00")
+    fake = fake_transport([ident, _DIRECTORY, ident])
+    other = fake_transport([ident])
+    async with _device(fake) as dev, _device(other) as stock:
+        directory = await dev.stores.discover(bench_minor_10=True)
+        assert directory is not None and directory.capabilities == StoreCapability.SLIDESHOW
+        assert await stock.stores.discover() is None
+        with pytest.raises(Sec2RequiredError):
+            await dev.stores.configure_slideshow(_ORDERED)
+        assert await dev.stores.discover() is None
+        with pytest.raises(StoreDiscoveryRequiredError):
+            await dev.stores.slideshow_info()
+    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST, _IDENT_REQUEST]
+    assert other.written == [_IDENT_REQUEST]
+
+
+@pytest.mark.parametrize("minor", [10, 14, 15])
+async def test_bench_preserves_slideshow_gates(fake_transport, minor) -> None:
+    reply = _DIRECTORY if minor == 14 else _H(_PEERS[0]["reply"])
+    fake = fake_transport([bytes([0, 0x46, minor, 1, 0]), reply])
+    async with _device(fake) as dev:
+        directory = await dev.stores.discover(bench_minor_10=True)
+        assert directory is not None and not directory.capabilities
+        with pytest.raises(StoreNotSupportedError):
+            await dev.stores.slideshow_info()
+    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST]
+
+
 async def test_info_without_discovery_never_sends_a_command(fake_transport) -> None:
     fake = fake_transport()
     async with _device(fake) as dev:
@@ -277,16 +314,19 @@ async def test_config_without_discovery_never_sends_a_command(fake_transport, mo
     assert not fake.written
 
 
-async def test_config_keeps_owner_order_including_configured_absent_store(fake_transport, monkeypatch) -> None:
+@pytest.mark.parametrize(("ident", "bench"), [(_IDENT, False), (_H("00 46 0a 01 00"), True)])
+async def test_config_keeps_owner_order_including_configured_absent_store(
+    fake_transport, monkeypatch, ident, bench
+) -> None:
     exchanges = _SELECTION[0]["exchanges"]
     ordered_info = _H(_VECTORS["info_replies"][1]["reply"])
     absent = _H(EXCHANGES["absent_info"]["reply"])
     absent_at_9 = absent[:3] + b"\x09" + absent[4:]
     fake = fake_transport(
         [
-            _IDENT,
+            ident,
             *_sealed(_DIRECTORY, absent_at_9, _H(exchanges[0]["reply"]), ordered_info),
-            _IDENT,
+            ident,
             *_sealed(
                 _DIRECTORY,
                 ordered_info,
@@ -297,7 +337,7 @@ async def test_config_keeps_owner_order_including_configured_absent_store(fake_t
     dev = _device(_ble(monkeypatch, fake))
     async with dev:
         _owner_session(dev)
-        await dev.stores.discover()
+        await dev.stores.discover(bench_minor_10=bench)
         assert (await dev.stores.info(9)).state is StoreState.ABSENT
         assert await dev.stores.configure_slideshow(_ORDERED) == _ORDERED
         pending = await dev.stores.slideshow_info()
@@ -313,7 +353,7 @@ async def test_config_keeps_owner_order_including_configured_absent_store(fake_t
         assert _owner_commands(fake) == requests
     async with dev:
         _owner_session(dev)
-        await dev.stores.discover()
+        await dev.stores.discover(bench_minor_10=bench)
         assert (await dev.stores.slideshow_info()).preference == _ORDERED
         for exchange in exchanges[1:]:
             request = _H(exchange["request"])
