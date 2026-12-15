@@ -215,15 +215,19 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             raise StoreDiscoveryRequiredError("Discover qualified stores on the current connection and session first")
         return self._directory
 
-    async def discover(self) -> StoreDirectory | None:
-        """Read IDENT and enumerate configured IDs. Return None for devices without support."""
+    async def discover(self, *, bench_minor_10: bool = False) -> StoreDirectory | None:
+        """Read IDENT and enumerate configured IDs. Return None for devices without support.
+
+        Set bench_minor_10=True only for a known compatible test build on this discovery.
+        """
         async with self._operation():
             self._invalidate()
             try:
                 ident = await self._device.read_ident()
             except IdentNotSupportedError:
                 return None
-            if ident.proto_minor < STORE_MIN_PROTO_MINOR:
+            bench = bench_minor_10 is True and ident.proto_minor == 10
+            if not bench and ident.proto_minor < STORE_MIN_PROTO_MINOR:
                 return None
 
             start = 0
@@ -246,7 +250,9 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 capabilities = page.capabilities
                 ids.extend(page.ids)
                 if page.next_start == STORE_LIST_END:
-                    if ident.proto_minor < SLIDESHOW_MIN_PROTO_MINOR:
+                    if bench:
+                        capabilities &= StoreCapability.SLIDESHOW
+                    elif ident.proto_minor < SLIDESHOW_MIN_PROTO_MINOR:
                         capabilities = StoreCapability(int(capabilities) & ~int(_SECTION_14_CAPABILITIES))
                     self._directory = StoreDirectory(capabilities, tuple(ids))
                     return self._directory
