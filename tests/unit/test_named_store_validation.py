@@ -7,25 +7,17 @@ import pytest
 from PIL import Image
 from test_drive_write import ALPHA
 from test_panel_drive import _mode_body
+from test_store_protocol import EXCHANGES
 
 from opendisplay import (
     ColorScheme,
-    FlashInfo,
-    FlashSlotAvailability,
-    FlashSlotRole,
-    FlashSlotState,
-    FlashStoreDiagnostic,
-    FlashStoreStatus,
     FlashTemperatureSource,
     ImageEncodingError,
-    ProtocolError,
 )
 from opendisplay.device import named_store
 from opendisplay.device.named_store import (
     NamedStorePayload,
     NamedStorePlan,
-    check_replacement,
-    diagnostic_message,
     replay_config_evidence,
     store_identity_changes,
 )
@@ -41,14 +33,13 @@ from opendisplay.models.panel_drive import (
     DriveModeFlags,
     LengthPrefixedPacket,
 )
-from opendisplay.protocol.slots import parse_flash_slot_detail
+from opendisplay.protocol.slots import parse_slot_detail_body
+from opendisplay.protocol.stores import parse_store_info
 
-_RAW = FlashInfo(True, 5, 4096, 24576, None)
-_SD = replace(_RAW, backend=1)
+_RAW = parse_store_info(bytes.fromhex(EXCHANGES["available_info"]["reply"]), 7)
 _IDENT = DeviceIdent(13, FirmwareTarget.ESP32, ())
 _CONFIG = replace(ALPHA, displays=[replace(ALPHA.displays[0], pixel_width=8, pixel_height=2, transmission_modes=1)])
-_FREE = parse_flash_slot_detail(bytes.fromhex("00 4E 02 FF 00 02 00 00 00 01 00 00 00 00 00 00 00 00 7F 7F"), 2)
-_HEAD = parse_flash_slot_detail(bytes.fromhex("00 4E 02 FC 01 02 01 03 0A 00 0C DA 8D 35 FC D9 02 9A 14 1D"), 2)
+_FREE = parse_slot_detail_body(bytes.fromhex("FF 00 02 00 00 00 01 00 00 00 00 00 00 00 00 7F 7F"), 2)
 
 
 def _with_mode(body):
@@ -112,18 +103,14 @@ def test_named_plan_rejects_total_beyond_wire_width():
 @pytest.mark.parametrize(
     ("info", "ident", "message"),
     [
-        (replace(_SD, capacity=51), _IDENT, "exceeds the SD store capacity"),
-        (replace(_RAW, slot_stride=35), _IDENT, "exceeds the raw store slot payload"),
-        (replace(_RAW, slot_stride=259), replace(_IDENT, fw_target=FirmwareTarget.NRF52840), "exceeds the raw store"),
+        (replace(_RAW, stride_bytes=35), _IDENT, "exceeds the raw store slot payload"),
+        (replace(_RAW, stride_bytes=259), replace(_IDENT, fw_target=FirmwareTarget.NRF52840), "exceeds the raw store"),
     ],
 )
 def test_named_plan_applies_backend_header_allowance(info, ident, message):
     with pytest.raises(ImageEncodingError, match=message):
         _plan(ident=ident, info=info)
-    if info.backend == 1:
-        assert _plan(ident=ident, info=replace(info, capacity=52)).total == 12
-    else:
-        assert _plan(ident=ident, info=replace(info, slot_stride=info.slot_stride + 1)).total == 12
+    assert _plan(ident=ident, info=replace(info, stride_bytes=info.stride_bytes + 1)).total == 12
 
 
 def test_restrictive_replay_warns_on_stale_temperature_without_blocking(caplog):
@@ -166,57 +153,9 @@ def test_named_payload_rejects_stream_errors_after_a_valid_header(monkeypatch, d
         NamedStorePayload.render(partial(_render_bytes, frames), Image.new("RGB", (8, 2)), _CONFIG, plan)
 
 
-def test_sd_restart_needs_a_matching_reservation_and_normal_arm_needs_free_space():
-    plan = _plan(info=_SD)
-    reservation = replace(
-        _FREE,
-        state=FlashSlotState.BAD,
-        availability=FlashSlotAvailability.SD_RESERVATION,
-        mode=plan.mode.mode_index,
-        passes=plan.mode.passes,
-        scheme=plan.scheme,
-    )
-    with pytest.raises(ProtocolError, match="no matching unfinished SD reservation"):
-        check_replacement([replace(reservation, scheme=ColorScheme.MONO)], _SD, plan, restart=True)
-    with pytest.raises(ProtocolError, match="an explicit erase is required"):
-        check_replacement([reservation], _SD, plan, restart=False)
-
-
-def test_raw_group_with_conflicting_member_identity_is_occupied():
-    plan = _plan()
-    member = replace(_HEAD, index=3, state=FlashSlotState.MEMBER, role=FlashSlotRole.MEMBER)
-    other_group = replace(member, index=4, fingerprint=member.fingerprint ^ 1)
-    with pytest.raises(ProtocolError, match="run at slot 2 overlaps occupied slots"):
-        check_replacement([_HEAD, member, other_group], _RAW, plan, restart=False)
-
-
-@pytest.mark.parametrize(
-    ("status", "arg", "message"),
-    [
-        (FlashStoreStatus.RECOVERY_BLOCKED, 1, "Correct the key or media access fault"),
-        (FlashStoreStatus.RECOVERY_BLOCKED, 2, "Restore a valid matching config"),
-        (FlashStoreStatus.RECOVERY_BLOCKED, 3, "preserve the store for inspection"),
-        (FlashStoreStatus.RECOVERY_BLOCKED, 4, "Restore the original flash part"),
-        (FlashStoreStatus.RECOVERY_BLOCKED, 5, "preserve it and try a valid matching config"),
-        (FlashStoreStatus.UNKNOWN_VERSION, 0x7E, "version 0x7E; use compatible firmware"),
-        (FlashStoreStatus.NORMAL, 0, "Indexed detail could not confirm multi-pass image storage"),
-        (
-            FlashStoreStatus.NAMED_UNSUPPORTED,
-            0,
-            "Multi-pass image storage is unavailable with this medium or firmware build",
-        ),
-    ],
-)
-def test_unmounted_backend_diagnostic_preserves_evidence(status, arg, message):
-    assert message in diagnostic_message(FlashStoreDiagnostic(status, arg), None)
-
-
 def test_config_identity_treats_non_map_schemes_and_missing_display_conservatively():
     mono = replace(_CONFIG, displays=[replace(_CONFIG.displays[0], color_scheme=ColorScheme.MONO)])
     gray = replace(_CONFIG, displays=[replace(_CONFIG.displays[0], color_scheme=ColorScheme.GRAYSCALE_4)])
-    suggestion = FlashStoreDiagnostic(FlashStoreStatus.MAP_ONLY_CHANGE, 0xE4)
-    assert "installed map unavailable" in diagnostic_message(suggestion, mono)
-    assert "installed map (" in diagnostic_message(suggestion, gray)
     assert not store_identity_changes(mono, replace(mono, displays=[replace(mono.displays[0], rotation=2)]))
     assert store_identity_changes(mono, gray)
     assert store_identity_changes(mono, replace(mono, displays=[]))

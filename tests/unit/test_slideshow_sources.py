@@ -419,7 +419,7 @@ async def test_qualified_action_writes_before_bindings_without_slideshow_capabil
     entry = _display_action(254, 239)
     expected = _config(_CONFIG_PACKETS + _H(_VECTORS["actions"][3]["tlv"]) + _STORE_BINDINGS)
     info = _ACTION_INFO + bytes(8)
-    fake = fake_transport([_IDENT, actions_only, info, _read_reply(raw), _H("ff 47"), _H("00 41"), info])
+    fake = fake_transport([_IDENT, actions_only, info, _read_reply(raw), _H("00 41"), info])
     async with _device(fake) as dev:
         await dev.stores.discover()
         await dev.write_action_table((entry,))
@@ -428,7 +428,6 @@ async def test_qualified_action_writes_before_bindings_without_slideshow_capabil
         _LIST_REQUEST,
         _ACTION_INFO,
         _READ_CONFIG,
-        _H("00 47"),
         _H("00 41") + expected,
         _ACTION_INFO,
     ]

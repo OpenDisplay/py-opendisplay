@@ -4,7 +4,7 @@ from .api import ConfigView, Device, DisplayView, connect
 from .facade import OpenDisplayDevice
 from .imaging import DriveModeImage, prepare_drive_mode, prepare_image, preview_image
 from .security import SecurityView
-from .stores import QualifiedStoreView, StoreDirectory, StoreInitialization, StoreResetReport
+from .stores import QualifiedStoreView, StoreDirectory, StoreInitialization
 
 __all__ = [
     "ConfigView",
@@ -15,7 +15,6 @@ __all__ = [
     "QualifiedStoreView",
     "StoreDirectory",
     "StoreInitialization",
-    "StoreResetReport",
     "SecurityView",
     "connect",
     "prepare_drive_mode",

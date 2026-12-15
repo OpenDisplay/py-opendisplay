@@ -24,9 +24,6 @@ class StoreCommand(IntEnum):
     DISPLAY = 0x09
     ERASE = 0x0A
     ERASE_ALL = 0x0B
-    RESET_REPORT = 0x0C
-    RESET_RETRY = 0x0D
-    RETIRE = 0x0E
     SLIDESHOW_INFO = 0x0F
     SLIDESHOW_CONFIG = 0x10
 
@@ -34,9 +31,6 @@ class StoreCommand(IntEnum):
 class StoreCapability(IntFlag):
     """Device-wide capabilities published by STORE LIST."""
 
-    RESET_REPORT = 0x0001
-    RESET_RETRY = 0x0002
-    RETIRE = 0x0004
     SLIDESHOW = 0x0008
     BINDINGS = 0x0010
     ACTION = 0x0020
@@ -114,7 +108,6 @@ class StoreState(IntEnum):
     INCOMPATIBLE = 0x03
     AVAILABLE = 0x04
     READ_ONLY = 0x05
-    QUARANTINED = 0x06
     UNKNOWN = 0x07
 
 
@@ -124,26 +117,6 @@ class StoreGuard(IntEnum):
     EMPTY = 0x00
     EXACT = 0x01
     RESTART = 0x02
-
-
-class StoreResetFlag(IntFlag):
-    """State of the durable factory-reset report."""
-
-    INCOMPLETE = 0x01
-    IN_PROGRESS = 0x02
-
-
-class StoreResetOutcome(IntEnum):
-    """Durably recorded factory-reset outcome for one inventoried medium."""
-
-    VERIFIED = 0x00
-    PENDING = 0x01
-    ABSENT = 0x02
-    UNPROVEN = 0x03
-    IO = 0x04
-    METADATA = 0x05
-    RETIRED_UNSANITIZED = 0x06
-    VERIFIED_AFTER_INCOMPLETE = 0x07
 
 
 @dataclass(frozen=True)
@@ -232,23 +205,3 @@ class StoreListPage:
     capabilities: StoreCapability
     next_start: int
     ids: tuple[int, ...]
-
-
-@dataclass(frozen=True)
-class StoreResetRecord:
-    """One durable report entry and its zero-based index in that report."""
-
-    index: int
-    id: int
-    backend: StoreBackend | int
-    outcome: StoreResetOutcome | int
-
-
-@dataclass(frozen=True)
-class StoreResetReportPage:
-    """One report page and its continuation cursor (0xFFFF at end)."""
-
-    epoch: int
-    flags: StoreResetFlag
-    next_start: int
-    records: tuple[StoreResetRecord, ...]

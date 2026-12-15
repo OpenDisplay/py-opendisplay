@@ -6,8 +6,6 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable
-from contextlib import suppress
-from functools import partial
 from typing import TYPE_CHECKING
 
 from epaper_dithering import DbsParams, DitherMode
@@ -15,33 +13,16 @@ from PIL import Image
 
 from .. import redraw
 from ..exceptions import (
-    AuthenticationError,
-    ClaimModeError,
-    FlashNamedPreloadError,
-    FrameTooLongError,
     InvalidResponseError,
-    NamedStoreCommitError,
-    NamedStoreStartError,
-    OpenDisplayConnectionError,
     OpenDisplayError,
     OpenDisplayTimeoutError,
     ProtocolError,
     SlotStoreNotSupportedError,
 )
-from ..models.config import GlobalConfig
 from ..models.enums import FitMode, RefreshMode, Rotation
 from ..models.ident import DeviceIdent
-from ..models.slots import (
-    FlashInfo,
-    FlashSlot,
-    FlashSlotAvailability,
-    FlashSlotDetail,
-    FlashSlotRole,
-    FlashSlotState,
-    FlashStoreDiagnostic,
-    FlashStoreStatus,
-)
-from ..protocol.commands import CommandCode, build_direct_write_end_command
+from ..models.slots import FlashInfo, FlashSlot
+from ..protocol.commands import CommandCode
 from ..protocol.config_parser import parse_config_response
 from ..protocol.slots import (
     FLASH_ERASE_ALL,
@@ -54,41 +35,16 @@ from ..protocol.slots import (
     build_flash_erase_command,
     build_flash_info_command,
     build_flash_list_command,
-    build_flash_named_preload_command,
     build_flash_preload_command,
-    build_flash_slot_detail_command,
-    build_named_store_start_command,
     parse_flash_info,
     parse_flash_list,
-    parse_flash_slot_detail,
-    parse_flash_store_diagnostic,
-    validate_flash_named_preload_response,
     validate_flash_slot_response,
-    validate_named_store_completion,
-    validate_named_store_end_response,
-    validate_named_store_start_response,
     validate_slot_index,
 )
-from ..sec2.errors import Sec2Error
 from ..transport import BLEConnection
 from .channel import SecureChannel
-from .imaging import _ImagePreparation, prepare_multipass
-from .named_store import (
-    NAMED_STORE_ACK_TIMEOUT,
-    NAMED_STORE_COMMIT_TIMEOUT,
-    NamedStoreIdentity,
-    NamedStorePayload,
-    NamedStorePlan,
-    NamedStoreResult,
-    NamedStoreUnavailableError,
-    NamedStoreUnconfirmedError,
-    NamedStoreVerificationError,
-    check_replacement,
-    diagnostic_message,
-    parse_named_store_config,
-    replay_config_evidence,
-    store_identity_changes,
-)
+from .imaging import _ImagePreparation
+from .named_store import replay_config_evidence, store_identity_changes
 from .transaction import CommandLock, serialized
 from .upload import ArmedUpload, Uploader
 
@@ -194,88 +150,6 @@ class SlotStore:
                 budget = min(budget, mtu - _ATT_HEADER_SIZE)
         return budget, mtu_unknown
 
-    async def detail(self, slot: int, timeout: float) -> FlashSlotDetail:
-        """Read one physical index without arming or scanning its payload."""
-        await self._check_response_budget(20, "FLASH_SLOT_DETAIL")
-        await self._channel.write(build_flash_slot_detail_command(slot))
-        return parse_flash_slot_detail(await self._channel.read(timeout), slot)
-
-    async def diagnostic(self, timeout: float) -> FlashStoreDiagnostic:
-        """Read backend status, including on an unmounted store."""
-        await self._check_response_budget(5, "FLASH_SLOT_DETAIL diagnostic")
-        await self._channel.write(build_flash_slot_detail_command())
-        return parse_flash_store_diagnostic(await self._channel.read(timeout))
-
-    async def writable_detail(self, slot: int, timeout: float) -> FlashSlotDetail:
-        """Require indexed support and leave unavailable metadata to diagnosis."""
-        try:
-            detail = await self.detail(slot, timeout)
-        except (AuthenticationError, ClaimModeError, FrameTooLongError, Sec2Error):
-            raise
-        except (ProtocolError, OpenDisplayTimeoutError) as err:
-            raise NamedStoreUnavailableError(f"Indexed detail at slot {slot} is unavailable ({err})") from err
-        if detail.availability == FlashSlotAvailability.READ_ONLY:
-            raise NamedStoreUnavailableError("The image store is mounted read-only")
-        return detail
-
-    async def find_named_destination(
-        self, info: FlashInfo, plan: NamedStorePlan, slot: int | None, timeout: float, *, restart: bool
-    ) -> list[FlashSlotDetail]:
-        """Check the exact range against complete LIST and fresh indexed observations."""
-        records = await self.list_slots(info, timeout)
-        count = 1 if info.backend == 1 else plan.mode.passes
-        if slot is None:
-            reusable = (FlashSlotState.FREE,) if info.backend == 1 else (FlashSlotState.FREE, FlashSlotState.WRITING)
-            slot = next(
-                (
-                    start
-                    for start in range(len(records) - count + 1)
-                    if all(entry.state in reusable for entry in records[start : start + count])
-                ),
-                None,
-            )
-            if slot is None:
-                message = (
-                    "A multi-pass image needs one free SD slot"
-                    if count == 1
-                    else f"A multi-pass image needs {count} adjacent slots"
-                )
-                raise ProtocolError(message)
-        require_slot(info, slot)
-        if slot + count > info.slot_count:
-            raise ValueError(f"A multi-pass image needs {count} adjacent slots starting at {slot}")
-        details = [await self.writable_detail(index, timeout) for index in range(slot, slot + count)]
-        if any(
-            detail.state != record.state or (record.digest is not None and detail.digest != record.digest)
-            for detail, record in zip(details, records[slot : slot + count], strict=True)
-        ):
-            raise ProtocolError("FLASH_LIST and indexed detail disagree; rediscover the destination")
-        check_replacement(details, info, plan, restart=restart)
-        return details
-
-    async def named_preload(self, slot: int, plan: NamedStorePlan, timeout: float, *, restart: bool) -> None:
-        """A lost write or reply can leave an ordinary or multi-pass storage arm pending."""
-        mode = plan.mode
-        command = build_flash_named_preload_command(slot, mode.mode_index, restart=restart)
-        self.needs_disarm = True
-        await self._channel.write(command)
-        validate_flash_named_preload_response(
-            await self._channel.read(timeout), slot, mode.mode_index, mode.passes, restart=restart
-        )
-
-    async def named_start(self, info: FlashInfo, slot: int, plan: NamedStorePlan, digest: int) -> None:
-        """Send one guarded START and spend the arm only after its exact ACK."""
-        mode = plan.mode
-        await self._channel.write(
-            build_named_store_start_command(
-                slot, mode.mode_index, mode.passes, digest, uncompressed_size=plan.total if plan.compress else None
-            )
-        )
-        validate_named_store_start_response(
-            await self._channel.read(slot_write_timeout(info)), mode.mode_index, mode.passes
-        )
-        self.mark_arm_spent()
-
     async def erase(self, info: FlashInfo, slot: int | None, ack_timeout: float) -> None:
         """Erase one slot or all slots."""
         require_slot(info, slot)
@@ -360,57 +234,8 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
         """List every slot in order. Requires a mounted store and enough link MTU for each page."""
         return await self._slots.list_slots(await self.flash_info(), self.TIMEOUT_ACK)
 
-    @serialized
-    async def flash_slot_detail(self, slot: int) -> FlashSlotDetail:
-        """Read indexed role, identity and playback availability on a supported backend."""
-        ident = await self.read_ident()
-        self._require_named_minor(ident)
-        info = await self._slots.info(ident, self.TIMEOUT_ACK)
-        require_slot(info, slot)
-        return await self._slots.detail(slot, self.TIMEOUT_ACK)
-
-    @serialized
-    async def flash_store_diagnostic(self) -> FlashStoreDiagnostic:
-        """Read backend status for multi-pass image storage."""
-        self._require_named_minor(await self.read_ident())
-        return await self._slots.diagnostic(self.TIMEOUT_ACK)
-
-    @staticmethod
-    def _require_named_minor(ident: DeviceIdent) -> None:
-        if ident.proto_minor < FLASH_NAMED_MIN_PROTO_MINOR:
-            raise NamedStoreUnavailableError(
-                f"Multi-pass image storage requires protocol 2.{FLASH_NAMED_MIN_PROTO_MINOR} or later"
-            )
-
-    async def _diagnose_named_store(self, slots: SlotStore, cause: OpenDisplayError) -> NamedStoreUnavailableError:
-        try:
-            diagnostic = await slots.diagnostic(self.TIMEOUT_ACK)
-        except (AuthenticationError, ClaimModeError, FrameTooLongError, OpenDisplayConnectionError, Sec2Error):
-            raise
-        except OpenDisplayError:
-            return NamedStoreUnavailableError(f"{cause}. Store diagnostic unavailable")
-        config = None
-        if diagnostic.status == FlashStoreStatus.MAP_ONLY_CHANGE:
-            with suppress(ProtocolError, OpenDisplayTimeoutError):
-                config = parse_config_response(await self._read_config_bytes(retry=False))
-        return NamedStoreUnavailableError(f"{cause}. {diagnostic_message(diagnostic, config)}", diagnostic)
-
-    async def _discover_named_store(self, slots: SlotStore, ident: DeviceIdent) -> FlashInfo:
-        info = await slots.info(ident, self.TIMEOUT_ACK)
-        if info.backend not in (None, 1):
-            raise NamedStoreUnavailableError(f"Unknown image store backend {info.backend}")
-        try:
-            if not info.mounted or not info.slot_count or not info.slot_stride or not info.capacity:
-                raise NamedStoreUnavailableError("Image store is not mounted with usable geometry")
-            await slots.writable_detail(0, self.TIMEOUT_ACK)
-        except (AuthenticationError, ClaimModeError, FrameTooLongError, OpenDisplayConnectionError, Sec2Error):
-            raise
-        except OpenDisplayError as err:
-            raise (await self._diagnose_named_store(slots, err)) from err
-        return info
-
     async def _warn_named_config_change(self, proposed: bytes | None, *, previous: bytes | None = None) -> None:
-        """Report store-wide and per-image consequences before committing a config edit."""
+        """Warn about possible playback changes using only the installed and proposed configurations."""
         ident = self._ident
         if ident is None or ident.proto_minor < FLASH_NAMED_MIN_PROTO_MINOR:
             return
@@ -420,258 +245,22 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
                 return
             before = parse_config_response(raw, require_display=False)
             after = None if proposed is None else parse_config_response(proposed, require_display=False)
-            await self._warn_named_config_effects(ident, before, after)
+            if store_identity_changes(before, after):
+                _LOGGER.warning("Changing the store selection, layout or mapping can make stored images unavailable")
+            elif after is not None:
+                for mode in before.display_modes:
+                    if mode.passes < 2:
+                        continue
+                    old = replay_config_evidence(before, mode.mode_index)
+                    if old is None or old != replay_config_evidence(after, mode.mode_index):
+                        _LOGGER.warning("Stored multi-pass images using mode %s may become unavailable", mode.name)
         except OpenDisplayError as err:
             _LOGGER.warning(
-                "Could not check stored multi-pass images before the config edit (%s). "
+                "Could not compare playback settings before the config edit (%s). "
                 "Potentially affected images can become unavailable until the matching config returns "
                 "or the images are re-uploaded.",
                 err,
             )
-
-    async def _warn_named_config_effects(
-        self, ident: DeviceIdent, before: GlobalConfig, after: GlobalConfig | None
-    ) -> None:
-        slots = self._slots
-        info = await slots.info(ident, self.TIMEOUT_ACK)
-        diagnostic = await slots.diagnostic(self.TIMEOUT_ACK)
-        identity_changed = store_identity_changes(before, after)
-        if diagnostic.status in (FlashStoreStatus.LEGACY_READ_ONLY, FlashStoreStatus.MAP_ONLY_CHANGE):
-            _LOGGER.warning("Changing the legacy store map or layout can take stored images offline")
-        elif identity_changed:
-            _LOGGER.warning("Changing the store selection, layout or mapping can make stored images unavailable")
-        if diagnostic.status == FlashStoreStatus.NAMED_UNSUPPORTED:
-            return
-        if not info.mounted or info.backend not in (None, 1) or diagnostic.status != FlashStoreStatus.NORMAL:
-            raise NamedStoreUnavailableError(diagnostic_message(diagnostic, before), diagnostic)
-        affected = []
-        for record in await slots.list_slots(info, self.TIMEOUT_ACK):
-            if record.state not in (FlashSlotState.VALID, FlashSlotState.BAD):
-                continue
-            detail = await slots.writable_detail(record.index, self.TIMEOUT_ACK)
-            if detail.state != record.state or (record.digest is not None and detail.digest != record.digest):
-                raise InvalidResponseError("Stored slot changed during config impact inspection")
-            if detail.role != FlashSlotRole.HEAD:
-                continue
-            old_replay = replay_config_evidence(before, detail.mode)
-            new_replay = None if after is None else replay_config_evidence(after, detail.mode)
-            if identity_changed or old_replay is None or old_replay != new_replay:
-                affected.append(detail.index)
-        if affected:
-            _LOGGER.warning(
-                "The config edit can make multi-pass images at slots %s BAD. "
-                "They remain allocated until erased and can replay again with matching config or re-upload.",
-                ", ".join(map(str, affected)),
-            )
-
-    @serialized
-    async def store_drive_image(  # pylint: disable=too-many-arguments,too-many-locals
-        self,
-        slot: int | None,
-        image: Image.Image,
-        *,
-        mode: str,
-        allow_experimental: bool = False,
-        restart_sd: bool = False,
-        compress: bool = True,
-        dither_mode: DitherMode = DitherMode.BURKES,
-        serpentine: bool = True,
-        exposure: float = 1.0,
-        saturation: float = 1.0,
-        fit: FitMode = FitMode.CONTAIN,
-        rotate: Rotation = Rotation.ROTATE_0,
-        progress_callback: Callable[[int, int], None] | None = None,
-    ) -> NamedStoreResult:
-        """Store a multi-pass image for playback and verify its metadata after commit.
-
-        With slot=None, choose the lowest suitable free or reusable run. An explicit raw
-        index can replace a complete group with the same pass count. An explicit SD index
-        can restart a matching unfinished reservation with restart_sd=True.
-        """
-        if restart_sd and slot is None:
-            raise ValueError("An SD restart requires an explicit slot index")
-        channel, slots, uploader = self._channel, self._slots, self._uploader
-        link = channel.link_identity
-
-        def require_owner() -> None:
-            if self._channel is not channel:
-                raise OpenDisplayConnectionError(
-                    "The device attachment changed during multi-pass image storage. Start a fresh attempt"
-                )
-            channel.require_link(link)
-
-        require_owner()
-        await channel.prepare_session()
-        legacy_timeout: int | None = None
-        with channel.pin_session(require_owner, lambda: legacy_timeout), redraw.no_wait():
-            ident = await self.read_ident()
-            self._require_named_minor(ident)
-            require_owner()
-            info = await self._discover_named_store(slots, ident)
-            if restart_sd and info.backend != 1:
-                raise ValueError("Only an SD backend supports restarting an unfinished reservation")
-            raw_config = await self._read_config_bytes(retry=False)
-            config = parse_named_store_config(raw_config)
-            legacy_timeout = config.security_config.session_timeout_seconds if config.security_config is not None else 0
-            plan = NamedStorePlan.from_config(
-                config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
-            )
-            render = partial(
-                prepare_multipass,
-                dither_mode=dither_mode,
-                serpentine=serpentine,
-                exposure=exposure,
-                saturation=saturation,
-                fit=fit,
-                rotate=rotate,
-            )
-            payload = await asyncio.to_thread(NamedStorePayload.render, render, image, config, plan)
-            require_owner()
-            try:
-                current_info = await slots.info(ident, self.TIMEOUT_ACK)
-                if current_info != info:
-                    raise NamedStoreUnavailableError("Image store geometry or backend changed during rendering")
-                destination = await slots.find_named_destination(info, plan, slot, self.TIMEOUT_ACK, restart=restart_sd)
-            except NamedStoreUnavailableError as err:
-                raise (await self._diagnose_named_store(slots, err)) from err
-            head = destination[0]
-            plan.warn_temperature(head)
-            max_frame, _ = await slots.frame_budget()
-            self._require_store_budget(channel, info, legacy_timeout, len(payload.data), max_frame)
-            expected = NamedStoreIdentity(
-                head.index, plan.mode.mode_index, plan.mode.passes, plan.scheme, payload.digest
-            )
-            await self._run_named_store(
-                slots,
-                uploader,
-                channel,
-                link,
-                info,
-                expected,
-                plan,
-                payload,
-                raw_config,
-                restart=restart_sd,
-                progress_callback=progress_callback,
-                legacy_timeout=legacy_timeout,
-                max_frame=max_frame,
-            )
-            return await self._verify_named_store(slots, expected, payload.processed)
-
-    def _require_store_budget(
-        self, channel: SecureChannel, info: FlashInfo, legacy_timeout: int, payload_size: int, max_frame: int
-    ) -> None:
-        # Budget a second per stop-and-wait DATA chunk, on top of the START,
-        # DATA stall, END, commit and config/detail read allowances.
-        chunks = math.ceil(payload_size / channel.direct_chunk_size(max_frame))
-        needed = (
-            slot_write_timeout(info)
-            + chunks
-            + 2 * NAMED_STORE_ACK_TIMEOUT
-            + NAMED_STORE_COMMIT_TIMEOUT
-            + 2 * self.TIMEOUT_ACK
-        )
-        channel.require_session_budget(needed, legacy_timeout=legacy_timeout)
-
-    async def _run_named_store(  # pylint: disable=too-many-arguments
-        self,
-        slots: SlotStore,
-        uploader: Uploader,
-        channel: SecureChannel,
-        link: tuple[int, object],
-        info: FlashInfo,
-        expected: NamedStoreIdentity,
-        plan: NamedStorePlan,
-        payload: NamedStorePayload,
-        raw_config: bytes,
-        *,
-        restart: bool,
-        progress_callback: Callable[[int, int], None] | None,
-        legacy_timeout: int,
-        max_frame: int,
-    ) -> None:
-        try:
-            await slots.named_preload(expected.slot, plan, self.TIMEOUT_ACK, restart=restart)
-        except FlashNamedPreloadError:
-            await self._recover_named_arm(slots, channel, link, info)
-            raise
-        except BaseException:
-            await self._recover_named_arm(slots, channel, link, info, retire=True)
-            raise
-        try:
-            if raw_config != await self._read_config_bytes(retry=False):
-                raise ProtocolError("Installed config changed after PRELOAD; retry with a fresh render")
-            self._require_store_budget(channel, info, legacy_timeout, len(payload.data), max_frame)
-        except BaseException:
-            await self._recover_named_arm(slots, channel, link, info)
-            raise
-        try:
-            await slots.named_start(info, expected.slot, plan, expected.digest)
-        except NamedStoreStartError:
-            await self._recover_named_arm(slots, channel, link, info)
-            raise
-        except BaseException:
-            await self._recover_named_arm(slots, channel, link, info, retire=True)
-            raise
-        end_outcome_unknown = False
-        try:
-            await uploader.send_data_chunks(
-                payload.data, progress_callback, named_store_timeout=NAMED_STORE_ACK_TIMEOUT, max_frame=max_frame
-            )
-            end_outcome_unknown = True
-            await channel.write(build_direct_write_end_command())
-            end_reply = await channel.read(NAMED_STORE_ACK_TIMEOUT)
-            if end_reply == b"\xff\x72":
-                end_outcome_unknown = False
-            validate_named_store_end_response(end_reply)
-            validate_named_store_completion(await channel.read(NAMED_STORE_COMMIT_TIMEOUT))
-        except BaseException as err:
-            if self._channel is channel:
-                await channel.retire(link)
-            if end_outcome_unknown and isinstance(err, OpenDisplayError):
-                if isinstance(
-                    err, (AuthenticationError, ClaimModeError, FrameTooLongError, NamedStoreCommitError, Sec2Error)
-                ):
-                    err.add_note(f"Inspect fresh indexed detail before retrying. Expected {expected}")
-                else:
-                    raise NamedStoreUnconfirmedError(expected) from err
-            raise
-
-    async def _recover_named_arm(
-        self,
-        slots: SlotStore,
-        channel: SecureChannel,
-        link: tuple[int, object],
-        info: FlashInfo,
-        *,
-        retire: bool = False,
-    ) -> None:
-        try:
-            channel.require_link(link)
-            await slots.preload(info, None, self.TIMEOUT_ACK)
-        except BaseException as err:
-            retire = True
-            if not isinstance(err, OpenDisplayError):
-                raise
-            _LOGGER.warning(
-                "Could not confirm PRELOAD clearance for multi-pass image storage. Retiring the connection (%s)", err
-            )
-        finally:
-            if retire and self._channel is channel:
-                await channel.retire(link)
-
-    async def _verify_named_store(
-        self, slots: SlotStore, expected: NamedStoreIdentity, processed: Image.Image
-    ) -> NamedStoreResult:
-        try:
-            detail = await slots.detail(expected.slot, self.TIMEOUT_ACK)
-        except OpenDisplayError as err:
-            raise NamedStoreVerificationError(
-                "is inconclusive because indexed detail is unavailable", expected
-            ) from err
-        if not expected.matches(detail):
-            raise NamedStoreVerificationError("failed because the indexed metadata differs", expected, detail=detail)
-        return NamedStoreResult(detail, processed)
 
     @serialized
     async def flash_erase(self, slot: int | None = None) -> None:

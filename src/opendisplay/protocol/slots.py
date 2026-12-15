@@ -3,11 +3,7 @@
 from struct import Struct
 
 from ..exceptions import (
-    FlashNamedPreloadError,
-    FlashNamedPreloadReason,
     InvalidResponseError,
-    NamedStoreCommitError,
-    NamedStoreStartError,
     ProtocolError,
     SlotStoreNotSupportedError,
 )
@@ -18,8 +14,6 @@ from ..models.slots import (
     FlashSlotDetail,
     FlashSlotRole,
     FlashSlotState,
-    FlashStoreDiagnostic,
-    FlashStoreStatus,
     FlashTemperatureSource,
 )
 from .commands import DRIVE_WRITE_FLAG_COMPRESSED, DRIVE_WRITE_FLAG_STORE_ONLY, CommandCode
@@ -124,58 +118,21 @@ def validate_flash_slot_response(data: bytes, command: CommandCode, slot: int | 
     raise InvalidResponseError(f"Invalid {command.name} response: {data.hex(' ')}")
 
 
-def build_flash_named_preload_command(slot: int, mode: int, *, restart: bool = False) -> bytes:
-    """Build a guarded FLASH_PRELOAD, optionally for an unfinished SD reservation."""
-    validate_slot_index(slot)
-    _validate_named_mode(mode)
-    request = bytes([0, CommandCode.FLASH_PRELOAD, slot, mode])
-    return request + b"\x01" if restart else request
-
-
-def validate_flash_named_preload_response(
-    data: bytes, slot: int, mode: int, passes: int, *, restart: bool = False
-) -> None:
-    """Require the exact ACK or an admitted refusal for the requested slot and mode."""
-    ack = bytes([0, CommandCode.FLASH_PRELOAD, slot, mode, passes])
-    if data == (ack + b"\x01" if restart else ack):
-        return
-    nack = bytes([0xFF, CommandCode.FLASH_PRELOAD])
-    if data == nack:
-        raise ProtocolError("Device refused FLASH_PRELOAD for multi-pass image storage")
-    if len(data) == 5 and data[:4] == nack + bytes([slot, mode]):
-        try:
-            reason = FlashNamedPreloadReason(data[4])
-        except ValueError:
-            raise InvalidResponseError(
-                f"Unrecognized FLASH_PRELOAD reason for multi-pass image storage: {data[4]:02x}"
-            ) from None
-        raise FlashNamedPreloadError(slot, mode, reason)
-    raise InvalidResponseError(f"Invalid FLASH_PRELOAD response for multi-pass image storage: {data.hex(' ')}")
-
-
-def build_flash_slot_detail_command(slot: int | None = None) -> bytes:
-    """Build an indexed FLASH_SLOT_DETAIL request or a backend diagnostic query."""
-    if slot is not None:
-        validate_slot_index(slot)
-    return bytes([0, CommandCode.FLASH_SLOT_DETAIL, 0xFF if slot is None else slot])
-
-
-def parse_flash_slot_detail(data: bytes, slot: int) -> FlashSlotDetail:
+def parse_slot_detail_body(data: bytes, slot: int) -> FlashSlotDetail:
     """Parse the exact indexed detail reply for the requested slot."""
     validate_slot_index(slot)
-    _validate_flash_extension_response(data, build_flash_slot_detail_command(slot), 3 + _DETAIL.size)
-    state_byte, flags, head, mode, passes, scheme, status, digest, fingerprint, low, high = _DETAIL.unpack_from(data, 3)
+    state_byte, flags, head, mode, passes, scheme, status, digest, fingerprint, low, high = _DETAIL.unpack(data)
     if flags & 0x3C or flags & 3 == 3:
-        raise InvalidResponseError(f"Invalid FLASH_SLOT_DETAIL role flags: {flags:02x}")
+        raise InvalidResponseError(f"Invalid STORE SLOT_DETAIL role flags: {flags:02x}")
     if low > high or (low == 0x7F) != (high == 0x7F):
-        raise InvalidResponseError(f"Invalid FLASH_SLOT_DETAIL sensor bounds: {low}, {high}")
+        raise InvalidResponseError(f"Invalid STORE SLOT_DETAIL sensor bounds: {low}, {high}")
     role = FlashSlotRole(flags & 3)
     state = _parse_slot_record(slot, state_byte, digest).state
     _validate_detail_role(slot, state, role, head, mode, passes)
     try:
         availability = FlashSlotAvailability(status)
     except ValueError:
-        raise InvalidResponseError(f"Unknown FLASH_SLOT_DETAIL availability: {status:02x}") from None
+        raise InvalidResponseError(f"Unknown STORE SLOT_DETAIL availability: {status:02x}") from None
     return FlashSlotDetail(
         index=slot,
         state=state,
@@ -197,80 +154,20 @@ def _validate_detail_role(
     slot: int, state: FlashSlotState | int, role: FlashSlotRole, head: int, mode: int, passes: int
 ) -> None:
     if role is not FlashSlotRole.UNGROUPED and (mode == 0 or not 2 <= passes <= 8):
-        raise InvalidResponseError("Invalid FLASH_SLOT_DETAIL multi-pass mode or pass count")
+        raise InvalidResponseError("Invalid STORE SLOT_DETAIL multi-pass mode or pass count")
     if role is FlashSlotRole.MEMBER:
         if state is not FlashSlotState.MEMBER or not head < slot < head + passes <= FLASH_SLOT_COUNT_MAX:
-            raise InvalidResponseError("Inconsistent FLASH_SLOT_DETAIL member")
+            raise InvalidResponseError("Inconsistent STORE SLOT_DETAIL member")
     elif head != slot or state is FlashSlotState.MEMBER:
-        raise InvalidResponseError("Inconsistent FLASH_SLOT_DETAIL head index")
+        raise InvalidResponseError("Inconsistent STORE SLOT_DETAIL head index")
     elif role is FlashSlotRole.HEAD and state not in (FlashSlotState.VALID, FlashSlotState.BAD):
-        raise InvalidResponseError("Inconsistent FLASH_SLOT_DETAIL head state")
+        raise InvalidResponseError("Inconsistent STORE SLOT_DETAIL head state")
 
 
-def parse_flash_store_diagnostic(data: bytes) -> FlashStoreDiagnostic:
-    """Parse the exact diagnostic, rejecting unknown reasons and reserved arguments."""
-    _validate_flash_extension_response(data, build_flash_slot_detail_command(), 5)
-    try:
-        status = FlashStoreStatus(data[3])
-    except ValueError:
-        raise InvalidResponseError(f"Unknown FLASH_SLOT_DETAIL diagnostic: {data[3]:02x}") from None
-    arg = data[4]
-    match status:
-        case FlashStoreStatus.MAP_ONLY_CHANGE:
-            valid = True
-        case FlashStoreStatus.RECOVERY_BLOCKED:
-            valid = 1 <= arg <= 5
-        case FlashStoreStatus.UNKNOWN_VERSION:
-            valid = arg == 0 or 3 <= arg <= 0xFE
-        case _:
-            valid = arg == 0
-    if not valid:
-        raise InvalidResponseError(f"Invalid FLASH_SLOT_DETAIL diagnostic argument: {data.hex(' ')}")
-    return FlashStoreDiagnostic(status, arg)
-
-
-def build_flash_reinitialize_prepare_command(diagnostic: FlashStoreDiagnostic) -> bytes:
-    """Build prepare from a fresh diagnostic on the affected raw store.
-
-    The caller must already hold a claimed device's sealed SEC2 BLE session.
-    A prepare token is bound to that session and store evidence for 30 seconds.
-    """
-    status, arg = diagnostic.status, diagnostic.arg
-    if not (
-        (status is FlashStoreStatus.MAP_ONLY_CHANGE and 0 <= arg <= 0xFF)
-        or (status is FlashStoreStatus.RECOVERY_BLOCKED and arg == 5)
-        or (status is FlashStoreStatus.UNKNOWN_VERSION and (arg == 0 or 3 <= arg <= 0xFE))
-    ):
-        raise ValueError("Store diagnostic does not permit reinitialization")
-    return bytes([0, CommandCode.FLASH_REINITIALIZE, 0, status, arg])
-
-
-def parse_flash_reinitialize_prepare_response(data: bytes) -> bytes:
-    """Return the opaque eight-byte token from the admitted prepare reply."""
-    _validate_flash_extension_response(data, bytes([0, CommandCode.FLASH_REINITIALIZE, 0]), 11)
-    return data[3:]
-
-
-def build_flash_reinitialize_confirm_command(token: bytes) -> bytes:
-    """Build confirmation after the owner authorizes loss of every image in this store.
-
-    Send once on the session that prepared the token. A failed or lost reply
-    can include data loss. Rediscover and obtain fresh consent before another attempt.
-    """
-    if len(token) != 8:
-        raise ValueError("FLASH_REINITIALIZE requires an eight-byte token")
-    return bytes([0, CommandCode.FLASH_REINITIALIZE, 1]) + token
-
-
-def validate_flash_reinitialize_confirm_response(data: bytes) -> None:
-    """Require the exact confirmation ACK."""
-    _validate_flash_extension_response(data, bytes([0, CommandCode.FLASH_REINITIALIZE, 1]), 3)
-
-
-def build_named_store_start_command(
+def build_named_store_start_body(
     slot: int, mode: int, passes: int, digest: int, *, uncompressed_size: int | None = None
 ) -> bytes:
-    """Build an exact STORE_ONLY 0x0085 START without inline pixel bytes."""
+    """Build the nested STORE_ONLY body for STORE WRITE_START."""
     validate_slot_index(slot)
     _validate_named_mode(mode)
     if not 2 <= passes <= 8:
@@ -284,15 +181,8 @@ def build_named_store_start_command(
     if uncompressed_size is not None:
         flags |= DRIVE_WRITE_FLAG_COMPRESSED
         size_field = uncompressed_size.to_bytes(4, "little")
-    header = bytes([0, CommandCode.DRIVE_WRITE_START, mode, 0, flags, slot, passes])
+    header = bytes([mode, 0, flags, slot, passes])
     return header + size_field + digest.to_bytes(4, "little")
-
-
-def validate_named_store_start_response(data: bytes, mode: int, passes: int) -> None:
-    """Require the exact STORE_ONLY ACK, with no sampled temperature."""
-    if len(data) == 4 and data[:2] == b"\xff\x85" and data[3] == mode and data[2] in (1, 2, 3, 4, 5, 7, 8, 0x0B):
-        raise NamedStoreStartError(data[2], mode)
-    _validate_flash_extension_response(data, bytes([0, CommandCode.DRIVE_WRITE_START, mode, passes, 0x7F]), 5)
 
 
 def validate_named_store_data_response(data: bytes) -> None:
@@ -303,13 +193,6 @@ def validate_named_store_data_response(data: bytes) -> None:
 def validate_named_store_end_response(data: bytes) -> None:
     """Require a two-byte END ACK before the separate store completion."""
     _validate_flash_extension_response(data, b"\x00\x72", 2)
-
-
-def validate_named_store_completion(data: bytes) -> None:
-    """Require a two-byte success frame after END acceptance."""
-    if data in (b"\x00\x74", b"\xff\x72"):
-        raise NamedStoreCommitError("Device accepted END and then reported a multi-pass image storage failure")
-    _validate_flash_extension_response(data, b"\x00\x73", 2)
 
 
 def _validate_flash_extension_response(data: bytes, prefix: bytes, size: int) -> None:

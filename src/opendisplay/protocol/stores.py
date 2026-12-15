@@ -30,10 +30,6 @@ from ..models.stores import (
     StoreListPage,
     StoreLocation,
     StoreRef,
-    StoreResetFlag,
-    StoreResetOutcome,
-    StoreResetRecord,
-    StoreResetReportPage,
     StoreState,
 )
 from ..sec2.errors import Sec2RecordError
@@ -49,17 +45,15 @@ from .commands import (
 )
 from .slots import (
     FLASH_SLOT_COUNT_MAX,
-    build_named_store_start_command,
+    build_named_store_start_body,
     parse_flash_list,
-    parse_flash_slot_detail,
-    validate_named_store_start_response,
+    parse_slot_detail_body,
     validate_slot_index,
 )
 
 STORE_MIN_PROTO_MINOR = 14
 STORE_PAGE_MAX = 32
 STORE_LIST_END = 0xFF
-STORE_REPORT_END = 0xFFFF
 
 _ACK = CommandCode.STORE.to_bytes(2, "big")
 _NACK = bytes([0xFF, CommandCode.STORE])
@@ -74,15 +68,11 @@ _DK = Struct("<II")
 _SLIDESHOW_CURSOR = 0x01
 _SLIDESHOW_GLASS = 0x02
 _SLIDESHOW_SLOT_SIZE = _REF_SIZE + 1
-_REPORT_REQUEST = Struct("<HB")
-_REPORT_PAGE = Struct("<QBHB")
-_REPORT_ENTRY = Struct("<BBB")
-_REPORT_CONTROL = Struct("<QH")
 
 _MEDIA_WRITES = (
     StoreFlag.WRITE_DIRECT | StoreFlag.WRITE_PIPE | StoreFlag.WRITE_NAMED | StoreFlag.ERASE | StoreFlag.ERASE_ALL
 )
-_UNAVAILABLE_STATES = (StoreState.ABSENT, StoreState.UNKNOWN, StoreState.QUARANTINED)
+_UNAVAILABLE_STATES = (StoreState.ABSENT, StoreState.UNKNOWN, 0x06)  # 0x06 is reserved.
 _UNUSABLE_LAYOUTS = (StoreState.BLANK, StoreState.FOREIGN, StoreState.INCOMPATIBLE)
 _RECORD_REFUSALS = (Refusal.ENGINE_FAULT, Refusal.RECORD, Refusal.REPLAY, Refusal.INTEGRITY)
 
@@ -169,17 +159,13 @@ def parse_store_list(data: bytes, start: int, limit: int) -> StoreListPage:
         raise _invalid(command, "short page")
     capability_bits, next_start, count = _LIST_PAGE.unpack_from(body)
     ids = tuple(body[_LIST_PAGE.size :])
-    capabilities = StoreCapability(capability_bits)
+    capabilities = StoreCapability(capability_bits & sum(StoreCapability))
     if len(ids) != count or count > limit or count > STORE_PAGE_MAX:
         raise _invalid(command, "wrong page count")
     if any(not start <= store_id < STORE_LIST_END for store_id in ids) or ids != tuple(sorted(set(ids))):
         raise _invalid(command, "bad inventory order or ID")
     if next_start != STORE_LIST_END and (not ids or next_start != ids[-1] + 1):
         raise _invalid(command, "wrong inventory cursor")
-    if capabilities & (StoreCapability.RESET_RETRY | StoreCapability.RETIRE) and not (
-        capabilities & StoreCapability.RESET_REPORT
-    ):
-        raise _invalid(command, "recovery controls require reporting")
     return StoreListPage(capabilities, next_start, ids)
 
 
@@ -274,6 +260,10 @@ def _validate_info(info: StoreInfo) -> None:
     # A previous adoption does not prove adoption of the current incompatible layout.
     if state in _UNUSABLE_LAYOUTS and int(flags) & ~int(StoreFlag.LEGACY | StoreFlag.INITIALIZE):
         raise _invalid(StoreCommand.INFO, "unusable layout advertised image operations")
+    if flags & StoreFlag.ADOPT and (adopted or state is not StoreState.READ_ONLY):
+        raise _invalid(StoreCommand.INFO, "adoption requires a compatible unadopted layout")
+    if flags & StoreFlag.INITIALIZE and state not in _UNUSABLE_LAYOUTS:
+        raise _invalid(StoreCommand.INFO, "initialization requires an unusable layout")
     if state is StoreState.AVAILABLE and not adopted:
         raise _invalid(StoreCommand.INFO, "available store requires adoption")
     if state is StoreState.READ_ONLY and flags & _MEDIA_WRITES:
@@ -325,7 +315,7 @@ def parse_store_slot_detail(data: bytes, ref: StoreRef, slot: int) -> FlashSlotD
     """Validate the qualified echo and parse indexed detail."""
     echo = _ref_bytes(ref) + _slot_byte(slot)
     detail = _exact_response(data, StoreCommand.SLOT_DETAIL, echo, _SLOT_DETAIL_SIZE - 1)
-    return parse_flash_slot_detail(b"\x00\x4e" + bytes([slot]) + detail, slot)
+    return parse_slot_detail_body(detail, slot)
 
 
 def _parse_new_ref(data: bytes, command: StoreCommand, ref: StoreRef) -> StoreRef:
@@ -345,11 +335,13 @@ def parse_store_adopt(data: bytes, ref: StoreRef) -> StoreRef:
     return _parse_new_ref(data, StoreCommand.ADOPT, ref)
 
 
-def build_store_initialize_command(ref: StoreRef, expected_state: StoreState) -> bytes:
+def build_store_initialize_command(ref: StoreRef, expected_state: StoreState, *, scrub: bool = False) -> bytes:
     """Build INITIALIZE for the reference and INFO state the owner consented to."""
     if expected_state not in _UNUSABLE_LAYOUTS:
         raise ValueError("Store initialization requires an expected blank, foreign or incompatible state")
-    return _request(StoreCommand.INITIALIZE, _ref_bytes(ref) + bytes([expected_state]))
+    if not isinstance(scrub, bool):
+        raise ValueError("Scrub must be a boolean")
+    return _request(StoreCommand.INITIALIZE, _ref_bytes(ref) + bytes([expected_state, scrub]))
 
 
 def parse_store_initialize(data: bytes, ref: StoreRef) -> StoreRef:
@@ -373,7 +365,7 @@ def _validate_start_body(start_command: CommandCode, body: bytes, slot: int) -> 
         mode, _, flags, _, passes = body[:5]
         size = int.from_bytes(body[5:9], "little") if flags & DRIVE_WRITE_FLAG_COMPRESSED else None
         digest = int.from_bytes(body[-4:], "little")
-        if body != build_named_store_start_command(slot, mode, passes, digest, uncompressed_size=size)[2:]:
+        if body != build_named_store_start_body(slot, mode, passes, digest, uncompressed_size=size):
             raise ValueError("Invalid qualified named START fields")
     else:
         raise ValueError("Store WRITE_START requires Direct, full-frame PIPE or marked Drive START")
@@ -437,7 +429,8 @@ def parse_store_write_start(
     if start_command == CommandCode.PIPE_WRITE_START:
         _validate_pipe_ack(ack)
     if start_command == CommandCode.DRIVE_WRITE_START:
-        validate_named_store_start_response(b"\x00\x85" + ack, start_body[0], start_body[4])
+        if ack != bytes([start_body[0], start_body[4], 0x7F]):
+            raise _invalid(StoreCommand.WRITE_START, "wrong named START ACK body")
     return ack
 
 
@@ -474,65 +467,3 @@ def build_store_erase_all_command(ref: StoreRef) -> bytes:
 def parse_store_erase_all(data: bytes, ref: StoreRef) -> None:
     """Require the exact ERASE_ALL ACK."""
     _exact_response(data, StoreCommand.ERASE_ALL, _ref_bytes(ref))
-
-
-def build_store_reset_report_command(start: int, limit: int) -> bytes:
-    """Build a request for a page of the durable reset report."""
-    if not 0 <= start < STORE_REPORT_END:
-        raise ValueError("Reset report start must be between 0 and 65534")
-    _page_limit(limit)
-    return _request(StoreCommand.RESET_REPORT, _REPORT_REQUEST.pack(start, limit))
-
-
-def parse_store_reset_report(data: bytes, start: int, limit: int) -> StoreResetReportPage:
-    """Parse a reset report page. Entries are indexed in durable report order."""
-    command = StoreCommand.RESET_REPORT
-    body = _response(data, command)
-    if len(body) < _REPORT_PAGE.size:
-        raise _invalid(command, "short page")
-    epoch, flags, next_start, count = _REPORT_PAGE.unpack_from(body)
-    rows = body[_REPORT_PAGE.size :]
-    if len(rows) != count * _REPORT_ENTRY.size or count > min(limit, STORE_PAGE_MAX, STORE_REPORT_END - start):
-        raise _invalid(command, "wrong report record count")
-    if next_start != STORE_REPORT_END and (not count or next_start != start + count):
-        raise _invalid(command, "wrong report cursor")
-    empty_report = epoch == 0 and flags == 0 and count == 0 and next_start == STORE_REPORT_END
-    if (epoch == 0 or (start == 0 and not count)) and not empty_report:
-        raise _invalid(command, "invalid empty report")
-    records = tuple(
-        StoreResetRecord(
-            start + offset, store_id, _known_value(StoreBackend, backend), _known_value(StoreResetOutcome, outcome)
-        )
-        for offset, (store_id, backend, outcome) in enumerate(_REPORT_ENTRY.iter_unpack(rows))
-    )
-    if any(record.id == STORE_LIST_END for record in records):
-        raise _invalid(command, "reserved store ID")
-    return StoreResetReportPage(epoch, StoreResetFlag(flags), next_start, records)
-
-
-def _report_control(epoch: int, entry: int) -> bytes:
-    if not 0 < epoch <= 0xFFFFFFFFFFFFFFFF:
-        raise ValueError("Reset report epoch must be a nonzero unsigned 64-bit value")
-    if not 0 <= entry < STORE_REPORT_END:
-        raise ValueError("Reset report entry must be between 0 and 65534")
-    return _REPORT_CONTROL.pack(epoch, entry)
-
-
-def build_store_reset_retry_command(epoch: int, entry: int) -> bytes:
-    """Build a RESET_RETRY request for a physically confirmed report entry."""
-    return _request(StoreCommand.RESET_RETRY, _report_control(epoch, entry))
-
-
-def parse_store_reset_retry(data: bytes, epoch: int, entry: int) -> None:
-    """Require an exact RESET_RETRY echo after durable result publication."""
-    _exact_response(data, StoreCommand.RESET_RETRY, _report_control(epoch, entry))
-
-
-def build_store_retire_command(epoch: int, entry: int) -> bytes:
-    """Build a RETIRE request for a physically confirmed report entry."""
-    return _request(StoreCommand.RETIRE, _report_control(epoch, entry))
-
-
-def parse_store_retire(data: bytes, epoch: int, entry: int) -> None:
-    """Require an exact RETIRE echo after durable result publication."""
-    _exact_response(data, StoreCommand.RETIRE, _report_control(epoch, entry))

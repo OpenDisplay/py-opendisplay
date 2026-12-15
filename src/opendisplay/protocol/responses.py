@@ -512,7 +512,7 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         PanelBusyError: 0x08, transient.
         NeedsMigrationError: 0x02, no display or no drive data.
         DriveEtagMismatchError: 0x09, the etag claim is not what the panel shows.
-        SlotStoreStartError: 0x0B, a named arm prevents the live START.
+        SlotStoreStartError: 0x0B, device refused a storage START.
         DriveRuntimeError: 0x0C, executing a live drive failed before START ACK.
         InvalidResponseError: Any other refusal (code named), or a malformed answer.
     """
@@ -529,7 +529,7 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         if err == DRIVE_NACK_NO_CONFIG:
             raise NeedsMigrationError()
         if err == DRIVE_NACK_STORE_REFUSED:
-            raise SlotStoreStartError(f"Named slot arm prevented live drive START for mode {mode} (0x0b)")
+            raise SlotStoreStartError(f"Device refused storage START for mode {mode} (0x0b)")
         if err == DRIVE_NACK_RUNTIME:
             raise DriveRuntimeError(mode)
         name = _DRIVE_NACK_NAMES.get(err, "unknown error")
