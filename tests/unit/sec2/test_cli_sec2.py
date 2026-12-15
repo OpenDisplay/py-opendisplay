@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from refdevice import ClaimPeer, RefDevice
@@ -114,6 +115,90 @@ def test_enter_required_while_ble_loop_stays_live(terminal, peer, tmp_path, caps
     assert before_enter == [0] and peer.attempts == 1
     assert peer.handshake_starts == 1 and peer.events.count("readiness") == int(receipt == "lost")
     assert "Display claimed" in capsys.readouterr().err
+
+
+def test_backspace_corrects_hidden_input_before_submit(terminal, peer, tmp_path, capsys):
+    terminal.extend([b"1", b"004728\x7f9\n"])
+    _run(tmp_path, "claim")
+    assert peer.claimed and peer.attempts == 1
+    assert "00472" not in capsys.readouterr().err
+
+
+def test_echo_failure_never_draws(monkeypatch, terminal, peer, tmp_path, capsys):
+    import termios
+    import tty
+
+    monkeypatch.setattr(tty, "setcbreak", Mock(side_effect=termios.error()))
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert peer.events == ["discover"]
+    assert "Cannot disable terminal echo" in capsys.readouterr().err
+
+
+def test_claim_again_verifies_existing_owner(terminal, peer, tmp_path, capsys):
+    terminal.extend([b"1", b"004729\n"])
+    _run(tmp_path, "claim")
+    capsys.readouterr()
+    _run(tmp_path, "claim")
+    assert peer.events.count("discover") == 1 and peer.handshake_starts == 2
+    assert "already claimed" in capsys.readouterr().err
+
+
+async def test_progress_announces_each_phase_once(monkeypatch, capsys):
+    flow = Mock(phase=claim.Phase.COMMITTING)
+    phases = iter([claim.Phase.COMMITTING, claim.Phase.VERIFYING, claim.Phase.VERIFYING])
+
+    async def tick(delay):
+        flow.phase = next(phases, None)
+        if flow.phase is None:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        await cli_claim._progress(flow)
+    out = capsys.readouterr().err
+    assert out.count("Waiting for ownership") == out.count("Verifying ownership") == 1
+
+
+@pytest.mark.parametrize(
+    "status, message",
+    [(None, "Claim status unknown"), (claim.Availability(claim.Eligibility.CHECKING, 0, 4, True), "Recovery required")],
+)
+async def test_missing_or_failed_status_closes_claim(status, message):
+    flow = Mock(spec=claim.ClaimFlow, availability=status)
+    with pytest.raises(opendisplay.OpenDisplayError, match=message):
+        await cli_claim.claim_display(flow)
+    flow.start.assert_not_awaited()
+    flow.abort.assert_awaited_once()
+
+
+def test_start_timeout_closes_terminal(monkeypatch, terminal, peer, tmp_path, capsys):
+    async def timeout(self, *, selected_at):
+        raise TimeoutError
+
+    monkeypatch.setattr(claim.ClaimFlow, "start", timeout)
+    terminal.append(b"1")
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert "Claim timed out" in capsys.readouterr().err
+    assert peer.attempts == 0
+
+
+def test_end_during_submit_preserves_cause(monkeypatch, terminal, peer, tmp_path, capsys):
+    reply = peer.reply
+
+    def end_on_share(kind, body):
+        if kind == wire.ClaimKind.SHARE_B:
+            reply(wire.ClaimKind.END, b"\x02\0\0")
+        else:
+            reply(kind, body)
+
+    monkeypatch.setattr(peer, "reply", end_on_share)
+    terminal.extend([b"1", b"004729\n"])
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert "Claim ended (cause 2" in capsys.readouterr().err
+    assert "confirm_a" not in peer.events
 
 
 def test_three_mismatches(terminal, peer, tmp_path, capsys):
@@ -260,10 +345,21 @@ def test_end_closes_entry_before_a_share(terminal, peer, tmp_path, capsys, argv,
     assert not peer.attempts and "share_a" not in peer.events
 
 
-def test_expiry_closes_input_without_enter(terminal, peer, tmp_path, capsys):
+@pytest.mark.parametrize("after_poll", [False, True])
+def test_expiry_closes_input_without_enter(monkeypatch, terminal, peer, tmp_path, capsys, after_poll):
+    poll = claim.ClaimFlow.poll_entry
+
+    async def expire_after_poll(flow):
+        await poll(flow)
+        peer.advance(118)
+
+    if after_poll:
+        monkeypatch.setattr(claim.ClaimFlow, "poll_entry", expire_after_poll)
+
     def idle(master):
         os.write(master, b"004729")
-        asyncio.get_running_loop().call_soon(peer.advance, 118)
+        if not after_poll:
+            asyncio.get_running_loop().call_soon(peer.advance, 118)
 
     terminal.extend([b"1", idle])
     with pytest.raises(SystemExit):
