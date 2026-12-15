@@ -36,6 +36,14 @@ sessions do not require this provider. Native timing, host access controls and
 connected BLE behavior still require qualification. Python cannot guarantee
 erasure of immutable temporary values.
 
+Custom claim stores must implement `owner_update(name, uid)` by taking a snapshot
+of the relevant owner and candidate records. Its callback receives the selected
+index and a verified key (or `None` for release). Compare and update atomically,
+leaving newer credentials untouched. In `promote_claim`, call
+`opendisplay.sec2.keystore.promotion_check.get()()` before writing the owner
+and again before retiring the pending record. A timeout must leave the key
+recoverable even if the storage worker outlives the caller.
+
 If the key is lost, factory-reset the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
 `SecurityConfig.no_reset_pattern`; `info` shows it as "Reset pattern"). Without a reset pin as well,
 a lost key then needs a wired reflash, so `dev.config.write()` and `write-config` warn before writing

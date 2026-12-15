@@ -279,3 +279,136 @@ async def test_existing_named_owner_keeps_access_after_label_collision_and_renam
     await protected(store, peer)
     assert store.confirmed(original) == C.key and store.uid(original) == C.uid
     assert store.confirmed(owner_slot(B.uid)) == peer.k_dev
+
+
+@pytest.mark.parametrize("source", ["confirmed", "candidate", "explicit"])
+async def test_delayed_session_does_not_replace_new_owner(store, peer, monkeypatch, source):
+    from opendisplay.device import security
+
+    slot = owner_slot(A.uid)
+    store.stage_claim(A)
+    store.promote_claim(A)
+    peer.k_dev = A.key if source == "confirmed" else C.key
+    if source == "candidate":
+        store.add_candidate(slot, C.key, "import")
+    kwargs = {"encryption_key": opendisplay.DeviceKey(C.key)} if source == "explicit" else {}
+    authenticate = security.authenticate
+
+    async def delayed(*args, **kw):
+        session = await authenticate(*args, **kw)
+        newer = reopen(store)
+        newer.stage_claim(B)
+        newer.promote_claim(B)
+        return session
+
+    monkeypatch.setattr(security, "authenticate", delayed)
+    async with opendisplay.connect(transport=peer, key_store=store, **kwargs):
+        pass
+    assert reopen(store).confirmed(slot) == B.key
+    assert not reopen(store).pending_claims(B.uid)
+
+
+async def test_promotion_deadline_preserves_pending_after_worker_returns(store, peer, monkeypatch):
+    promote = store.promote_claim
+
+    def late(record):
+        peer.advance(30)
+        promote(record)
+
+    monkeypatch.setattr(store, "promote_claim", late)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(claim.OwnershipUnconfirmed):
+            await flow.submit("004729")
+        assert flow.phase is claim.Phase.UNCONFIRMED
+    assert peer.handshake_starts == 1 and "cancel" not in peer.events
+    assert reopen(store).pending_claims(B.uid)[0].key == peer.k_dev
+    await protected(store, peer)
+
+
+async def test_promotion_cannot_wait_on_another_process_lock(store, peer, monkeypatch):
+    import fcntl
+    import os
+
+    original = peer.request
+    fd = os.open(store.path.parent, os.O_RDONLY)
+
+    def hold(kind, body):
+        original(kind, body)
+        if kind == wire.ClaimKind.COMMIT:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+    monkeypatch.setattr(peer, "request", hold)
+    try:
+        async with opendisplay.connect(transport=peer, key_store=store) as dev:
+            flow = await dev.security.claim()
+            await flow.start()
+            with pytest.raises(claim.OwnershipUnconfirmed):
+                await asyncio.wait_for(flow.submit("004729"), 2)
+    finally:
+        os.close(fd)
+    assert len(reopen(store).pending_claims(B.uid)) == 1
+    await protected(store, peer)
+
+
+@pytest.mark.parametrize("operation", ["rotate", "unclaim"])
+async def test_delayed_key_change_keeps_verified_replacement(store, peer, monkeypatch, operation):
+    peer.k_dev = A.key
+    store.stage_claim(A)
+    store.promote_claim(A)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        read = peer.read_response
+
+        async def replace(timeout):
+            data = await read(timeout)
+            if (operation == "rotate" and data[:3] == b"\x00\x56\x02") or (operation == "unclaim" and not peer.claimed):
+                newer = reopen(store)
+                newer.stage_claim(B)
+                newer.promote_claim(B)
+            return data
+
+        monkeypatch.setattr(peer, "read_response", replace)
+        if operation == "rotate":
+            await dev.security.rotate_key()
+        else:
+            await dev.security.unclaim()
+    assert reopen(store).confirmed(owner_slot(A.uid)) == B.key
+
+
+async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(store, peer, monkeypatch):
+    # Time advances at receipt delivery, after all commit fragments were handed off.
+    read = peer.read_response
+
+    async def late_receipt(timeout):
+        frame = await read(timeout)
+        if frame[:4] == b"\x00\x59\x88\x00":
+            peer.advance(29.8)
+        return frame
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    promote = store.promote_claim
+
+    def blocked(record):
+        entered.set()
+        try:
+            assert release.wait(3)
+            promote(record)
+        finally:
+            finished.set()
+
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        monkeypatch.setattr(peer, "read_response", late_receipt)
+        monkeypatch.setattr(store, "promote_claim", blocked)
+        try:
+            with pytest.raises(claim.OwnershipUnconfirmed):
+                await asyncio.wait_for(flow.submit("004729"), 1)
+            assert flow.phase is claim.Phase.UNCONFIRMED and entered.is_set()
+        finally:
+            release.set()
+        assert await asyncio.to_thread(finished.wait, 1)
+    assert len(reopen(store).pending_claims(B.uid)) == 1
+    assert not reopen(store).confirmed(owner_slot(B.uid))
+    await protected(store, peer)

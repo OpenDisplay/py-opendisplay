@@ -27,7 +27,15 @@ from ..sec2 import wire
 from ..sec2.claim import ClaimFlow, Phase, exit_claim_mode
 from ..sec2.errors import DeviceLockedError, Sec2AuthFailedError, Sec2Error, Sec2KeyRequiredError, SecErr
 from ..sec2.keys import rotate_key, unclaim
-from ..sec2.keystore import MAX_TRY, ClaimStore, JsonFileKeyStore, KeyStore, PendingClaim, owner_slot
+from ..sec2.keystore import (
+    MAX_TRY,
+    ClaimStore,
+    JsonFileKeyStore,
+    KeyStore,
+    PendingClaim,
+    owner_slot,
+    prepare_owner_update,
+)
 from ..sec2.session import Sec2Session, authenticate
 from ..sec2.wire import SecState, SecStatus
 from ..transport import TcpTransport
@@ -217,6 +225,7 @@ class SecurityView:
         uid, store = status.uid, self._store
         name = self._name()
         slot = owner_slot(uid)
+        update = prepare_owner_update(store, name, uid) if store is not None else None
         pending = store.pending_claims(uid) if isinstance(store, ClaimStore) else []
         keys: list[bytes] = []
         if self._credential is not None and not isinstance(self._credential, LegacyKey):
@@ -246,8 +255,8 @@ class SecurityView:
                 if record and isinstance(store, ClaimStore):
                     await asyncio.to_thread(store.promote_claim, record)
                     name = slot
-                else:
-                    store.promote(name, key, uid=uid)
+                elif update is not None:
+                    update(name, key)
                 self._slot = name
             self._install(session, key, uid)
             return

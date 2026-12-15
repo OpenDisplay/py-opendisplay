@@ -419,4 +419,74 @@ async def test_direct_route_and_notification_time(monkeypatch):
     assert connection.direct_ble
     monkeypatch.setattr(claim, "claim_time", lambda: 7.25)
     connection._notification_callback(None, bytearray.fromhex(V["wire"]["Ready"]["frames"][0]))
-    assert (await connection.read_response()).arrived == 7.25
+    assert (await connection.read_response(timeout=0)).arrived == 7.25
+    with pytest.raises(OpenDisplayTimeoutError):
+        await connection.read_response(timeout=0)
+
+
+async def test_claimed_refusal_polls_until_status_confirms_auth_ready(peer, store, monkeypatch):
+    peer.refuse = claim.Eligibility.CLAIMED
+
+    async def advance(seconds):
+        peer.advance(seconds)
+
+    monkeypatch.setattr(claim.asyncio, "sleep", advance)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        refused = await flow.start()
+        assert refused.reason == claim.Eligibility.CLAIMED and refused.auth != 2
+        peer.reason, peer.auth = 3, 1
+        assert (await flow.refresh()).auth == 1
+        peer.auth = 2
+        assert (await flow.refresh()).auth == 2
+        assert (await flow.refresh()).auth == 2
+        assert peer.now == 1
+        assert peer.events == ["discover", "start", "discover", "discover"]
+
+
+@pytest.mark.parametrize("queued", [True, False])
+async def test_receipt_queued_before_or_during_failed_readiness_write(peer, store, monkeypatch, queued):
+    original = peer.write_command
+    peer.receipt = "valid" if queued else "lost"
+    polls = []
+
+    async def write(data, **kwargs):
+        if data[:3] == b"\x00\x59\x07":
+            polls.append(peer.now)
+            if not queued:
+                peer.receipt = "valid"
+                peer.reply(K.RECEIPT, peer.installation.receipt)
+            raise OpenDisplayTimeoutError("Readiness write timed out")
+        await original(data, **kwargs)
+        if queued and data[:4] == b"\x00\x59\x06\x83":
+            peer.advance(1.1)
+
+    monkeypatch.setattr(peer, "write_command", write)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        assert await flow.submit("004729")
+        assert dev.security.sec2_session_open and peer.handshake_starts == 1
+        assert polls == ([] if queued else [1.0])
+        assert peer.events.count("commit") == 1 and "cancel" not in peer.events
+
+
+async def test_lost_readiness_write_retries_on_original_link(peer, store, monkeypatch):
+    original = peer.write_command
+    peer.receipt = "lost"
+    polls = []
+
+    async def write(data, **kwargs):
+        if data[:3] == b"\x00\x59\x07":
+            polls.append(peer.now)
+            if len(polls) == 1:
+                raise OpenDisplayTimeoutError("Readiness write timed out")
+        await original(data, **kwargs)
+
+    monkeypatch.setattr(peer, "write_command", write)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        assert await flow.submit("004729")
+        assert polls == [1.0, 2.0]
+        assert peer.handshake_starts == 1 and peer.events.count("commit") == 1

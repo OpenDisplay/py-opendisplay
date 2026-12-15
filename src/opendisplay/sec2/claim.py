@@ -11,12 +11,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, IntEnum, auto
+from threading import Event
 from typing import TYPE_CHECKING
 
-from ..exceptions import OpenDisplayTimeoutError
+from ..exceptions import OpenDisplayConnectionError, OpenDisplayTimeoutError
 from . import kdf, primitives, wire
 from .errors import Sec2Error, Sec2FragmentError
-from .keystore import ClaimStore, PendingClaim
+from .keystore import ClaimStore, PendingClaim, promotion_check
 from .session import Sec2Session, authenticate, receive, send_fragments
 from .wire import ClaimKind as Kind
 
@@ -55,15 +56,20 @@ class Availability:
 
     reason: Eligibility
     wait_s: int
-    auth: int
+    auth: int | None  # Refused carries no authentication state.
     recovery_required: bool = False
 
     @classmethod
-    def parse(cls, data: bytes, *, update: bool = False) -> Availability:
+    def parse(cls, data: bytes, *, update: bool = False, refused: bool = False) -> Availability:
         """Validate the permitted reason, wait and authentication pairs."""
-        reason, wait, auth = data[0], int.from_bytes(data[1:3], "little"), data[3]
-        if reason > 7 or (reason == 7) != bool(wait) or auth not in {2: (1, 4), 3: (1, 2)}.get(reason, (0,)):
+        reason, wait = data[0], int.from_bytes(data[1:3], "little")
+        if reason > 7 or (reason == 7) != bool(wait) or (refused and not reason):
             raise Sec2FragmentError("Invalid claim availability")
+        if refused:
+            return cls(Eligibility(reason), wait, None)
+        auth = data[3]
+        if auth not in {2: (1, 4), 3: (1, 2)}.get(reason, (0,)):
+            raise Sec2FragmentError("Invalid claim authentication state")
         return cls(Eligibility(reason), wait, auth, update and auth == 4)
 
 
@@ -145,10 +151,13 @@ class ClaimFlow:
             self._check()
             await self._transport.write_command(frame, response=True, drain_stale=False)
 
-    async def _read(self, deadline: float) -> tuple[Kind, int, bytes, float]:
+    async def _read(self, deadline: float, *, poll_at: float | None = None) -> tuple[Kind, int, bytes, float]:
         while True:
             self._check()
             timeout = _remaining(deadline)
+            if poll_at is not None:
+                # At the poll boundary drain already queued signals before another write.
+                timeout = min(timeout, max(0.0, poll_at - claim_time()))
             async with asyncio.timeout(timeout):
                 frame = await self._transport.read_response(timeout=timeout)
             self._check()
@@ -240,6 +249,8 @@ class ClaimFlow:
             finally:
                 self._active = None
                 self._reading = False
+        if status.reason == Eligibility.CLAIMED and status.auth is None:
+            return await self.discover()
         if status.reason in (Eligibility.BUSY, Eligibility.WAIT) or (
             status.reason == Eligibility.CLAIMED and status.auth == 1
         ):
@@ -288,10 +299,7 @@ class ClaimFlow:
         await self._send(Kind.START, wire.CLAIM_PROFILE + host)
         kind, body, _ = await self._receive(selected + 65, Kind.ACCEPTED, Kind.REFUSED)
         if kind == Kind.REFUSED:
-            if not body[0]:
-                raise Sec2FragmentError("Invalid refusal")
-            auth = {2: 1, 3: 2}.get(body[0], 0)
-            return self._snapshot(Availability.parse(body + bytes([auth])))
+            return self._snapshot(Availability.parse(body, refused=True))
         draw = int.from_bytes(body, "little")
         if not 1 <= draw <= 60000:
             raise Sec2FragmentError("Invalid draw duration")
@@ -413,7 +421,24 @@ class ClaimFlow:
         self._check()
         if claim_time() > limit:
             raise OpenDisplayTimeoutError("Claim verification expired")
-        await asyncio.to_thread(self._store.promote_claim, pending)
+        # The polling cutoff cannot truncate an in-progress reserved handshake.
+        # Its success still needs durable local readback within the click budget.
+        deadline = click + 30
+        retired = Event()
+
+        def check_promotion() -> None:
+            if retired.is_set():
+                raise OpenDisplayTimeoutError("Claim promotion retired")
+            _remaining(deadline)
+
+        token = promotion_check.set(check_promotion)
+        try:
+            async with asyncio.timeout(_remaining(deadline)):
+                await asyncio.to_thread(self._store.promote_claim, pending)
+        finally:
+            retired.set()
+            promotion_check.reset(token)
+        _remaining(deadline)
         self._check()
         self._on_session(session, pending.key)
 
@@ -425,14 +450,20 @@ class ClaimFlow:
             _remaining(deadline)
             if receipt and now >= receipt.deadline:
                 receipt = None
-            if now >= poll:
-                poll = now + 1
-                async with asyncio.timeout(_remaining(min(poll, deadline))):
-                    await self._send(Kind.READINESS)
-            until = min(deadline, poll, receipt.deadline if receipt else deadline)
+            until = min(deadline, receipt.deadline if receipt else deadline)
             try:
-                kind, fragment, data, arrival = await self._read(until)
+                kind, fragment, data, arrival = await self._read(until, poll_at=poll)
             except (OpenDisplayTimeoutError, TimeoutError):
+                now = claim_time()
+                _remaining(deadline)
+                if now >= poll:
+                    poll = now + 1
+                    try:
+                        async with asyncio.timeout(_remaining(min(poll, deadline))):
+                            await self._send(Kind.READINESS)
+                    except (OpenDisplayTimeoutError, TimeoutError, OpenDisplayConnectionError):
+                        # A lost query cannot invalidate a receipt on the original live link.
+                        self._check()
                 continue
             except Sec2FragmentError:
                 continue

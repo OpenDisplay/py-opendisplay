@@ -25,7 +25,8 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
@@ -90,6 +91,9 @@ class PendingClaim:
 class ClaimStore(KeyStore, Protocol):
     """Additional durable operations for hosts supporting new claims."""
 
+    def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
+        """Return an atomic update conditional on the current selection still matching."""
+
     def check_claim_storage(self) -> None:
         """Fail before Start if durable, account-private storage is unavailable."""
 
@@ -110,6 +114,28 @@ def _check_key(key: bytes) -> str:
     if len(key) != KEY_LEN:
         raise ValueError(f"A device key is {KEY_LEN} bytes, got {len(key)}")
     return key.hex()
+
+
+type OwnerUpdate = Callable[[str, bytes | None], None]
+
+
+def prepare_owner_update(store: KeyStore, name: str, uid: bytes | None) -> OwnerUpdate:
+    """Bind a successful handshake, rotation or release to the selected credentials."""
+    if isinstance(store, (_DocumentKeyStore, ClaimStore)):
+        return store.owner_update(name, uid)
+
+    def update(index: str, key: bytes | None) -> None:
+        if key is None:
+            store.forget(index)
+        else:
+            store.promote(index, key, uid=uid)
+
+    return update
+
+
+# asyncio.to_thread copies the calling context. A timed-out worker must recheck
+# the live promotion deadline before writing or retiring a recoverable credential.
+promotion_check: ContextVar[Callable[[], None]] = ContextVar("promotion_check", default=lambda: None)
 
 
 class _DocumentKeyStore:
@@ -191,8 +217,46 @@ class _DocumentKeyStore:
         if record is None or all(c["key"] != hex_key for c in record["candidates"]):
             raise Sec2StorageError("the staged key did not read back")
 
+    def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
+        """Compare the label, UID owner and candidates under the same lock as the write."""
+        slot = owner_slot(uid) if uid is not None else None
+
+        def snapshot() -> dict[str, Any]:
+            devices = self._document()["devices"]
+            return {
+                index: record
+                for index, record in devices.items()
+                if index in (slot, name) or (uid is not None and record.get("uid") == uid.hex())
+            }
+
+        selected = snapshot()
+
+        def update(index: str, key: bytes | None) -> None:
+            previous = selected.get(index)
+            if (
+                key is not None
+                and uid
+                and previous
+                and previous.get("uid") == uid.hex()
+                and previous.get("confirmed") == key.hex()
+            ):
+                return
+            with self._locked():
+                if selected != snapshot():
+                    return
+                if key is None:
+                    self._forget_locked(index)
+                else:
+                    self._promote_locked(index, key, uid)
+
+        return update
+
     def promote(self, name: str, key: bytes, *, uid: bytes | None = None) -> None:
         """See :class:`KeyStore`."""
+        with self._locked():
+            self._promote_locked(name, key, uid)
+
+    def _promote_locked(self, name: str, key: bytes, uid: bytes | None) -> None:
         hex_key = _check_key(key)
 
         def change(record: dict[str, Any]) -> None:
@@ -201,14 +265,17 @@ class _DocumentKeyStore:
             if uid is not None:
                 record["uid"] = uid.hex()
 
-        self._update(name, change)
+        self._update_locked(name, change)
 
     def forget(self, name: str) -> None:
         """See :class:`KeyStore`."""
         with self._locked():
-            document = self._document()
-            if document["devices"].pop(name, None) is not None:
-                self._save(document)
+            self._forget_locked(name)
+
+    def _forget_locked(self, name: str) -> None:
+        document = self._document()
+        if document["devices"].pop(name, None) is not None:
+            self._save(document)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({len(self._document()['devices'])} devices)"
@@ -273,7 +340,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             raise Sec2StorageError(f"the key store {self.path} did not read back")
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, wait: bool = True) -> Iterator[None]:
         # Serialize the entire read-modify-replace cycle, including ordinary rotation.
         # The inode of the JSON file changes on each atomic replace.
         if os.name != "posix":
@@ -285,7 +352,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = os.open(self.path.parent, os.O_RDONLY)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 yield
             finally:
                 os.close(fd)
@@ -307,7 +374,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def check_claim_storage(self) -> None:
         """Exercise the full durable write path before Start."""
-        with self._locked():
+        with self._locked(wait=False):
             self._private()
             document = self._document()
             if not isinstance(document.get("devices"), dict) or not isinstance(
@@ -337,7 +404,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def stage_claim(self, claim: PendingClaim) -> None:
         """Append without evicting another possibly committed key."""
-        with self._locked():
+        with self._locked(wait=False):
             self._private()
             document = self._document()
             rows = document.setdefault("pending_claims", {}).setdefault(owner_slot(claim.uid), [])
@@ -350,13 +417,15 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def promote_claim(self, claim: PendingClaim) -> None:
         """Keep pending through durable owner readback. A later transaction stays pending."""
-        with self._locked():
+        with self._locked(wait=False):
             self._private()
             slot = owner_slot(claim.uid)
             pending = self.pending_claims(claim.uid)
             if claim not in pending:
                 raise Sec2StorageError("Stale claim promotion")
             document = self._document()
+            check = promotion_check.get()
+            check()
             document["devices"][slot] = {
                 "name": slot,
                 "uid": claim.uid.hex(),
@@ -366,6 +435,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self._save(document)
             if self.uid(slot) != claim.uid or self.confirmed(slot) != claim.key:
                 raise Sec2StorageError("Verified owner did not read back")
+            check()
             document["pending_claims"][slot] = document["pending_claims"][slot][len(pending) - pending.index(claim) :]
             self._save(document)
 
@@ -373,7 +443,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
         """Explicit removal may permanently lose access to this display."""
         if not accept_loss_of_access:
             raise Sec2StorageError("Discarding this key may permanently lose access to the display")
-        with self._locked():
+        with self._locked(wait=False):
             self._private()
             document = self._document()
             rows = document.get("pending_claims", {}).get(owner_slot(claim.uid), [])

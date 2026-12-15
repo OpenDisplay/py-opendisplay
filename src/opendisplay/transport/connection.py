@@ -564,6 +564,11 @@ class BLEConnection:
         Raises:
             BLETimeoutError: If no response received within timeout
         """
+        if timeout == 0:
+            try:
+                return self._notification_queue.get_nowait()
+            except asyncio.QueueEmpty as exc:
+                raise BLETimeoutError("No queued notification") from exc
         try:
             try:
                 return await asyncio.wait_for(self._notification_queue.get(), timeout=timeout)
