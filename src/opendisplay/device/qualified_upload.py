@@ -184,7 +184,7 @@ class QualifiedUploadCommands:
             raise ValueError("Resolved color scheme must fit in one byte")
         if restart_fingerprint is not None and not 0 <= restart_fingerprint <= 0xFFFFFFFF:
             raise ValueError("Restart fingerprint must fit in four unsigned bytes")
-        identity = NamedStoreIdentity(slot, mode, passes, scheme, zlib.crc32(frames))
+        identity = NamedStoreIdentity(slot, mode, passes, scheme, zlib.crc32(frames), ref.id)
         body = build_named_store_start_body(
             slot, mode, passes, identity.digest, uncompressed_size=len(frames) if compressed else None
         )
@@ -244,7 +244,9 @@ class QualifiedUploadCommands:
                 raise ProtocolError("Installed config changed during rendering. Inspect the store again")
             if slot is None:
                 slot = await self._first_run(info, ref, plan.mode.passes)
-            identity = NamedStoreIdentity(slot, plan.mode.mode_index, plan.mode.passes, plan.scheme, payload.digest)
+            identity = NamedStoreIdentity(
+                slot, plan.mode.mode_index, plan.mode.passes, plan.scheme, payload.digest, ref.id
+            )
             body = build_named_store_start_body(
                 slot,
                 identity.mode,
@@ -285,7 +287,8 @@ class QualifiedUploadCommands:
     ) -> FlashSlotDetail:
         guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
         frame, _ = await self._frame_budget()
-        start_timeout = raw_erase_timeout(identity.passes * info.stride_bytes, info.erase_bytes)
+        # Marked START erases one stride. Later strides are charged to DATA or END (0x0085).
+        start_timeout = raw_erase_timeout(info.stride_bytes, 4096)
         chunk = self._channel.direct_chunk_size(frame)
         if render_plan is not None and chunk > 0:
             # Allow one second per DATA chunk plus START, a DATA stall, END, commit and verification.
@@ -296,18 +299,27 @@ class QualifiedUploadCommands:
                 + NAMED_STORE_COMMIT_TIMEOUT
                 + self._device.TIMEOUT_ACK
             )
-        await self._send_qualified(
-            ref,
-            identity.slot,
-            guard,
-            0,
-            restart_fingerprint or 0,
-            CommandCode.DRIVE_WRITE_START.to_bytes(2, "big") + body,
-            payload,
-            frame,
-            progress_callback,
-            start_timeout=start_timeout,
-        )
+        try:
+            await self._send_qualified(
+                ref,
+                identity.slot,
+                guard,
+                0,
+                restart_fingerprint or 0,
+                CommandCode.DRIVE_WRITE_START.to_bytes(2, "big") + body,
+                payload,
+                frame,
+                progress_callback,
+                start_timeout=start_timeout,
+            )
+        except BaseException as err:
+            if isinstance(err, OpenDisplayError):
+                err.named_store_attempt = identity
+            err.add_note(
+                f"Named upload to store {ref.id} slot {identity.slot}, mode {identity.mode}, "
+                f"{identity.passes} passes, scheme {identity.scheme}, digest 0x{identity.digest:08x}"
+            )
+            raise
         try:
             detail = await self._read_slot_detail(ref, identity.slot)
         except OpenDisplayError as err:

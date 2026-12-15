@@ -155,7 +155,10 @@ async def test_adopt_requires_consent_and_returns_new_binding(fake_transport, mo
 
 
 @pytest.mark.parametrize("consent", [False, True])
-async def test_initialize_requires_consent_and_sends_one_request(fake_transport, monkeypatch, consent) -> None:
+@pytest.mark.parametrize(("scrub", "timeout"), [(False, 839.2), (True, 855.2)])
+async def test_initialize_requires_consent_and_sends_one_request(
+    fake_transport, monkeypatch, consent, scrub, timeout
+) -> None:
     info = _reply("blank_info")
     info = info[:18] + (8 * 1024**2).to_bytes(4, "little") + info[22:]
     fake = fake_transport([_IDENT, *_sealed(_INVENTORY, info, info, _reply("initialize"))])
@@ -164,14 +167,15 @@ async def test_initialize_requires_consent_and_sends_one_request(fake_transport,
         await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
         assert ref is not None
-        prepared = await dev.stores.prepare_initialize(ref)
+        prepared = await dev.stores.prepare_initialize(ref, scrub=scrub)
         before = list(fake.written)
         assert _owner_commands(fake)[-2:] == [_request("blank_info"), _request("blank_info")]
         if consent:
             initialized = await dev.stores.confirm_initialize(prepared, confirmed=True)
             assert initialized == _INITIALIZED_REF
-            assert _owner_commands(fake)[-2:] == [_request("blank_info"), _request("initialize")]
-            assert fake.timeouts[-1] == pytest.approx(839.2)
+            request = _request("initialize")[:-1] + bytes([scrub])
+            assert _owner_commands(fake)[-2:] == [_request("blank_info"), request]
+            assert fake.timeouts[-1] == pytest.approx(timeout)
             after = list(fake.written)
             with pytest.raises((ValueError, ProtocolError)):
                 await dev.stores.confirm_initialize(prepared, confirmed=True)

@@ -241,7 +241,9 @@ A malformed INFO reply raises `InvalidResponseError`.
 
 ### Multi-pass playback
 
-Use the qualified store view for multi-pass images. After discovery and inspection
+Qualified multi-pass storage requires firmware advertising `WRITE_NAMED`.
+Firmware_Unified at `de3bcb4` keeps this capability disabled and refuses
+marked WRITE_START requests. On supporting firmware, after discovery and inspection
 on a SEC2 BLE owner connection, pass the selected reference and installed mode
 to `dev.stores.store_drive_image()`. This replaces the single-store
 `device.store_drive_image()` call. A named upload goes through STORE WRITE_START
@@ -274,6 +276,10 @@ playback changes without probing media.
 If commit was confirmed but the metadata could not be verified, the host raises
 `NamedStoreVerificationError`. After an uncertain upload, reconnect, rediscover
 and inspect the same store and slot before deciding whether to retry.
+If a transfer fails, `OpenDisplayError.named_store_attempt` gives the intended
+store ID, slot (including automatic selection), mode, pass count, scheme and
+digest when available. After rediscovery, `attempt.matches(detail)` checks
+the current occupant. A match alone cannot prove that the attempt committed.
 
 ## Qualified image stores
 

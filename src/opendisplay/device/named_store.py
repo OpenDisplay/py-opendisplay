@@ -69,6 +69,7 @@ class NamedStoreIdentity:
     passes: int
     scheme: int
     digest: int
+    store_id: int | None = None
 
     def matches(self, detail: FlashSlotDetail) -> bool:
         """Check occupant metadata. A match alone cannot confirm the attempt."""

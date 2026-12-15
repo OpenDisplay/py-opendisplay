@@ -6,13 +6,15 @@ from enum import IntEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .device.named_store import NamedStoreIdentity
     from .models.stores import StoreCommand
 
 
 class OpenDisplayError(Exception):
     """Base exception for all opendisplay errors."""
 
-    pass
+    # Intended occupant when an error interrupts a qualified multi-pass transfer.
+    named_store_attempt: NamedStoreIdentity | None = None
 
 
 class OpenDisplayConnectionError(OpenDisplayError):

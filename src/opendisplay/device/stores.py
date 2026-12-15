@@ -412,10 +412,13 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                     raise ProtocolError(
                         f"Store {ref.id} changed since the owner saw it; inspect it and ask for consent again"
                     )
+            timeout = raw_erase_timeout(seen.region_bytes, seen.erase_bytes)
+            if prepared.scrub:
+                timeout += 2.0 * seen.region_bytes / (1024**2)
             replacement = await self._exchange(
                 build_store_initialize_command(ref, seen.state, scrub=prepared.scrub),
                 lambda data: parse_store_initialize(data, ref),
-                timeout=max(_MIN_ERASE_TIMEOUT_S, raw_erase_timeout(seen.region_bytes, seen.erase_bytes)),
+                timeout=max(_MIN_ERASE_TIMEOUT_S, timeout),
             )
             self._forget(ref)
             return self._issue(replacement)

@@ -19,6 +19,7 @@ from opendisplay import (
     DitherMode,
     ImageEncodingError,
     InvalidResponseError,
+    NamedStoreIdentity,
     OpenDisplayConnectionError,
     OpenDisplayDevice,
     OpenDisplayTimeoutError,
@@ -159,8 +160,7 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     info = _info(
         flags=_FLAGS | StoreFlag.WRITE_NAMED,
         backend=StoreBackend.SD if restart else StoreBackend.RAW,
-        stride=32768,
-        erase=8192,
+        stride=47 * 4096,
     )
     mode = dict(mode=1, passes=3, scheme=SCHEME_BWRY16)
     detail = _qualified_detail(1, state=0x00, status=7, **mode) if restart else _qualified_detail(1)
@@ -178,6 +178,8 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     )
     async with device:
         ref = await _ref(device)
+        # 90% of 410 s covers a head erase and the transfer, but not three START erases.
+        device._channel.session.timeout_s = 410
         fingerprint = 0x9A02D9FC if restart else None
         if render:
             rendered = await device.stores.store_drive_image(
@@ -208,7 +210,8 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     assert (zlib.decompress(data[2:]) if compressed else data[2:]) == frames
     assert end == _H("00 72 00")
     assert verify == _H("00 58 04") + _REF + _SLOT
-    assert ble.read_response.await_args_list[-5].kwargs["timeout"] == pytest.approx(20.0 if restart else 24.8)
+    waits = [call.kwargs["timeout"] for call in ble.read_response.await_args_list[-5:-1]]
+    assert waits == pytest.approx([20.0 if restart else 38.8, 90, 90, 130])
 
 
 @pytest.mark.parametrize(
@@ -453,6 +456,47 @@ def _slot_page(start: int, states: list[int]) -> bytes:
         + bytes([start, len(states)])
         + b"".join(struct.pack("<BBI", start + i, state, 0) for i, state in enumerate(states))
     )
+
+
+@pytest.mark.parametrize("render", [False, True], ids=["prepared", "automatic"])
+@pytest.mark.parametrize("stage", ["start", "end", "completion"])
+async def test_named_timeout_preserves_selected_store_and_expected_occupant(render, stage):
+    config, frames = _prepared_named()
+    info = _info(flags=_FLAGS | StoreFlag.SLOT_LIST | StoreFlag.WRITE_NAMED)
+    placement = [_config_reply(config), _slot_page(0, [0xFC, 0xFF, 0xFF, 0xFF, 0xFF])] if render else []
+    replies = [_start_ack(_H("00 85"), _H("01 03 7F")), *_DATA_END_COMPLETE]
+    lost = {"start": 0, "end": 2, "completion": 3}[stage]
+    device, ble = _setup(
+        info,
+        _config_reply(config),
+        *placement,
+        *(_qualified_detail(i) for i in (1, 2, 3)),
+        *replies[:lost],
+        OpenDisplayTimeoutError("lost reply"),
+        info=info,
+    )
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(OpenDisplayTimeoutError, match="lost reply") as failure:
+            if render:
+                await device.stores.store_drive_image(
+                    ref,
+                    None,
+                    Image.new("RGB", (8, 2)),
+                    mode="colour16",
+                    dither_mode=DitherMode.NONE,
+                )
+            else:
+                await device.stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16)
+        assert failure.value.named_store_attempt == NamedStoreIdentity(
+            1, 1, 3, SCHEME_BWRY16, zlib.crc32(frames), store_id=2
+        )
+        assert any("store 2 slot 1" in note for note in failure.value.__notes__)
+        assert not ble.is_connected
+        ble.disconnect.assert_awaited_once()
+    commands = _commands(ble)
+    assert sum(cmd.startswith(_H("00 58 08")) for cmd in commands) == 1
+    assert commands[-1].startswith(_H("00 58 08") if stage == "start" else _H("00 72"))
 
 
 async def test_rendered_upload_selects_first_run_across_pages_and_keeps_playback_restrictions():
