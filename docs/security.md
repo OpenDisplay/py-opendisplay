@@ -15,9 +15,11 @@ profile 01/01 on the connected link. Update older firmware first. If your target
 no compatible build, new claiming is unavailable. Existing owners can continue to
 authenticate with their saved SEC2 keys.
 
-Configure the panel over BLE first or use a working factory configuration. Select
-the display with `opendisplay claim --device OD4064C9`, type the six digits on the
-panel into the hidden prompt and press Enter. The display can take a minute to draw.
+Configure the panel over BLE first or use a working factory configuration. Run
+`opendisplay claim --device OD4064C9` or `opendisplay setup --device OD4064C9 --claim`.
+Press **1** to select the eligible display. When Ready appears, type the six digits
+on the panel into the hidden prompt and press Enter. Esc cancels at either prompt.
+The display can take a minute to draw.
 The first two mismatches allow another entry on the same link and code. A third
 ends the attempt. The display grants 120 seconds at Ready. The host reserves two
 seconds for delivery and allows at least 30 seconds after each correction prompt.

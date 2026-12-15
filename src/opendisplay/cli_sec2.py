@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import re
-import sys
-import warnings
 from pathlib import Path
 from typing import Any, Final
 
+from .cli_claim import claim_display
 from .cli_common import (
     _add_device_options,
     _add_key_store_option,
@@ -23,7 +21,6 @@ from .cli_common import (
 from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
-from .sec2.claim import Eligibility, InvalidClaimCode, claim_time
 from .sec2.keystore import JsonFileKeyStore
 
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
@@ -130,43 +127,13 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
-def _require_claim_terminal() -> None:
-    """Check the input path before requesting a draw."""
-    if sys.stdin is None or not sys.stdin.isatty():
-        raise OpenDisplayError("Claiming requires an interactive terminal with private input")
-
-
-def _claim_input(remaining: float) -> str:
-    """Refuse getpass's echoing fallback."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        try:
-            return getpass.getpass(f"Enter the 6-digit code on the display ({int(remaining)}s left): ")
-        except (getpass.GetPassWarning, EOFError) as exc:
-            raise OpenDisplayError("Claiming requires a private terminal prompt") from exc
-
-
 async def _claim(kwargs: dict[str, Any]) -> None:
     try:
-        selected = claim_time()
         async with connect(**kwargs) as dev:
-            flow = await dev.security.claim(selected_at=selected)
-            if flow.availability and flow.availability.reason == Eligibility.ELIGIBLE:
-                _require_claim_terminal()
-            if refusal := await flow.start():
-                _error(f"Claim unavailable ({refusal.reason.name}, wait {refusal.wait_s}s)")
-            try:
-                while True:
-                    code = _claim_input(flow.remaining)
-                    try:
-                        if await flow.submit(code):
-                            break
-                    except InvalidClaimCode:
-                        _console.print("Enter six digits.")
-                        continue
-                    _console.print(f"The code does not match. Attempts left on this display: {3 - flow.attempts}.")
-            finally:
-                await flow.abort()
+            if dev.security.sec2_session_open:
+                _console.print("Ownership verified. This display is already claimed.")
+                return
+            await claim_display(await dev.security.claim())
     except OpenDisplayError as exc:
         _handle_ble_error(exc)
     _console.print(f"Display claimed; its key is in [bold]{kwargs['key_store'].path}[/bold]. Keep that file safe.")

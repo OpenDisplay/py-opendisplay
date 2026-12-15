@@ -15,8 +15,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
+from .cli_claim import claim_display
 from .cli_common import _add_device_options, _console, _error, _handle_ble_error, _run
-from .cli_sec2 import _claim_input, _connect_kwargs, _input, _require_claim_terminal
+from .cli_sec2 import _connect_kwargs, _input
 from .device import connect
 from .exceptions import OpenDisplayError
 from .firmware.download import ReleaseDownloader
@@ -154,13 +155,6 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     """The answer to ``request``, from the options or the terminal."""
     if isinstance(request, rq.NeedKeyChoice):
         return _ask(_KEY_CHOICE)
-    if isinstance(request, rq.NeedClaimSelection):
-        _require_claim_terminal()
-        return _ask(f"Select BLE display {request.uid} for claiming? [y/N] ")
-    if isinstance(request, rq.NeedClaimCode):
-        if request.retry:
-            _console.print("Check the six digits on the same display.")
-        return _claim_input(request.remaining_s)
     if isinstance(request, rq.NeedConfirmation):
         return _confirm(request, args)
     if isinstance(request, rq.NeedBoardChoice):
@@ -173,6 +167,8 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     if isinstance(request, rq.NeedConfig):
         path = args.config or _input("A config JSON to start from (Config Builder export): ").strip()
         return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
+    if isinstance(request, (rq.NeedClaimSelection, rq.NeedClaimCode)):
+        raise SetupError("Claim requires a live terminal session")
     _wired_install(request)
     raise _Paused
 
@@ -231,6 +227,7 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
             _console.print(_STEP_LINES.get(step, f"{step.value}..."))
 
     run.on_step = announce
+    run.on_claim = claim_display
     shown = [-1]
 
     def progress(percent: float) -> None:

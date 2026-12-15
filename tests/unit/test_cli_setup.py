@@ -48,6 +48,15 @@ def _answers(monkeypatch: pytest.MonkeyPatch, *typed: str) -> list[str]:
     return prompts
 
 
+def test_claim_requests_cannot_use_the_generic_prompt() -> None:
+    from opendisplay.setup import requests as rq
+
+    args = _args(["setup", "--device", "OD1", "--claim"])
+    for request in (rq.NeedClaimSelection("OD1"), rq.NeedClaimCode()):
+        with pytest.raises(cli_setup.SetupError, match="live terminal session"):
+            cli_setup._answer(request, args)
+
+
 def test_the_key_choice_options() -> None:
     assert _args(["setup", "--device", "OD1"]).want_key is None
     assert _args(["setup", "--device", "OD1", "--claim"]).want_key is True
@@ -129,23 +138,6 @@ async def test_a_config_file_answers_the_config_request(tmp_path: Path) -> None:
     config = cli_setup._answer(rq.NeedConfig(), _args(["setup", "--device", "OD1", "--config", str(path)]))
 
     assert config.displays[0].panel_ic_type == 0x0037
-
-
-async def test_a_claim_reads_the_code_from_the_terminal(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    world = _World(claim_mode=True, hold=True, config=_keyed())
-    _answers(monkeypatch, "yes")
-    monkeypatch.setattr(cli_setup, "_require_claim_terminal", lambda: None)
-    monkeypatch.setattr(cli_setup, "_claim_input", lambda remaining: "123 456")
-
-    await cli_setup._setup(
-        _args(["setup", "--device", "OD1", "--claim"]), open_device=_factory(world), releases=_Releases()
-    )
-
-    assert "claim_confirm" in world.calls
-    out = " ".join(capsys.readouterr().err.split())
-    assert "hold the display button" not in out and "123 456" not in out
 
 
 async def test_update_says_whether_the_device_can_roll_back_and_asks_on_a_bg22(

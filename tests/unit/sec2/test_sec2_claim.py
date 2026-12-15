@@ -103,6 +103,21 @@ def store(tmp_path):
     return JsonFileKeyStore(tmp_path / "keys.json")
 
 
+async def test_entry_poll_rejects_unexpected_control_after_duplicate_ready(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        with pytest.raises(errors.Sec2Error, match="Claim input is closed"):
+            await flow.poll_entry()
+        await flow.start()
+        peer.reply(K.READY, peer.challenge.display_nonce + peer.challenge.remaining)
+        await flow.poll_entry()
+        assert flow.phase == claim.Phase.READY
+        peer.reply(K.AUTH, b"\x03")
+        with pytest.raises(errors.Sec2FragmentError, match="Unexpected message"):
+            await flow.poll_entry()
+        assert peer.events[-1] == "cancel" and not peer.attempts
+
+
 async def test_two_late_corrections_same_code(peer, store):
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
         flow = await dev.security.claim()
