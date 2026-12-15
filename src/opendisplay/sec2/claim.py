@@ -13,6 +13,7 @@ A port of od-sec2.js ``ClaimClient`` over a transport. The order protects the us
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import secrets
@@ -33,6 +34,7 @@ from .errors import (
     Sec2DeviceError,
     Sec2Error,
     Sec2InterferenceError,
+    SecErr,
     typed_device_error,
 )
 from .keystore import KeyStore
@@ -44,6 +46,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _CMD: Final = wire.CMD_SEC_CLAIM & 0xFF
+_ACCEPT_WINDOW_S: Final = 60
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,8 @@ class ClaimFlow:  # pylint: disable=too-many-instance-attributes
         _key_pair: tuple[PrivateKey, bytes] | None = None,
         _nc: bytes | None = None,
     ) -> None:
+        #: Ask the user once to hold the button again. Return immediately so CONFIRM can poll.
+        self.on_accept_pending: Callable[[], None] | None = None
         self._on_session = on_session
         self._on_end = on_end  # claim mode ends: the device reboots into normal mode and redraws
         self._redraw_keys = redraw_keys  # BEGIN during a display pass is retried (BUSY)
@@ -175,6 +180,33 @@ class ClaimFlow:  # pylint: disable=too-many-instance-attributes
             raise ValueError("A claim without the code check needs the user to acknowledge the warning")
         return await self._confirm()
 
+    async def _send_confirm(self, tag: bytes) -> bytes | None:
+        try:
+            return await self._exchange(wire.ClaimSub.CONFIRM, tag)
+        except Sec2DeviceError as err:
+            if not (
+                self._dflags & wire.DFLAG_HOLD and err.sub == wire.ClaimSub.CONFIRM and err.err == SecErr.ACCEPT_PENDING
+            ):
+                raise
+            return None
+
+    async def _confirm_reply(self, tag: bytes) -> bytes:
+        reply = await self._send_confirm(tag)
+        if reply is not None:
+            return reply
+        # The first ACCEPT_PENDING opens one window on this connection (§ 8.9).
+        try:
+            async with asyncio.timeout(_ACCEPT_WINDOW_S):
+                if self.on_accept_pending is not None:
+                    self.on_accept_pending()
+                while True:
+                    await asyncio.sleep(1)
+                    reply = await self._send_confirm(tag)
+                    if reply is not None:
+                        return reply
+        except TimeoutError as exc:
+            raise OpenDisplayTimeoutError("Timed out waiting for the second button hold.") from exc
+
     async def _confirm(self) -> Sec2Session:
         assert self.k_dev is not None and self._code is not None
         try:
@@ -183,7 +215,7 @@ class ClaimFlow:  # pylint: disable=too-many-instance-attributes
             await self.abort()
             raise
         k_conf = kdf.key_hierarchy(self.k_dev, self._uid).k_conf
-        reply = await self._exchange(wire.ClaimSub.CONFIRM, kdf.kdf(k_conf, "OD2/claim-c", self._tc))
+        reply = await self._confirm_reply(kdf.kdf(k_conf, "OD2/claim-c", self._tc))
         if not hmac.compare_digest(reply[:16], kdf.kdf(k_conf, "OD2/claim-d", self._tc)):
             raise Sec2ClaimUnconfirmedError()
         self._store.promote(self._name, self.k_dev, uid=self._uid)

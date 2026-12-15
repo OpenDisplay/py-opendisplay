@@ -146,6 +146,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.on_step: Callable[[Step], None] | None = None
         #: Called with the percentage (0-100) of an install over USB sent so far.
         self.on_progress: Callable[[float], None] | None = None
+        #: Prompt for the second button hold without interrupting the live claim.
+        self.on_accept_pending: Callable[[], None] | None = None
 
     # ── making, saving, answering ────────────────────────────────────────────
 
@@ -606,6 +608,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 await flow.abort()  # run again without an answer: start the claim over
                 return
             try:
+                flow.on_accept_pending = self.on_accept_pending
                 await flow.confirm(code)
                 self._claim_retry = False
             except Sec2CodeMismatchError:

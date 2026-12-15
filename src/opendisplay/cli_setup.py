@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from .cli_common import _add_device_options, _console, _error, _handle_ble_error, _run
-from .cli_sec2 import _connect_kwargs, _input
+from .cli_sec2 import _connect_kwargs, _input, _prompt_claim_hold
 from .device import connect
 from .exceptions import OpenDisplayError
 from .firmware.download import ReleaseDownloader
@@ -237,6 +237,7 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
             _console.print(_STEP_LINES.get(step, f"{step.value}..."))
 
     run.on_step = announce
+    run.on_accept_pending = _prompt_claim_hold
     shown = [-1]
 
     def progress(percent: float) -> None:

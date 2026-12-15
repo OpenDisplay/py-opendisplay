@@ -53,6 +53,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
     target: int = FirmwareTarget.ESP32
     state: SecState = SecState.UNCLAIMED
     claim_mode: bool = False
+    hold: bool = False
     fresh: bool = False
     key_legacy: bool = False
     config: GlobalConfig | None = None
@@ -92,6 +93,8 @@ class _Flow:
         if "".join(typed.split()) != self.world.code:  # as kdf.normalize_typed_code ignores spaces
             await self.abort()  # as ClaimFlow.confirm does
             raise Sec2CodeMismatchError()
+        if self.world.hold:
+            self.on_accept_pending()
         self.world.calls.append("claim_confirm")
         self.world.state, self.world.claim_mode, self.world.fresh = SecState.CLAIMED, False, False
 

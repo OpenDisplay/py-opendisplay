@@ -25,6 +25,7 @@ class SecErr(IntEnum):
     ATTEMPTS_EXHAUSTED = 0x0D
     LOCKED = 0x0E
     WRONG_TRANSPORT = 0x0F
+    ACCEPT_PENDING = 0x10
 
 
 class Sec2Error(ProtocolError):
