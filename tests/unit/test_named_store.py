@@ -16,6 +16,7 @@ from opendisplay import (
 )
 from opendisplay.device.channel import SecureChannel
 from opendisplay.device.imaging import prepare_multipass
+from opendisplay.models.panel_drive import PACKET_TYPE_DISPLAY_MODE
 from opendisplay.protocol.commands import build_write_config_command
 from opendisplay.protocol.config_serializer import serialize_config
 from opendisplay.protocol.responses import parse_read_ident
@@ -77,6 +78,24 @@ async def test_clear_config_warns_without_probing_media(fake_transport, named_co
         await dev.clear_config()
     assert fake.written == [_H("00 40"), _H("00 45")]
     assert "can make stored images unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("removed_mode", [0, 1], ids=["single-pass", "multi-pass"])
+async def test_config_edit_warns_only_for_affected_multi_pass_modes(fake_transport, named_config, caplog, removed_mode):
+    packets = [
+        packet
+        for packet in named_config.length_prefixed_packets
+        if packet.packet_type != PACKET_TYPE_DISPLAY_MODE or packet.body[1] != removed_mode
+    ]
+    proposed = dataclasses.replace(named_config, length_prefixed_packets=packets)
+    first, chunks = build_write_config_command(serialize_config(proposed))
+    fake = fake_transport([_IDENT, _config_reply(named_config), _H("00 41"), *([_H("00 42")] * len(chunks))])
+    async with _device(fake, named_config) as dev:
+        await dev.read_ident()
+        await dev.write_config(proposed)
+    assert fake.written == [_H("00 46"), _H("00 40"), first, *chunks]
+    warnings = [message for message in caplog.messages if "images" in message]
+    assert warnings == (["Stored multi-pass images using mode colour16 may become unavailable"] if removed_mode else [])
 
 
 async def test_identical_config_skips_named_inventory(fake_transport, named_config, caplog):

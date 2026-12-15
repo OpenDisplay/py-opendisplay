@@ -499,6 +499,53 @@ async def test_named_timeout_preserves_selected_store_and_expected_occupant(rend
     assert commands[-1].startswith(_H("00 58 08") if stage == "start" else _H("00 72"))
 
 
+@pytest.mark.parametrize(("slot", "fingerprint"), [(None, 1), (1, -1), (1, 1 << 32)])
+async def test_rendered_restart_requires_explicit_slot_and_valid_fingerprint(slot, fingerprint):
+    device, ble = _setup(info=_info(flags=_FLAGS | StoreFlag.WRITE_NAMED, backend=StoreBackend.SD))
+    async with device:
+        ref = await _ref(device)
+        before = _commands(ble)
+        with pytest.raises(ValueError, match="explicit slot and a four-byte fingerprint"):
+            await device.stores.store_drive_image(
+                ref, slot, Image.new("RGB", (8, 2)), mode="colour16", restart_fingerprint=fingerprint
+            )
+        assert _commands(ble) == before
+
+
+@pytest.mark.parametrize("render", [False, True], ids=["prepared", "rendered"])
+async def test_named_upload_requires_current_device_identity(render):
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    device, ble = _setup(info, info=info)
+    async with device:
+        ref = await _ref(device)
+        device._ident = None
+        with pytest.raises(ProtocolError, match="current device identity"):
+            if render:
+                await device.stores.store_drive_image(ref, 1, Image.new("RGB", (8, 2)), mode="colour16")
+            else:
+                _, frames = _prepared_named()
+                await device.stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16)
+    assert _commands(ble)[-1] == _H("00 58 02 02")
+
+
+@pytest.mark.parametrize("can_list", [False, True], ids=["no-list", "fragmented"])
+async def test_automatic_placement_requires_a_known_contiguous_run(can_list):
+    config, _ = _prepared_named()
+    flags = _FLAGS | StoreFlag.WRITE_NAMED
+    pages = []
+    if can_list:
+        flags |= StoreFlag.SLOT_LIST
+        pages = [_slot_page(0, [0xFF, 0xFF, 0xFC, 0xFF, 0xFF])]
+    info = _info(flags=flags)
+    device, ble = _setup(info, _config_reply(config), _config_reply(config), *pages, info=info)
+    async with device:
+        ref = await _ref(device)
+        reason = "No reusable run of 3 slots on store 2" if can_list else "requires SLOT_LIST"
+        with pytest.raises(ProtocolError, match=reason):
+            await device.stores.store_drive_image(ref, None, Image.new("RGB", (8, 2)), mode="colour16")
+    assert _commands(ble)[-1] == (_H("00 58 03") + _REF + _H("00 20") if can_list else _H("00 40"))
+
+
 async def test_rendered_upload_selects_first_run_across_pages_and_keeps_playback_restrictions():
     config, frames = _prepared_named()
     info = _info(flags=_FLAGS | StoreFlag.SLOT_LIST | StoreFlag.WRITE_NAMED)
