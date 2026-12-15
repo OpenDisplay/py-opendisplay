@@ -5,14 +5,14 @@ from __future__ import annotations
 import secrets
 
 import pytest
-from refdevice import RefDevice
+from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
 from opendisplay import DeviceKey, LegacyKey, OpenDisplayDevice
 from opendisplay.exceptions import NoStoredConfigError, Sec2RequiredError
 from opendisplay.models.profile import Generation
 from opendisplay.sec2 import errors
-from opendisplay.sec2.keystore import MemoryKeyStore
+from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore, owner_slot
 from opendisplay.sec2.wire import SecState
 
 NAME = "OD4064C9"
@@ -130,29 +130,27 @@ async def test_without_a_store_a_migrated_key_is_not_rotated(caplog: pytest.LogC
     assert "not rotating" in caplog.text.lower()
 
 
-async def test_claim_rotate_and_unclaim_through_device_security() -> None:
-    device = RefDevice(claim_mode=True)
-    store = MemoryKeyStore()
+async def test_claim_rotate_and_unclaim_through_device_security(tmp_path) -> None:
+    device = ClaimPeer()
+    store = JsonFileKeyStore(tmp_path / "keys.json")
 
     async with opendisplay.connect(transport=device, key_store=store) as dev:
         flow = await dev.security.claim()
-        await flow.begin()
-        code = await flow.exchange_nonces()
-        assert code.code == device.shown_code
-        await flow.confirm(code.display)
+        await flow.start()
+        assert await flow.submit("004729")
         assert dev.security.sec2_session_open and device.claimed
-        assert store.keys_to_try(NAME) == [device.k_dev]
+        assert store.keys_to_try(owner_slot(device.uid)) == [device.k_dev]
         with pytest.raises(NoStoredConfigError):  # answered under the claim's session
             await dev.config.read()
         assert len(device.written[-1]) == 18  # sealed: [00][40][ctr:4][tag:12]
 
         old = device.k_dev
         new = await dev.security.rotate_key()
-        assert new == device.k_dev != old and store.keys_to_try(NAME) == [new]
+        assert new == device.k_dev != old and store.keys_to_try(owner_slot(device.uid)) == [new]
         assert dev.security.sec2_session_open
 
         await dev.security.unclaim()
-        assert not device.claimed and store.keys_to_try(NAME) == []
+        assert not device.claimed and store.keys_to_try(owner_slot(device.uid)) == []
         assert not dev.security.sec2_session_open
 
 

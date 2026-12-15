@@ -11,6 +11,7 @@ import hmac
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
@@ -141,9 +142,19 @@ class Sec2Session:  # pylint: disable=too-many-instance-attributes
         return frame_eff - H2D_OVERHEAD - 1
 
 
-async def send_fragments(transport: Transport, cmd_lo: int, sub: int, body: bytes, frag_max: int) -> None:
+async def send_fragments(
+    transport: Transport,
+    cmd_lo: int,
+    sub: int,
+    body: bytes,
+    frag_max: int,
+    *,
+    require_link: Callable[[], None] | None = None,
+) -> None:
     """Send one handshake message as fragments, each a write-with-response (§ 3.3)."""
     for frame in wire.fragment(cmd_lo, sub, body, frag_max):
+        if require_link:
+            require_link()
         await transport.write_command(frame, response=True)
 
 
@@ -169,6 +180,7 @@ async def authenticate(  # pylint: disable=too-many-arguments
     frag_max: int = wire.FRAG_MAX_MIN,
     _key_pair: tuple[PrivateKey, bytes] | None = None,
     _nc: bytes | None = None,
+    require_link: Callable[[], None] | None = None,
 ) -> Sec2Session:
     """Open a session with a claimed device: SEC_AUTH HELLO, then FINISH (§ 9.2, § 9.3).
 
@@ -186,12 +198,14 @@ async def authenticate(  # pylint: disable=too-many-arguments
     nc = _nc if _nc is not None else secrets.token_bytes(16)
     try:
         hello_body = bytes([wire.VERSION, frag_max]) + qc + nc
-        await send_fragments(transport, cmd_lo, wire.AuthSub.HELLO, hello_body, frag_max)
+        await send_fragments(transport, cmd_lo, wire.AuthSub.HELLO, hello_body, frag_max, require_link=require_link)
         hello = await receive(transport, cmd_lo, wire.AuthSub.HELLO, frag_max)
         dflags, qd, nd = hello[0], hello[1:65], hello[65:81]
         ta = kdf.auth_transcript(dflags, uid, qc, qd, nc, nd)
         prk = kdf.extract(kdf.key_hierarchy(k_dev, uid).k_ext, ecdh(private, qd))
-        await send_fragments(transport, cmd_lo, wire.AuthSub.FINISH, kdf.kdf(prk, "OD2/auth-c", ta), frag_max)
+        await send_fragments(
+            transport, cmd_lo, wire.AuthSub.FINISH, kdf.kdf(prk, "OD2/auth-c", ta), frag_max, require_link=require_link
+        )
         finish = await receive(transport, cmd_lo, wire.AuthSub.FINISH, frag_max)
     except Sec2DeviceError as err:
         raise typed_device_error(err) from err

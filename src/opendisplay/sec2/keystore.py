@@ -1,13 +1,13 @@
 """Where SEC2 device keys live: the caller's ``KeyStore`` (SECURITY_V2.md § 8.8).
 
-Per device (by advertised name, e.g. ``"OD4064C9"``; the uid is recorded once known) a store
+Per device (full UID for new claims, advertised name for legacy records) a store
 keeps one **confirmed** key and a list of **candidates**. The rules, mirrored from the website's
 od-keystore.js:
 
 - a key is removed only by :meth:`KeyStore.forget` (an explicit user action, or an authenticated
   unclaim) or when another key has completed an authenticated handshake (:meth:`promote`);
   a refusal, silence or any unauthenticated reply never removes a key;
-- :meth:`stage` stores a key that is about to become the device's only key (claim, rotation) and
+- :meth:`stage` stores a key that is about to become the device's only key (rotation) and
   proves it is stored before the caller lets the device take it;
 - :meth:`keys_to_try` returns at most three keys, the confirmed one first.
 
@@ -22,9 +22,14 @@ import contextlib
 import copy
 import json
 import os
+import stat
+import tempfile
 import time
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, runtime_checkable
 
 from .errors import Sec2StorageError
 
@@ -60,10 +65,77 @@ class KeyStore(Protocol):
         """Remove every key for ``name`` (explicit user action, or an authenticated unclaim)."""
 
 
+def owner_slot(uid: bytes) -> str:
+    """Reserved device index for a verified full UID."""
+    if len(uid) != 8:
+        raise ValueError("An owner UID must be eight bytes")
+    return "uid:" + uid.hex()
+
+
+@dataclass(frozen=True)
+class PendingClaim:
+    """A recoverable credential. Never store the code or PAKE state."""
+
+    uid: bytes
+    transaction: bytes
+    key: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        owner_slot(self.uid)
+        _check_key(self.key)
+        if len(self.transaction) != 28 or self.transaction[:4] == bytes(4):
+            raise ValueError("Invalid claim transaction")
+
+
+@runtime_checkable
+class ClaimStore(KeyStore, Protocol):
+    """Additional durable operations for hosts supporting new claims."""
+
+    def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
+        """Return an atomic update conditional on the current selection still matching."""
+
+    def check_claim_storage(self) -> None:
+        """Fail before Start if durable, account-private storage is unavailable."""
+
+    def pending_claims(self, uid: bytes) -> list[PendingClaim]:
+        """All pending transactions for this UID, newest first."""
+
+    def stage_claim(self, claim: PendingClaim) -> None:
+        """Atomically retain and read back the exact credential before commit."""
+
+    def promote_claim(self, claim: PendingClaim) -> None:
+        """After mutual authentication only, confirm and retire this and older transactions."""
+
+    def discard_claim(self, claim: PendingClaim, *, accept_loss_of_access: bool) -> None:
+        """Discard exactly one transaction after an explicit warning."""
+
+
 def _check_key(key: bytes) -> str:
     if len(key) != KEY_LEN:
         raise ValueError(f"A device key is {KEY_LEN} bytes, got {len(key)}")
     return key.hex()
+
+
+type OwnerUpdate = Callable[[str, bytes | None], None]
+
+
+def prepare_owner_update(store: KeyStore, name: str, uid: bytes | None) -> OwnerUpdate:
+    """Bind a successful handshake, rotation or release to the selected credentials."""
+    if isinstance(store, (_DocumentKeyStore, ClaimStore)):
+        return store.owner_update(name, uid)
+
+    def update(index: str, key: bytes | None) -> None:
+        if key is None:
+            store.forget(index)
+        else:
+            store.promote(index, key, uid=uid)
+
+    return update
+
+
+# asyncio.to_thread copies the calling context. A timed-out worker must recheck
+# the live promotion deadline before writing or retiring a recoverable credential.
+promotion_check: ContextVar[Callable[[], None]] = ContextVar("promotion_check", default=lambda: None)
 
 
 class _DocumentKeyStore:
@@ -84,7 +156,15 @@ class _DocumentKeyStore:
         record = self._document()["devices"].get(name)
         return copy.deepcopy(record) if record is not None else None
 
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        yield
+
     def _update(self, name: str, change: Any) -> None:
+        with self._locked():
+            self._update_locked(name, change)
+
+    def _update_locked(self, name: str, change: Any) -> None:
         if not name:
             raise ValueError("device name required")
         document = self._document()
@@ -137,8 +217,55 @@ class _DocumentKeyStore:
         if record is None or all(c["key"] != hex_key for c in record["candidates"]):
             raise Sec2StorageError("the staged key did not read back")
 
+    def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
+        """Guard the verified owner and selected candidate, preserving concurrent imports."""
+        slot = owner_slot(uid) if uid is not None else None
+        binding = uid.hex() if uid is not None else None
+
+        def owners(devices: dict[str, Any]) -> dict[str, tuple[str | None, str | None]]:
+            return {
+                index: (record.get("uid"), record.get("confirmed"))
+                for index, record in devices.items()
+                if (index in (slot, name) or (binding and record.get("uid") == binding))
+                and (record.get("uid") or record.get("confirmed"))
+            }
+
+        selected = self._document()["devices"]
+        verified = owners(selected)
+
+        def update(index: str, key: bytes | None) -> None:
+            confirmed = _check_key(key) if key is not None else None
+            if confirmed and verified.get(index) == (binding, confirmed):
+                return
+            previous = {c["key"]: c for c in selected.get(index, {}).get("candidates", [])}
+            with self._locked():
+                document = self._document()
+                devices = document["devices"]
+                if verified != owners(devices):
+                    return
+                record = devices.get(index, {"name": index, "uid": None, "candidates": []})
+                current = record["candidates"]
+                if confirmed in previous and previous[confirmed] not in current:
+                    return
+                # Only retire candidates known when the operation began.
+                remaining = [c for c in current if previous.get(c["key"]) != c and c["key"] != confirmed]
+                if confirmed is None and not remaining:
+                    devices.pop(index, None)
+                else:
+                    record.update(confirmed=confirmed, candidates=remaining)
+                    if binding:
+                        record["uid"] = binding
+                    devices[index] = record
+                self._save(document)
+
+        return update
+
     def promote(self, name: str, key: bytes, *, uid: bytes | None = None) -> None:
         """See :class:`KeyStore`."""
+        with self._locked():
+            self._promote_locked(name, key, uid)
+
+    def _promote_locked(self, name: str, key: bytes, uid: bytes | None) -> None:
         hex_key = _check_key(key)
 
         def change(record: dict[str, Any]) -> None:
@@ -147,10 +274,14 @@ class _DocumentKeyStore:
             if uid is not None:
                 record["uid"] = uid.hex()
 
-        self._update(name, change)
+        self._update_locked(name, change)
 
     def forget(self, name: str) -> None:
         """See :class:`KeyStore`."""
+        with self._locked():
+            self._forget_locked(name)
+
+    def _forget_locked(self, name: str) -> None:
         document = self._document()
         if document["devices"].pop(name, None) is not None:
             self._save(document)
@@ -195,23 +326,141 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def _save(self, document: dict[str, Any]) -> None:
         text = json.dumps(document, indent=2, sort_keys=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 file.write(text)
                 file.flush()
                 os.fsync(file.fileno())
+            # The promotion deadline may expire while syncing either temporary file.
+            promotion_check.get()()
             os.replace(tmp, self.path)
+            tmp = None
             dir_fd = os.open(self.path.parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
         except OSError as err:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
             raise Sec2StorageError(f"the key store {self.path} could not be written: {err}") from err
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
         if self.path.read_text(encoding="utf-8") != text:
             raise Sec2StorageError(f"the key store {self.path} did not read back")
+
+    @contextlib.contextmanager
+    def _locked(self, *, wait: bool = True) -> Iterator[None]:
+        # Serialize the entire read-modify-replace cycle, including ordinary rotation.
+        # The inode of the JSON file changes on each atomic replace.
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise Sec2StorageError("Could not lock or update the credential store") from exc
+
+    def _private(self) -> None:
+        if os.name != "posix":
+            raise Sec2StorageError("Claim storage requires account access controls")
+        directory = self.path.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+            raise Sec2StorageError("Claim storage needs a directory writable only by its owner")
+        if self.path.is_symlink():
+            raise Sec2StorageError("Claim storage cannot be a symbolic link")
+        if self.path.exists():
+            info = self.path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise Sec2StorageError("Claim storage needs a private file (mode 0600)")
+
+    def check_claim_storage(self) -> None:
+        """Exercise the full durable write path before Start."""
+        with self._locked(wait=False):
+            self._private()
+            document = self._document()
+            if not isinstance(document.get("devices"), dict) or not isinstance(
+                document.get("pending_claims", {}), dict
+            ):
+                raise Sec2StorageError("Invalid claim store")
+            self._save(document)
+            self._private()
+
+    def owner_index(self, uid: bytes) -> str | None:
+        """Find a verified UID even if its original named record predates UID indexing."""
+        slot = owner_slot(uid)
+        devices = self._document()["devices"]
+        if devices.get(slot, {}).get("uid") == uid.hex():
+            return slot
+        for name, record in devices.items():
+            if not name.startswith("uid:") and record.get("uid") == uid.hex():
+                return str(name)
+        return None
+
+    def pending_claims(self, uid: bytes) -> list[PendingClaim]:
+        """Return all pending transactions for one full UID, including after a restart."""
+        rows = self._document().get("pending_claims", {}).get(owner_slot(uid), [])
+        return [
+            PendingClaim(uid, bytes.fromhex(row["transaction"]), bytes.fromhex(row["key"])) for row in reversed(rows)
+        ]
+
+    def stage_claim(self, claim: PendingClaim) -> None:
+        """Append without evicting another possibly committed key."""
+        with self._locked(wait=False):
+            self._private()
+            document = self._document()
+            rows = document.setdefault("pending_claims", {}).setdefault(owner_slot(claim.uid), [])
+            if any(row["transaction"] == claim.transaction.hex() for row in rows):
+                raise Sec2StorageError("Duplicate claim transaction")
+            rows.append({"transaction": claim.transaction.hex(), "key": claim.key.hex()})
+            self._save(document)
+            if claim not in self.pending_claims(claim.uid):
+                raise Sec2StorageError("Staged claim did not read back")
+
+    def promote_claim(self, claim: PendingClaim) -> None:
+        """Keep pending through durable owner readback. A later transaction stays pending."""
+        with self._locked(wait=False):
+            self._private()
+            slot = owner_slot(claim.uid)
+            pending = self.pending_claims(claim.uid)
+            if claim not in pending:
+                raise Sec2StorageError("Stale claim promotion")
+            document = self._document()
+            check = promotion_check.get()
+            check()
+            document["devices"][slot] = {
+                "name": slot,
+                "uid": claim.uid.hex(),
+                "confirmed": claim.key.hex(),
+                "candidates": [],
+            }
+            self._save(document)
+            if self.uid(slot) != claim.uid or self.confirmed(slot) != claim.key:
+                raise Sec2StorageError("Verified owner did not read back")
+            check()
+            document["pending_claims"][slot] = document["pending_claims"][slot][len(pending) - pending.index(claim) :]
+            self._save(document)
+
+    def discard_claim(self, claim: PendingClaim, *, accept_loss_of_access: bool) -> None:
+        """Explicit removal may permanently lose access to this display."""
+        if not accept_loss_of_access:
+            raise Sec2StorageError("Discarding this key may permanently lose access to the display")
+        with self._locked(wait=False):
+            self._private()
+            document = self._document()
+            rows = document.get("pending_claims", {}).get(owner_slot(claim.uid), [])
+            row = {"transaction": claim.transaction.hex(), "key": claim.key.hex()}
+            if row in rows:
+                rows.remove(row)
+                self._save(document)

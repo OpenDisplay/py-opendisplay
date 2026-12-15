@@ -103,7 +103,7 @@ While a display redraws its panel it goes silent: no advertisements, and command
 the refresh ends. A colour (Spectra) panel takes about 30 s. This is the firmware's design, so the
 library waits for it:
 
-- After the library itself makes the panel redraw (a config write, `reboot()`, the end of a claim,
+- After the library itself makes the panel redraw (a config write, `reboot()`, leaving legacy claim mode,
   a key rotation while the key is shown on screen), the next replies, scans and connects to that
   display wait up to 60 s for it, in the same process. A command is never sent twice: the firmware
   answers it after the refresh. Waiting ends as soon as the display answers.

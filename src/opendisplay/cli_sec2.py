@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import re
+import sys
+import warnings
 from pathlib import Path
 from typing import Any, Final
 
@@ -20,18 +23,9 @@ from .cli_common import (
 from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
-from .sec2.errors import Sec2CodeMismatchError
+from .sec2.claim import Eligibility, InvalidClaimCode, claim_time
 from .sec2.keystore import JsonFileKeyStore
 
-_CODE_PROMPT: Final = (
-    "Enter the 6-digit code that now appears on the display. It can take up to a minute. If a code was already "
-    "showing before you started, stop: someone else is claiming this display.\nCode: "
-)
-_NO_SCREEN_PROMPT: Final = (
-    "This display reports that it has no screen, so its code cannot be checked. Claiming is then protected only "
-    "by claim mode, which you started on the device. Continue only if the display really has no screen and "
-    "nobody you distrust is nearby. Type 'yes' to continue: "
-)
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
 _EXPORT_PROMPT: Final = (
     "Anyone who has this key can change the display, update its firmware, and read your WiFi password "
@@ -61,7 +55,7 @@ def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register ``claim``, ``unclaim`` and ``rotate-key``."""
-    claim = subparsers.add_parser("claim", help="Claim a firmware 3.0 display in claim mode and keep its new key")
+    claim = subparsers.add_parser("claim", help="Claim a compatible display over direct BLE and keep its new key")
     _add_device_options(claim)
     claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args))))
 
@@ -77,7 +71,9 @@ def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     key = subparsers.add_parser("key", help="Move a firmware 3.0 device key to or from another client")
     actions = key.add_subparsers(dest="key_action", required=True)
     export = actions.add_parser("export", help="Print a display's confirmed key (to give to another client)")
-    export.add_argument("--device", required=True, metavar="NAME", help="Display name as in the key store (OD...)")
+    export.add_argument(
+        "--device", required=True, metavar="NAME", help="Store index (uid: followed by 16 hex digits, or a legacy name)"
+    )
     export.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     _add_key_store_option(export)
     export.set_defaults(func=_cmd_key_export)
@@ -134,29 +130,43 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
-def _prompt_claim_hold() -> None:
-    _console.print(
-        "You have 60 seconds to accept. Once any refresh finishes, keep the button released for 3 seconds, "
-        "then hold the display button again for about 5 seconds and release it."
-    )
+def _require_claim_terminal() -> None:
+    """Check the input path before requesting a draw."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        raise OpenDisplayError("Claiming requires an interactive terminal with private input")
+
+
+def _claim_input(remaining: float) -> str:
+    """Refuse getpass's echoing fallback."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(f"Enter the 6-digit code on the display ({int(remaining)}s left): ")
+        except (getpass.GetPassWarning, EOFError) as exc:
+            raise OpenDisplayError("Claiming requires a private terminal prompt") from exc
 
 
 async def _claim(kwargs: dict[str, Any]) -> None:
     try:
+        selected = claim_time()
         async with connect(**kwargs) as dev:
-            flow = await dev.security.claim()
-            flow.on_accept_pending = _prompt_claim_hold
-            await flow.begin()
-            code = await flow.exchange_nonces()
-            if code.has_panel:
-                await flow.confirm(_input(_CODE_PROMPT))
-            elif _input(_NO_SCREEN_PROMPT).strip().lower() == "yes":
-                await flow.confirm_without_code(acknowledged=True)
-            else:
+            flow = await dev.security.claim(selected_at=selected)
+            if flow.availability and flow.availability.reason == Eligibility.ELIGIBLE:
+                _require_claim_terminal()
+            if refusal := await flow.start():
+                _error(f"Claim unavailable ({refusal.reason.name}, wait {refusal.wait_s}s)")
+            try:
+                while True:
+                    code = _claim_input(flow.remaining)
+                    try:
+                        if await flow.submit(code):
+                            break
+                    except InvalidClaimCode:
+                        _console.print("Enter six digits.")
+                        continue
+                    _console.print(f"The code does not match. Attempts left on this display: {3 - flow.attempts}.")
+            finally:
                 await flow.abort()
-                _error("Not claimed.")
-    except Sec2CodeMismatchError as exc:
-        _error(str(exc))
     except OpenDisplayError as exc:
         _handle_ble_error(exc)
     _console.print(f"Display claimed; its key is in [bold]{kwargs['key_store'].path}[/bold]. Keep that file safe.")

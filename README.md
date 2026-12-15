@@ -90,7 +90,7 @@ opendisplay export-config --device AA:BB:CC:DD:EE:FF config.json
 opendisplay write-config --device AA:BB:CC:DD:EE:FF config.json
 opendisplay setup --device OD4064C9 --claim       # set up a 3.0 display (or move a 2.x one)
 opendisplay update --device OD4064C9             # firmware 3.x update from the latest release
-opendisplay claim --device OD4064C9               # firmware 3.0 security
+opendisplay claim --device OD4064C9               # direct BLE, compatible claim firmware required
 ```
 
 The full command reference is [docs/cli.md](docs/cli.md).
@@ -103,7 +103,7 @@ The full command reference is [docs/cli.md](docs/cli.md).
 | [docs/drive-modes.md](docs/drive-modes.md)                         | Firmware 3.0 drive modes, rectangle/hold-code updates, `PartialState`   |
 | [docs/device-api.md](docs/device-api.md)                           | The `Device` API and the legacy `OpenDisplayDevice` facade: config, sensors, NFC, LED/buzzer, deep sleep, raw commands |
 | [docs/discovery-and-connection.md](docs/discovery-and-connection.md)| BLE and LAN discovery, advertisement parsing, connection reliability, Home Assistant |
-| [docs/security.md](docs/security.md)                               | Firmware 2.x encryption, firmware 3.0 claiming and key management        |
+| [docs/security.md](docs/security.md)                               | Firmware 2.x encryption, BLE claiming and SEC2 key management        |
 | [docs/firmware-updates.md](docs/firmware-updates.md)               | Moving to firmware 3.0, `setup`/`upgrade`, 3.x SMP updates, 2.x OTA      |
 | [docs/cli.md](docs/cli.md)                                         | Full `opendisplay` CLI reference                                          |
 | [docs/palettes.md](docs/palettes.md)                               | Adding a measured colour palette for a panel                            |

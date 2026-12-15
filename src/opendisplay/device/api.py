@@ -40,7 +40,7 @@ from ..models.profile import DeviceProfile, build_profile, find_drive_mode
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
-from ..sec2.keystore import KeyStore
+from ..sec2.keystore import KeyStore, PendingClaim
 from ..sec2.wire import SecState
 from .drive_write import (
     RectWrite,
@@ -670,7 +670,10 @@ class Device:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.legacy.__aexit__(None, None, None)
+        try:
+            await self.security.abort_claim()
+        finally:
+            await self.legacy.__aexit__(None, None, None)
 
 
 def connect(  # pylint: disable=too-many-arguments
@@ -686,6 +689,7 @@ def connect(  # pylint: disable=too-many-arguments
     encryption_key: bytes | None = None,
     timeout: float = 10.0,
     key_store: KeyStore | None = None,
+    pending_claim: PendingClaim | None = None,
     rotate_legacy_key: bool = True,
     config: GlobalConfig | None = None,
 ) -> Device:
@@ -708,6 +712,7 @@ def connect(  # pylint: disable=too-many-arguments
         timeout: Link operation timeout in seconds.
         key_store: Where firmware 3.0 device keys live: tried on connect (at most three), and
             where a claim or a rotation keeps its new key. See ``opendisplay.sec2.keystore``.
+        pending_claim: Recover only this stored transaction on its original UID over BLE.
         rotate_legacy_key: Rotate a key that a 3.0 device migrated from 2.x to a
             device-generated one after the first session (needs ``key_store``; default True).
         config: The device's config as ``config.cached`` gave it on an earlier connection, to
@@ -735,5 +740,11 @@ def connect(  # pylint: disable=too-many-arguments
         auto_interrogate=False,
         auto_authenticate=False,
     )
-    security = SecurityView(legacy, credential=encryption_key, key_store=key_store, rotate_legacy_key=rotate_legacy_key)
+    security = SecurityView(
+        legacy,
+        credential=encryption_key,
+        key_store=key_store,
+        pending_claim=pending_claim,
+        rotate_legacy_key=rotate_legacy_key,
+    )
     return Device(legacy, security, known_config=config)

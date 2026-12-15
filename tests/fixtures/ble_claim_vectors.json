@@ -1,0 +1,754 @@
+{
+  "revision": 1,
+  "profile": "OpenDisplay 3.0 section 15, 01/01. Synthetic bytes in hex. Digits are ASCII. Each success is an independent branch from the same challenge after a-1 mismatches.",
+  "source": "https://www.rfc-editor.org/rfc/rfc9382.html#appendix-B (server, client, empty AAD)",
+  "rfc9382": {
+    "w": "2ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f",
+    "x": "43dd0fd7215bdcb482879fca3220c6a968e66d70b1356cac18bb26c84a78d729",
+    "pA": "04a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c",
+    "y": "dcb60106f276b02606d8ef0a328c02e4b629f84f89786af5befb0bc75b6e66be",
+    "pB": "0406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b7",
+    "K": "0412af7e89717850671913e6b469ace67bd90a4df8ce45c2af19010175e37eed69f75897996d539356e2fa6a406d528501f907e04d97515fbe83db277b715d3325",
+    "TT": "06000000000000007365727665720600000000000000636c69656e74410000000000000004a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c41000000000000000406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b741000000000000000412af7e89717850671913e6b469ace67bd90a4df8ce45c2af19010175e37eed69f75897996d539356e2fa6a406d528501f907e04d97515fbe83db277b715d332520000000000000002ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f",
+    "HASH(TT)": "0e0672dc86f8e45565d338b0540abe6915bdf72e2b35b5c9e5663168e960a91b",
+    "Ke": "0e0672dc86f8e45565d338b0540abe69",
+    "Ka": "15bdf72e2b35b5c9e5663168e960a91b",
+    "KcA": "00c12546835755c86d8c0db7851ae86f",
+    "KcB": "a9fa3406c3b781b93d804485430ca27a",
+    "cA": "58ad4aa88e0b60d5061eb6b5dd93e80d9c4f00d127c65b3b35b1b5281fee38f0",
+    "cB": "d3e2e547f1ae04f2dbdbf0fc4b79f8ecff2dff314b5d32fe9fcef2fb26dc459b"
+  },
+  "success": [
+    {
+      "input": {
+        "uid": "000102aabbccddff",
+        "T": 305419896,
+        "H": "1011121314151617",
+        "D": "202122232425262728292a2b2c2d2e2f",
+        "draw_ms": 60000,
+        "remaining_ms": 119321,
+        "S": 3,
+        "a": 1,
+        "digits": "004729",
+        "x": "9dcf97a184f32623d11a73124ceb99a5709b083721e878a16d78f596718ba7b2",
+        "y": "a12871fee210fb8619291eaea194581cbd2531e4b23759d225f6806923f63222"
+      },
+      "expected": {
+        "w": "a1c738a6f8bfed676bcc567ed2d826bdaa9a016d8c893a49a8e177a27d1f185a",
+        "x": "9dcf97a184f32623d11a73124ceb99a5709b083721e878a16d78f596718ba7b2",
+        "y": "a12871fee210fb8619291eaea194581cbd2531e4b23759d225f6806923f63222",
+        "pA": "04c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97a8",
+        "pB": "04850b7f6c8dff2383b2c3fcc542f1ee72fadd5a37acd07adf50295cb33a47e3d267c6089e7918980d8132e291a258c6d7f83df3a64b473ec93ff068d1221d87e0",
+        "K": "04fd29d914f0c236a5aa81d391b6320aabd82b2704dd1fb59cc94307352fd81d61310f5479e6e6a407437e90fa5e11f7ae272a3dae26262fbba6ce88a5c148496b",
+        "TT": "07000000000000004f442f686f737412000000000000004f442f646973706c6179000102aabbccddff410000000000000004c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97a8410000000000000004850b7f6c8dff2383b2c3fcc542f1ee72fadd5a37acd07adf50295cb33a47e3d267c6089e7918980d8132e291a258c6d7f83df3a64b473ec93ff068d1221d87e0410000000000000004fd29d914f0c236a5aa81d391b6320aabd82b2704dd1fb59cc94307352fd81d61310f5479e6e6a407437e90fa5e11f7ae272a3dae26262fbba6ce88a5c148496b2000000000000000a1c738a6f8bfed676bcc567ed2d826bdaa9a016d8c893a49a8e177a27d1f185a",
+        "HASH(TT)": "fee1611b1f948146f5cfb78376b5d430993035f78e5359e60421889402685dda",
+        "Ke": "fee1611b1f948146f5cfb78376b5d430",
+        "Ka": "993035f78e5359e60421889402685dda",
+        "KcA": "8e0143ef64915ad5f6e405b8573e5e68",
+        "KcB": "1a3b78c8bbd67592b49c75f891dad073",
+        "cA": "a08f744c9cedcf26c3a944c9ff971920240a0ad2e37c246ad77fac29ce23daba",
+        "cB": "16b859533d5576da741c0a2bb37d0bfc938f0e1165f98d46dfec09cd9df33c4e",
+        "wide": "c8ace52d405f51236167e78501cc23b737337975776e2b87cd74f3c46819a6a7c4577051dec5d7aa",
+        "transaction": "785634121011121314151617202122232425262728292a2b2c2d2e2f",
+        "C": "17000000000000004f442f636c61696d2f312f6372656174652d6f776e657207000000000000004f442f686f737412000000000000004f442f646973706c6179000102aabbccddff0100000000000000020100000000000000010100000000000000010800000000000000000102aabbccddff040000000000000078563412080000000000000010111213141516171000000000000000202122232425262728292a2b2c2d2e2f020000000000000060ea040000000000000019d2010002000000000000000300010000000000000001410000000000000004c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97a8410000000000000004850b7f6c8dff2383b2c3fcc542f1ee72fadd5a37acd07adf50295cb33a47e3d267c6089e7918980d8132e291a258c6d7f83df3a64b473ec93ff068d1221d87e0",
+        "AAD": "577b837281098527b9e88c7563e7cabf9d6b11dd0cc5ad94d198d322fb7fe82b",
+        "J": "8d1c2f1e5b51382d051927ce1f65200c41a6652c9b06e998e383d26f8c5d5efd",
+        "owner": "4ac5c6fedfdc98a13970a7e870407e2d",
+        "kc": "401a8654bd157dd6a362eb9f8fcf2507bf094797867f74b79cad60036c39ee76",
+        "kr": "21d8191aa34b99cdc987479ee1fabcc0d48d598595172c83228178473878d983",
+        "commit_input": "11000000000000004f442f636c61696d2f312f412d746f2d4220000000000000008d1c2f1e5b51382d051927ce1f65200c41a6652c9b06e998e383d26f8c5d5efd04000000000000007856341202000000000000000300010000000000000001010000000000000001",
+        "U": "1faee4a968f8409b6eb7956fcff5d216263774c4e64ee1b73a93b0af40dca9dc",
+        "receipt_input": "11000000000000004f442f636c61696d2f312f422d746f2d4120000000000000008d1c2f1e5b51382d051927ce1f65200c41a6652c9b06e998e383d26f8c5d5efd0400000000000000785634120200000000000000030001000000000000000120000000000000001faee4a968f8409b6eb7956fcff5d216263774c4e64ee1b73a93b0af40dca9dc010000000000000001",
+        "V": "98c01cf092ea0582a91176c028a9d3dac6327924501c4eaf338592f5abe69b68"
+      }
+    },
+    {
+      "input": {
+        "uid": "000102aabbccddff",
+        "T": 305419896,
+        "H": "1011121314151617",
+        "D": "202122232425262728292a2b2c2d2e2f",
+        "draw_ms": 60000,
+        "remaining_ms": 119321,
+        "S": 513,
+        "a": 2,
+        "digits": "004729",
+        "x": "25dfd29c09617dcc9852281c030e5b3037a338a4712a42a21c907f259c6412a0",
+        "y": "50cff72c8e550546d661ec235431888fb2f9f7bada40c17020d47f6ccc117aae"
+      },
+      "expected": {
+        "w": "a1c738a6f8bfed676bcc567ed2d826bdaa9a016d8c893a49a8e177a27d1f185a",
+        "x": "25dfd29c09617dcc9852281c030e5b3037a338a4712a42a21c907f259c6412a0",
+        "y": "50cff72c8e550546d661ec235431888fb2f9f7bada40c17020d47f6ccc117aae",
+        "pA": "04726c6aca37989c9b847d0d9dbdfcb29e2bb350db0ea5df85010e016caff6a48ca184a083c374238fa76c04368a318f081ee6700eeeb965283276c999df60bba6",
+        "pB": "04ba110e19654b3110bd1a2f6599a8b37731416e63150273f6e958cbf86c3ecf0e4ba8313856564d4cc3cbb41ddfe925c0a101693496d708a6994743ebd43509cf",
+        "K": "0468aaf486764d09f3c3b99f124d346e05f30110a8844fe7c70548355f4c24aa5516d5fc8bdf6f8ea93b74e584b5039365ad6c81baddd2bd322e4f7e1ea8f06ff5",
+        "TT": "07000000000000004f442f686f737412000000000000004f442f646973706c6179000102aabbccddff410000000000000004726c6aca37989c9b847d0d9dbdfcb29e2bb350db0ea5df85010e016caff6a48ca184a083c374238fa76c04368a318f081ee6700eeeb965283276c999df60bba6410000000000000004ba110e19654b3110bd1a2f6599a8b37731416e63150273f6e958cbf86c3ecf0e4ba8313856564d4cc3cbb41ddfe925c0a101693496d708a6994743ebd43509cf41000000000000000468aaf486764d09f3c3b99f124d346e05f30110a8844fe7c70548355f4c24aa5516d5fc8bdf6f8ea93b74e584b5039365ad6c81baddd2bd322e4f7e1ea8f06ff52000000000000000a1c738a6f8bfed676bcc567ed2d826bdaa9a016d8c893a49a8e177a27d1f185a",
+        "HASH(TT)": "f60b16d889a1bb884b8432116106fdcebac2358a7f629bc9effc0d1d51cbc7ec",
+        "Ke": "f60b16d889a1bb884b8432116106fdce",
+        "Ka": "bac2358a7f629bc9effc0d1d51cbc7ec",
+        "KcA": "ef6caac358393412b987d1164a1c1a47",
+        "KcB": "8fa884d605013721743d8b1ce24b0aee",
+        "cA": "80c17ab998c56d0b0593b065fd7b874f6c732c885e4f2af9be974e3f01ebd4a5",
+        "cB": "25ea34da477205c92d231d1908d5e53b637962188ce3d57460c32d075cd8122a",
+        "wide": "c8ace52d405f51236167e78501cc23b737337975776e2b87cd74f3c46819a6a7c4577051dec5d7aa",
+        "transaction": "785634121011121314151617202122232425262728292a2b2c2d2e2f",
+        "C": "17000000000000004f442f636c61696d2f312f6372656174652d6f776e657207000000000000004f442f686f737412000000000000004f442f646973706c6179000102aabbccddff0100000000000000020100000000000000010100000000000000010800000000000000000102aabbccddff040000000000000078563412080000000000000010111213141516171000000000000000202122232425262728292a2b2c2d2e2f020000000000000060ea040000000000000019d2010002000000000000000102010000000000000002410000000000000004726c6aca37989c9b847d0d9dbdfcb29e2bb350db0ea5df85010e016caff6a48ca184a083c374238fa76c04368a318f081ee6700eeeb965283276c999df60bba6410000000000000004ba110e19654b3110bd1a2f6599a8b37731416e63150273f6e958cbf86c3ecf0e4ba8313856564d4cc3cbb41ddfe925c0a101693496d708a6994743ebd43509cf",
+        "AAD": "a45d32a5815a48e70718b680996e0a53f1c5c4bca1526c0e18f37a99f1769e64",
+        "J": "ef2bba16900dca7904e42736aa4d8feac53f65e7033b53050d8b6def25d44312",
+        "owner": "0d3fb7756af28c67fd2c348bf2717979",
+        "kc": "fad4c4cc2992336a4933c0748c47a28a621c3852a3578b525c4cd58b749621e8",
+        "kr": "6a1fc52eb96bd89cb5a20c63a376cce1eb67ab87ebbb6060bf371eaccf8e4718",
+        "commit_input": "11000000000000004f442f636c61696d2f312f412d746f2d422000000000000000ef2bba16900dca7904e42736aa4d8feac53f65e7033b53050d8b6def25d4431204000000000000007856341202000000000000000102010000000000000002010000000000000001",
+        "U": "1919d04e9908ab506ebc174a488dbc876e6df699e3ea7b60041b18a387a040f6",
+        "receipt_input": "11000000000000004f442f636c61696d2f312f422d746f2d412000000000000000ef2bba16900dca7904e42736aa4d8feac53f65e7033b53050d8b6def25d443120400000000000000785634120200000000000000010201000000000000000220000000000000001919d04e9908ab506ebc174a488dbc876e6df699e3ea7b60041b18a387a040f6010000000000000001",
+        "V": "33782e73507d0153eb5539c66b3fdef4aa8924fcf496d7667701eae4eba0ecae"
+      }
+    },
+    {
+      "input": {
+        "uid": "000102aabbccddff",
+        "T": 305419896,
+        "H": "1011121314151617",
+        "D": "202122232425262728292a2b2c2d2e2f",
+        "draw_ms": 60000,
+        "remaining_ms": 119321,
+        "S": 65535,
+        "a": 3,
+        "digits": "004729",
+        "x": "67294d0eff78c6dbf4ae91576d495f81ca8f9967119cff318132f79d41285dfc",
+        "y": "d4ea3fc5537ce615543ea44f074bff451fb6c9749e9e8692c111f7070b4780c7"
+      },
+      "expected": {
+        "w": "a1c738a6f8bfed676bcc567ed2d826bdaa9a016d8c893a49a8e177a27d1f185a",
+        "x": "67294d0eff78c6dbf4ae91576d495f81ca8f9967119cff318132f79d41285dfc",
+        "y": "d4ea3fc5537ce615543ea44f074bff451fb6c9749e9e8692c111f7070b4780c7",
+        "pA": "045032d04d23972fb5247bb4a3561c4efa326cef33a8c9bab3014639254b8a1a5982555570e61bc3f6c6bff6f63a48f17740f87b28d9f983f4b7245fbc53ecb015",
+        "pB": "042ac04d89b979d371f7797ef5c8839f4864c29deffa8ec65094bbbd965c96b002c518cddd0beea575aac0d29ab28f9bca474f0cce55c8a5766fc70297c53c87b3",
+        "K": "0483306d83e1eb4ceae6e73663dba4be1fdb779de00c0d53ac3965d5d2502817ee2f19236276d195b28d308e520cd2c4a2aa7b53a36db56c6f4c43da8ca24539a4",
+        "TT": "07000000000000004f442f686f737412000000000000004f442f646973706c6179000102aabbccddff4100000000000000045032d04d23972fb5247bb4a3561c4efa326cef33a8c9bab3014639254b8a1a5982555570e61bc3f6c6bff6f63a48f17740f87b28d9f983f4b7245fbc53ecb0154100000000000000042ac04d89b979d371f7797ef5c8839f4864c29deffa8ec65094bbbd965c96b002c518cddd0beea575aac0d29ab28f9bca474f0cce55c8a5766fc70297c53c87b341000000000000000483306d83e1eb4ceae6e73663dba4be1fdb779de00c0d53ac3965d5d2502817ee2f19236276d195b28d308e520cd2c4a2aa7b53a36db56c6f4c43da8ca24539a42000000000000000a1c738a6f8bfed676bcc567ed2d826bdaa9a016d8c893a49a8e177a27d1f185a",
+        "HASH(TT)": "77a3ee62fc1bd36c05947bb1e6d0a73ef3532f3356a8c6b3aab04295d6ed0d31",
+        "Ke": "77a3ee62fc1bd36c05947bb1e6d0a73e",
+        "Ka": "f3532f3356a8c6b3aab04295d6ed0d31",
+        "KcA": "2a7460fa2c1b5ace8f133a8dfb62b98d",
+        "KcB": "f8cac0bd368734ccd3330229f38ed0da",
+        "cA": "0fc7543780bc938ea5835b71b479f4c76829ab0fb8db307b4bb0e4ad1f5068e3",
+        "cB": "1b78023ae61d17ec2fb035e94da4f14ef9f811bd3b5dca4150be7f966316337e",
+        "wide": "c8ace52d405f51236167e78501cc23b737337975776e2b87cd74f3c46819a6a7c4577051dec5d7aa",
+        "transaction": "785634121011121314151617202122232425262728292a2b2c2d2e2f",
+        "C": "17000000000000004f442f636c61696d2f312f6372656174652d6f776e657207000000000000004f442f686f737412000000000000004f442f646973706c6179000102aabbccddff0100000000000000020100000000000000010100000000000000010800000000000000000102aabbccddff040000000000000078563412080000000000000010111213141516171000000000000000202122232425262728292a2b2c2d2e2f020000000000000060ea040000000000000019d201000200000000000000ffff0100000000000000034100000000000000045032d04d23972fb5247bb4a3561c4efa326cef33a8c9bab3014639254b8a1a5982555570e61bc3f6c6bff6f63a48f17740f87b28d9f983f4b7245fbc53ecb0154100000000000000042ac04d89b979d371f7797ef5c8839f4864c29deffa8ec65094bbbd965c96b002c518cddd0beea575aac0d29ab28f9bca474f0cce55c8a5766fc70297c53c87b3",
+        "AAD": "c620040300aa4db4d70201c8d9f19ce427474426f41a088fc78ba6a1819e9b3e",
+        "J": "baf4ef97538401abded7eb2e6b2365359dff7e833f063178b5a6be43d3d456bd",
+        "owner": "2bf903fdfd948745a795c17f57663cd8",
+        "kc": "14b9eb04a41d3bcd4f48b4e73049a1bc8bd14c8a52677aa97a7174010720de86",
+        "kr": "f0e3d827c2ac33a6032868cccec97ab6063e79ef0639bd27449ad96880f0ed67",
+        "commit_input": "11000000000000004f442f636c61696d2f312f412d746f2d422000000000000000baf4ef97538401abded7eb2e6b2365359dff7e833f063178b5a6be43d3d456bd0400000000000000785634120200000000000000ffff010000000000000003010000000000000001",
+        "U": "dacc759dc3ee1b65a8b89639e843bc5339ef3c986ebbe24a0e23873b6be24132",
+        "receipt_input": "11000000000000004f442f636c61696d2f312f422d746f2d412000000000000000baf4ef97538401abded7eb2e6b2365359dff7e833f063178b5a6be43d3d456bd0400000000000000785634120200000000000000ffff0100000000000000032000000000000000dacc759dc3ee1b65a8b89639e843bc5339ef3c986ebbe24a0e23873b6be24132010000000000000001",
+        "V": "727dd68357ca8478e505fe07549ef34aee84316956a5ff2fa58d13e5af17a57f"
+      }
+    }
+  ],
+  "invalid_shares": [
+    {
+      "name": "truncated",
+      "bytes": "04c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97",
+      "reject": "invalid share"
+    },
+    {
+      "name": "trailing",
+      "bytes": "04c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97a800",
+      "reject": "invalid share"
+    },
+    {
+      "name": "compressed",
+      "bytes": "02c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67",
+      "reject": "invalid share"
+    },
+    {
+      "name": "infinity",
+      "bytes": "00",
+      "reject": "invalid share"
+    },
+    {
+      "name": "reflection",
+      "bytes": "04850b7f6c8dff2383b2c3fcc542f1ee72fadd5a37acd07adf50295cb33a47e3d267c6089e7918980d8132e291a258c6d7f83df3a64b473ec93ff068d1221d87e0",
+      "reject": "invalid share"
+    },
+    {
+      "name": "off curve",
+      "bytes": "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "reject": "invalid point"
+    },
+    {
+      "name": "x equals prime",
+      "bytes": "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97a8",
+      "reject": "invalid point"
+    },
+    {
+      "name": "y equals prime",
+      "bytes": "04c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+      "reject": "invalid point"
+    },
+    {
+      "name": "unmasked identity",
+      "bytes": "0422323d48ca655b1dcdf50df675e8a710bc1696f3f9f833e11f1ed5edad0d41022284e8e19159e89f9ed40422f160a21d7683481c45171c9269cd256401712d7a",
+      "reject": "identity"
+    },
+    {
+      "name": "x wraps to zero",
+      "bytes": "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4",
+      "reject": "invalid point",
+      "reduced": "04000000000000000000000000000000000000000000000000000000000000000066485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4"
+    },
+    {
+      "name": "y wraps to small coordinate",
+      "bytes": "04d7325d7646cd60d80a92738ceb345f844cffaf35841022cab176f692de8de1d7ffffffff00000001000000000000000000000001000000000000000000000004",
+      "reject": "invalid point",
+      "reduced": "04d7325d7646cd60d80a92738ceb345f844cffaf35841022cab176f692de8de1d70000000000000000000000000000000000000000000000000000000000000005"
+    }
+  ],
+  "altered_context": [
+    "label",
+    "IA",
+    "IB",
+    "SEC2",
+    "version",
+    "suite",
+    "UID",
+    "T",
+    "H",
+    "D",
+    "draw_ms",
+    "remaining_ms",
+    "S",
+    "a",
+    "pA",
+    "pB"
+  ],
+  "mutation": "Toggle bit 0 of byte 0 of each named C field independently with TT fixed. Both original proofs must fail verification. A changed cB forbids staging. A changed U or action ends with 07. A changed V or outcome discards the receipt and continues polling.",
+  "wire": {
+    "Discover": {
+      "T": 305419895,
+      "S": 0,
+      "payload": "0101",
+      "frames": [
+        "005901807756341200000101"
+      ]
+    },
+    "Status": {
+      "T": 305419895,
+      "S": 0,
+      "payload": "0101000102aabbccddff00000000",
+      "frames": [
+        "005981007756341200000101000102aabbccddff",
+        "0059818177563412000000000000"
+      ]
+    },
+    "Start": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "01011011121314151617",
+      "frames": [
+        "0059028078563412000001011011121314151617"
+      ]
+    },
+    "Accepted": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "60ea",
+      "frames": [
+        "0059828078563412000060ea"
+      ]
+    },
+    "Refused": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "075802",
+      "frames": [
+        "00598380785634120000075802"
+      ]
+    },
+    "Ready": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "202122232425262728292a2b2c2d2e2f19d20100",
+      "frames": [
+        "0059840078563412000020212223242526272829",
+        "005984817856341200002a2b2c2d2e2f19d20100"
+      ]
+    },
+    "ShareA": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "04c83cef9fd59fe2f4023f5de2273ae63edbd4606388f5934f06c5c575c8c03c67247def21f647e1ceeed53ec0ae362adc13dc4853a8dbad3fdba91589a5dd97a8",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "005903017856341203003f5de2273ae63edbd460",
+        "005903027856341203006388f5934f06c5c575c8",
+        "00590303785634120300c03c67247def21f647e1",
+        "00590304785634120300ceeed53ec0ae362adc13",
+        "00590305785634120300dc4853a8dbad3fdba915",
+        "0059038678563412030089a5dd97a8"
+      ]
+    },
+    "ShareB": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "0104850b7f6c8dff2383b2c3fcc542f1ee72fadd5a37acd07adf50295cb33a47e3d267c6089e7918980d8132e291a258c6d7f83df3a64b473ec93ff068d1221d87e0",
+      "frames": [
+        "005985007856341203000104850b7f6c8dff2383",
+        "00598501785634120300b2c3fcc542f1ee72fadd",
+        "005985027856341203005a37acd07adf50295cb3",
+        "005985037856341203003a47e3d267c6089e7918",
+        "00598504785634120300980d8132e291a258c6d7",
+        "00598505785634120300f83df3a64b473ec93ff0",
+        "0059858678563412030068d1221d87e0"
+      ]
+    },
+    "ConfirmA": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "a08f744c9cedcf26c3a944c9ff971920240a0ad2e37c246ad77fac29ce23daba",
+      "frames": [
+        "00590400785634120300a08f744c9cedcf26c3a9",
+        "0059040178563412030044c9ff971920240a0ad2",
+        "00590402785634120300e37c246ad77fac29ce23",
+        "00590483785634120300daba"
+      ]
+    },
+    "ConfirmB": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "0116b859533d5576da741c0a2bb37d0bfc938f0e1165f98d46dfec09cd9df33c4e",
+      "frames": [
+        "005986007856341203000116b859533d5576da74",
+        "005986017856341203001c0a2bb37d0bfc938f0e",
+        "005986027856341203001165f98d46dfec09cd9d",
+        "00598683785634120300f33c4e"
+      ]
+    },
+    "Mismatch": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "0102",
+      "frames": [
+        "005987807856341203000102"
+      ]
+    },
+    "Cancel": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "",
+      "frames": [
+        "00590580785634120000"
+      ]
+    },
+    "Commit": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "01011faee4a968f8409b6eb7956fcff5d216263774c4e64ee1b73a93b0af40dca9dc",
+      "frames": [
+        "0059060078563412030001011faee4a968f8409b",
+        "005906017856341203006eb7956fcff5d2162637",
+        "0059060278563412030074c4e64ee1b73a93b0af",
+        "0059068378563412030040dca9dc"
+      ]
+    },
+    "Receipt": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "010198c01cf092ea0582a91176c028a9d3dac6327924501c4eaf338592f5abe69b68",
+      "frames": [
+        "00598800785634120300010198c01cf092ea0582",
+        "00598801785634120300a91176c028a9d3dac632",
+        "005988027856341203007924501c4eaf338592f5",
+        "00598883785634120300abe69b68"
+      ]
+    },
+    "ReadinessQuery": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "",
+      "frames": [
+        "00590780785634120000"
+      ]
+    },
+    "Readiness": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "03",
+      "frames": [
+        "0059898078563412000003"
+      ]
+    },
+    "End": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "090000",
+      "frames": [
+        "00598a80785634120000090000"
+      ]
+    },
+    "CleanupFailed": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "",
+      "frames": [
+        "00598b80785634120000"
+      ]
+    },
+    "RecoveryUpdate": {
+      "T": 305419896,
+      "S": 0,
+      "payload": "02000004",
+      "frames": [
+        "00598c8078563412000002000004"
+      ]
+    },
+    "Rejected": {
+      "T": 305419896,
+      "S": 3,
+      "payload": "0304",
+      "frames": [
+        "00598f807856341203000304"
+      ]
+    }
+  },
+  "wire_usage": "Each message is an independent framing example. The proof and installation messages use success[0]. Frame indexes below start at zero.",
+  "sequences": [
+    [
+      "ShareA[0], identical ShareA[0], ShareA[1..6]",
+      "one debit, no duplicate progress, ShareB once"
+    ],
+    [
+      "ShareA[0], changed ShareA[0]",
+      "End 03, one debit"
+    ],
+    [
+      "ShareA[0] with short chunk or early LAST",
+      "End 03, one debit"
+    ],
+    [
+      "ShareA[1] first",
+      "End 03, no debit"
+    ],
+    [
+      "ShareA[0], ShareA[2]",
+      "End 03, one debit"
+    ],
+    [
+      "ShareA[0], Cancel",
+      "End 06, discard partial"
+    ],
+    [
+      "Commit[0], ReadinessQuery, Commit[1..3]",
+      "pending, accept complete Commit once"
+    ],
+    [
+      "Commit[0..2], Cancel, Commit[3]",
+      "End 06, no write"
+    ],
+    [
+      "complete valid Commit, Cancel, disconnect",
+      "finish storage once"
+    ],
+    [
+      "Receipt[0], Readiness pending, Receipt[1..3]",
+      "verify once, reserved HELLO"
+    ],
+    [
+      "Receipt[0], Receipt[2], Receipt[1..3]",
+      "ignore receipt, continue polling"
+    ],
+    [
+      "Receipt[0], Readiness reserved, Receipt[1..3]",
+      "abandon partial, reserved HELLO once"
+    ],
+    [
+      "reserved HELLO[0], late 0059, other link, HELLO continuation",
+      "preserve 0056 reassembly"
+    ],
+    [
+      "Status[0] for retired Discover, current Status",
+      "ignore stale before reassembly"
+    ],
+    [
+      "Start, same Start, lower Start, higher Start",
+      "one draw, ignore repeats and lower, refuse higher"
+    ],
+    [
+      "attempt 2 active, delayed attempt 1 ShareA",
+      "ignore retired S, preserve attempt 2"
+    ],
+    [
+      "wrong cA attempts 1,2,3, fourth ShareA",
+      "870102, 870201, End 05, ignore retired T"
+    ],
+    [
+      "storage uncertain after 5000 ms, quiescent matching durable read within next 5000 ms",
+      "activate once, reserved authentication on surviving link"
+    ],
+    [
+      "storage uncertain after 5000 ms, quiescent fresh reads conclusively exclude the new owner during live recovery",
+      "End 08, resolve pending L2 once as failure, no receipt or reservation"
+    ],
+    [
+      "storage uncertain after 10000 ms, delayed write possible",
+      "End 09, block access, pending L2 outcome, no receipt or reservation"
+    ],
+    [
+      "unresolved idle Status, failed bounded recheck",
+      "one RecoveryUpdate (02,04), stop automatic reads"
+    ],
+    [
+      "unresolved idle Status, quiescent matching owner",
+      "resolve pending L2 once as success, ordinary authentication, no reservation or receipt"
+    ],
+    [
+      "idle recheck after End 09, quiescent fresh reads conclusively exclude the new owner, repeat callback",
+      "resolve pending L2 once as failure, no second End, receipt or reservation"
+    ],
+    [
+      "restart after End 09, quiescent fresh reads exclude the new owner",
+      "apply SEC2 boot decision, no L2 reconstruction, receipt or reservation"
+    ],
+    [
+      "Commit[0] at 0 ms, ReadinessQuery at 4999 ms, Commit[1] at 5000 ms",
+      "pending, partial expired, no write"
+    ],
+    [
+      "Receipt[0] at 0 ms, Readiness pending at 4999 ms, Receipt[1] at 5000 ms",
+      "partial expired, ignore receipt, continue polling"
+    ]
+  ],
+  "deadlines_ms": [
+    [
+      "device entry from completion",
+      120000,
+      "exclusive"
+    ],
+    [
+      "host entry from first Ready with remaining_ms=119321",
+      117321,
+      "exclusive"
+    ],
+    [
+      "partial without progress",
+      5000,
+      "exclusive"
+    ],
+    [
+      "mismatch from first accepted fragment",
+      8000,
+      "inclusive"
+    ],
+    [
+      "commit acceptance from first accepted fragment",
+      15000,
+      "exclusive"
+    ],
+    [
+      "first reserved HELLO fragment from readiness",
+      2000,
+      "inclusive"
+    ],
+    [
+      "reserved FINISH completion from readiness",
+      8000,
+      "inclusive"
+    ]
+  ],
+  "legacy": {
+    "0055": "ff550011",
+    "00550100": "ff550111",
+    "00550181": "ff550111",
+    "00550280": "ff550211",
+    "00550380": "ff550311",
+    "00550480": "ff550411",
+    "00550580": "ff550511",
+    "0055fe80": "ff55fe11"
+  },
+  "corrections": {
+    "completion": 0,
+    "first_ready": 1679,
+    "mismatches": [
+      {
+        "click": 118999,
+        "arrival": 119999,
+        "handoff": 126999,
+        "received": 127749,
+        "editable": 127999,
+        "expiry": [
+          157999,
+          158999
+        ]
+      },
+      {
+        "click": 157998,
+        "arrival": 158998,
+        "handoff": 165998,
+        "received": 166748,
+        "editable": 166998,
+        "expiry": [
+          196998,
+          197998
+        ]
+      }
+    ],
+    "third_click": 196997
+  },
+  "replay": [
+    {
+      "name": "duplicate",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "005903017856341203003f5de2273ae63edbd460",
+        "005903027856341203006388f5934f06c5c575c8",
+        "00590303785634120300c03c67247def21f647e1",
+        "00590304785634120300ceeed53ec0ae362adc13",
+        "00590305785634120300dc4853a8dbad3fdba915",
+        "0059038678563412030089a5dd97a8"
+      ],
+      "expect": [
+        "complete",
+        7
+      ]
+    },
+    {
+      "name": "retired T and lower S",
+      "retired_T": 305419894,
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "0059030076563412030004726c6aca37989c9b84",
+        "0059030078563412020004726c6aca37989c9b84",
+        "005903017856341203003f5de2273ae63edbd460"
+      ],
+      "expect": [
+        "partial",
+        2
+      ]
+    },
+    {
+      "name": "conflicting repeat",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "0059030078563412030004c83cef9fd59fe2f403"
+      ],
+      "expect": [
+        "End 03",
+        1
+      ]
+    },
+    {
+      "name": "gap",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "005903027856341203006388f5934f06c5c575c8"
+      ],
+      "expect": [
+        "End 03",
+        1
+      ]
+    },
+    {
+      "name": "early LAST",
+      "frames": [
+        "0059038078563412030004c83cef9fd59fe2f402"
+      ],
+      "expect": [
+        "End 03",
+        0
+      ]
+    },
+    {
+      "name": "fresh valid point",
+      "frames": [
+        "0059030078563412030004726c6aca37989c9b84",
+        "005903017856341203007d0d9dbdfcb29e2bb350",
+        "00590302785634120300db0ea5df85010e016caf",
+        "00590303785634120300f6a48ca184a083c37423",
+        "005903047856341203008fa76c04368a318f081e",
+        "00590305785634120300e6700eeeb965283276c9",
+        "0059038678563412030099df60bba6"
+      ],
+      "expect": [
+        "complete",
+        7
+      ]
+    },
+    {
+      "name": "short nonfinal",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f4"
+      ],
+      "expect": [
+        "End 03",
+        0
+      ]
+    },
+    {
+      "name": "long nonfinal",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f40200"
+      ],
+      "expect": [
+        "End 03",
+        0
+      ]
+    },
+    {
+      "name": "missing LAST",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "005903017856341203003f5de2273ae63edbd460",
+        "005903027856341203006388f5934f06c5c575c8",
+        "00590303785634120300c03c67247def21f647e1",
+        "00590304785634120300ceeed53ec0ae362adc13",
+        "00590305785634120300dc4853a8dbad3fdba915",
+        "0059030678563412030089a5dd97a8"
+      ],
+      "expect": [
+        "End 03",
+        6
+      ]
+    },
+    {
+      "name": "short final",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "005903017856341203003f5de2273ae63edbd460",
+        "005903027856341203006388f5934f06c5c575c8",
+        "00590303785634120300c03c67247def21f647e1",
+        "00590304785634120300ceeed53ec0ae362adc13",
+        "00590305785634120300dc4853a8dbad3fdba915",
+        "0059038678563412030089a5dd97"
+      ],
+      "expect": [
+        "End 03",
+        6
+      ]
+    },
+    {
+      "name": "padded final",
+      "frames": [
+        "0059030078563412030004c83cef9fd59fe2f402",
+        "005903017856341203003f5de2273ae63edbd460",
+        "005903027856341203006388f5934f06c5c575c8",
+        "00590303785634120300c03c67247def21f647e1",
+        "00590304785634120300ceeed53ec0ae362adc13",
+        "00590305785634120300dc4853a8dbad3fdba915",
+        "0059038678563412030089a5dd97a800"
+      ],
+      "expect": [
+        "End 03",
+        6
+      ]
+    }
+  ],
+  "zero_serial": {
+    "request": "005901800000000000000101",
+    "rejected": "00598f800000000000000102"
+  }
+}
