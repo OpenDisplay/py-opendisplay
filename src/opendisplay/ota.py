@@ -83,6 +83,8 @@ async def perform_nrf_dfu(
     except ImportError as exc:
         raise OTAError("nrf-ota is required for nRF firmware updates; install it with: pip install nrf-ota") from exc
 
+    from .transport.connection import bleak_client_kwargs  # pylint: disable=import-outside-toplevel
+
     log = on_log or (lambda _: None)
     zip_info = _parse_zip_bytes(zip_bytes)
 
@@ -98,6 +100,7 @@ async def perform_nrf_dfu(
             dfu_ble_device.name or "nRF DFU",
             use_services_cache=False,
             max_attempts=4,
+            **bleak_client_kwargs(),
         )
     except Exception as exc:  # noqa: BLE001 - surfaced as OTAError
         raise OTAError(f"Could not connect to nRF DFU bootloader: {exc}") from exc
