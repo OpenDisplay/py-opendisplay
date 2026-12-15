@@ -218,36 +218,45 @@ class _DocumentKeyStore:
             raise Sec2StorageError("the staged key did not read back")
 
     def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
-        """Compare the label, UID owner and candidates under the same lock as the write."""
+        """Guard the verified owner and selected candidate, preserving concurrent imports."""
         slot = owner_slot(uid) if uid is not None else None
+        binding = uid.hex() if uid is not None else None
 
-        def snapshot() -> dict[str, Any]:
-            devices = self._document()["devices"]
+        def owners(devices: dict[str, Any]) -> dict[str, tuple[str | None, str | None]]:
             return {
-                index: record
+                index: (record.get("uid"), record.get("confirmed"))
                 for index, record in devices.items()
-                if index in (slot, name) or (uid is not None and record.get("uid") == uid.hex())
+                if (index in (slot, name) or (binding and record.get("uid") == binding))
+                and (record.get("uid") or record.get("confirmed"))
             }
 
-        selected = snapshot()
+        selected = self._document()["devices"]
+        verified = owners(selected)
 
         def update(index: str, key: bytes | None) -> None:
-            previous = selected.get(index)
-            if (
-                key is not None
-                and uid
-                and previous
-                and previous.get("uid") == uid.hex()
-                and previous.get("confirmed") == key.hex()
-            ):
+            confirmed = _check_key(key) if key is not None else None
+            if confirmed and verified.get(index) == (binding, confirmed):
                 return
+            previous = {c["key"]: c for c in selected.get(index, {}).get("candidates", [])}
             with self._locked():
-                if selected != snapshot():
+                document = self._document()
+                devices = document["devices"]
+                if verified != owners(devices):
                     return
-                if key is None:
-                    self._forget_locked(index)
+                record = devices.get(index, {"name": index, "uid": None, "candidates": []})
+                current = record["candidates"]
+                if confirmed in previous and previous[confirmed] not in current:
+                    return
+                # Only retire candidates known when the operation began.
+                remaining = [c for c in current if previous.get(c["key"]) != c and c["key"] != confirmed]
+                if confirmed is None and not remaining:
+                    devices.pop(index, None)
                 else:
-                    self._promote_locked(index, key, uid)
+                    record.update(confirmed=confirmed, candidates=remaining)
+                    if binding:
+                        record["uid"] = binding
+                    devices[index] = record
+                self._save(document)
 
         return update
 
@@ -325,17 +334,21 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 file.write(text)
                 file.flush()
                 os.fsync(file.fileno())
+            # The promotion deadline may expire while syncing either temporary file.
+            promotion_check.get()()
             os.replace(tmp, self.path)
+            tmp = None
             dir_fd = os.open(self.path.parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
         except OSError as err:
-            with contextlib.suppress(OSError):
-                if tmp is not None:
-                    os.unlink(tmp)
             raise Sec2StorageError(f"the key store {self.path} could not be written: {err}") from err
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
         if self.path.read_text(encoding="utf-8") != text:
             raise Sec2StorageError(f"the key store {self.path} did not read back")
 

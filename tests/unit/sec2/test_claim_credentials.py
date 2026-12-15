@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 import subprocess
 import sys
 import threading
@@ -329,7 +331,6 @@ async def test_promotion_deadline_preserves_pending_after_worker_returns(store, 
 
 async def test_promotion_cannot_wait_on_another_process_lock(store, peer, monkeypatch):
     import fcntl
-    import os
 
     original = peer.request
     fd = os.open(store.path.parent, os.O_RDONLY)
@@ -353,8 +354,10 @@ async def test_promotion_cannot_wait_on_another_process_lock(store, peer, monkey
 
 
 @pytest.mark.parametrize("operation", ["rotate", "unclaim"])
-async def test_delayed_key_change_keeps_verified_replacement(store, peer, monkeypatch, operation):
+@pytest.mark.parametrize("concurrent", ["replacement", "import"])
+async def test_delayed_key_change_keeps_concurrent_credentials(store, peer, monkeypatch, operation, concurrent):
     peer.k_dev = A.key
+    slot = owner_slot(A.uid)
     store.stage_claim(A)
     store.promote_claim(A)
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
@@ -364,19 +367,32 @@ async def test_delayed_key_change_keeps_verified_replacement(store, peer, monkey
             data = await read(timeout)
             if (operation == "rotate" and data[:3] == b"\x00\x56\x02") or (operation == "unclaim" and not peer.claimed):
                 newer = reopen(store)
-                newer.stage_claim(B)
-                newer.promote_claim(B)
+                if concurrent == "replacement":
+                    newer.stage_claim(B)
+                    newer.promote_claim(B)
+                else:
+                    newer.add_candidate(slot, C.key, "import")
             return data
 
         monkeypatch.setattr(peer, "read_response", replace)
         if operation == "rotate":
-            await dev.security.rotate_key()
+            rotated = await dev.security.rotate_key()
         else:
             await dev.security.unclaim()
-    assert reopen(store).confirmed(owner_slot(A.uid)) == B.key
+    if concurrent == "replacement":
+        assert reopen(store).confirmed(slot) == B.key
+    elif operation == "rotate":
+        assert reopen(store).confirmed(slot) == rotated
+        assert reopen(store).keys_to_try(slot) == [rotated, C.key]
+        reopen(store).add_candidate(slot, B.key, "import")
+        await protected(store, peer)
+    else:
+        assert reopen(store).confirmed(slot) is None
+        assert reopen(store).keys_to_try(slot) == [C.key]
 
 
-async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(store, peer, monkeypatch):
+@pytest.mark.parametrize("stall", ["entry", "owner", "retirement"])
+async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(store, peer, monkeypatch, stall):
     # Time advances at receipt delivery, after all commit fragments were handed off.
     read = peer.read_response
 
@@ -389,10 +405,24 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     promote = store.promote_claim
 
-    def blocked(record):
+    fsync = os.fsync
+    writes = iter(("owner", "retirement"))
+
+    def pause():
         entered.set()
+        assert release.wait(3)
+
+    def sync(fd):
+        fsync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode) and next(writes, None) == stall:
+            pause()
+
+    def blocked(record):
         try:
-            assert release.wait(3)
+            if stall == "entry":
+                pause()
+            else:
+                monkeypatch.setattr(os, "fsync", sync)
             promote(record)
         finally:
             finished.set()
@@ -410,5 +440,16 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
             release.set()
         assert await asyncio.to_thread(finished.wait, 1)
     assert len(reopen(store).pending_claims(B.uid)) == 1
-    assert not reopen(store).confirmed(owner_slot(B.uid))
+    assert reopen(store).confirmed(owner_slot(B.uid)) == (peer.k_dev if stall == "retirement" else None)
+    assert list(store.path.parent.iterdir()) == [store.path]
     await protected(store, peer)
+
+
+def test_replaced_candidate_is_not_promoted_by_stale_callback(store):
+    slot = owner_slot(A.uid)
+    store.add_candidate(slot, A.key, "import")
+    update = store.owner_update(slot, A.uid)
+    reopen(store).stage(slot, A.key, "rotation")
+    update(slot, A.key)
+    assert reopen(store).confirmed(slot) is None
+    assert reopen(store).keys_to_try(slot) == [A.key]
