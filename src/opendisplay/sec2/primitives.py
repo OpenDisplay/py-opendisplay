@@ -101,3 +101,57 @@ def ecdh(private: PrivateKey, peer_q: bytes) -> bytes:
     if not is_valid_point(peer_q):
         raise Sec2BadPointError()
     return _exchange(private, peer_q)
+
+
+def claim_scalar() -> bytes:
+    """Rejection-sample an independent nonzero P-256 scalar."""
+    while True:
+        sample = secrets.token_bytes(32)
+        if bytes(32) < sample < P256_N.to_bytes(32, "big"):
+            return sample
+
+
+def claim_password(wide: bytes) -> bytes:
+    """C1 wide reduction with a nonzero result."""
+    from ._p256 import Curve
+
+    if len(wide) != 40:
+        raise ValueError("Expected a 40-byte password mapping")
+    with Curve() as curve:
+        scalar = curve.reduce(wide)
+    if secrets.compare_digest(scalar, bytes(32)):
+        raise Sec2BadPointError("Invalid claim password scalar")
+    return scalar
+
+
+def claim_share(private: bytes, password: bytes) -> bytes:
+    """Compute role A's fresh masked share."""
+    from ._p256 import Curve, M
+
+    with Curve() as curve:
+        return curve.spake(private, password, M, None)
+
+
+def claim_joint(private: bytes, password: bytes, ours: bytes, peer: bytes) -> bytes:
+    """Reject reflected or non-canonical shares before unmasking role B's point."""
+    from ._p256 import Curve, N
+
+    if peer == ours or peer[:1] != b"\x04" or not is_valid_point(peer[1:]):
+        raise Sec2BadPointError()
+    with Curve() as curve:
+        return curve.spake(private, password, N, peer)
+
+
+def check_claim_crypto() -> None:
+    """Exercise all native operations with public inputs before spending a Start."""
+    from ._p256 import Curve, N
+
+    try:
+        scalar = claim_password((1).to_bytes(40, "big"))
+        with Curve() as curve:
+            peer = curve.spake(scalar, scalar, N, None)
+        joint = claim_joint(scalar, scalar, claim_share(scalar, scalar), peer)
+        if joint[1:] != key_pair_from_scalar(scalar)[1]:
+            raise Sec2BadPointError("P-256 self-test failed")
+    except (AttributeError, OSError) as exc:
+        raise Sec2BadPointError("P-256 operations unavailable") from exc

@@ -197,6 +197,7 @@ version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
+    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy'",
 ]
 dependencies = [
     { name = "pycparser", marker = "implementation_name != 'PyPy'" },
@@ -977,6 +978,8 @@ source = { editable = "." }
 dependencies = [
     { name = "bleak" },
     { name = "bleak-retry-connector" },
+    { name = "cffi", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
+    { name = "cffi", version = "2.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
     { name = "cryptography" },
     { name = "epaper-dithering" },
     { name = "numpy" },
@@ -1025,6 +1028,7 @@ test = [
 requires-dist = [
     { name = "bleak", specifier = ">=1.0.1" },
     { name = "bleak-retry-connector", specifier = ">=3.5.0" },
+    { name = "cffi", specifier = ">=1.17.1" },
     { name = "cryptography", specifier = ">=41.0.0" },
     { name = "epaper-dithering", specifier = ">=7.1.0,<8" },
     { name = "nrf-ota", marker = "extra == 'nrf-ota'", specifier = ">=0.4.0" },

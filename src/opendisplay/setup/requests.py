@@ -19,21 +19,18 @@ class NeedKeyChoice:
 
 
 @dataclass(frozen=True)
-class NeedGesture:
-    """The user must act on the device; answer ``None`` once done.
+class NeedClaimSelection:
+    """Select this display over BLE (True) or stop (False). Selection is never saved."""
 
-    ``gesture`` is ``"claim_mode"``: power-cycle it twice quickly to enter claim mode.
-    """
-
-    gesture: str = "claim_mode"
-    kind: ClassVar[str] = "gesture"
+    uid: str
+    kind: ClassVar[str] = "claim_selection"
 
 
 @dataclass(frozen=True)
 class NeedClaimCode:
     """The six-digit code the display shows; answer it as typed. ``retry``: the last one was wrong."""
 
-    has_panel: bool = True
+    remaining_s: float = 0.0
     retry: bool = False
     kind: ClassVar[str] = "claim_code"
 
@@ -115,7 +112,7 @@ class NeedConfig:
 
 Request = (
     NeedKeyChoice
-    | NeedGesture
+    | NeedClaimSelection
     | NeedClaimCode
     | NeedPanelChoice
     | NeedConfirmation
@@ -129,7 +126,7 @@ _KINDS: dict[str, type[Any]] = {
     cls.kind: cls
     for cls in (
         NeedKeyChoice,
-        NeedGesture,
+        NeedClaimSelection,
         NeedClaimCode,
         NeedPanelChoice,
         NeedConfirmation,

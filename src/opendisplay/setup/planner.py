@@ -84,7 +84,7 @@ def _open_steps(
         return [], [*notes, "claim_choice"]
     if want_key is False:
         return configure, [*notes, "use_without_key"]
-    return [*configure, Step.CLAIM, Step.SECRETS], [*notes, "gesture", *(["change_wifi"] if secrets else [])]
+    return [*configure, Step.CLAIM, Step.SECRETS], [*notes, "select_ble", *(["change_wifi"] if secrets else [])]
 
 
 def _claimed_steps(

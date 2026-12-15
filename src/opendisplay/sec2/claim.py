@@ -1,255 +1,459 @@
-"""Claiming an unclaimed firmware 3.0 device: CMD_SEC_CLAIM (SECURITY_V2.md § 8).
-
-A port of od-sec2.js ``ClaimClient`` over a transport. The order protects the user:
-
-1. BEGIN, then NONCE: the client checks the device's commitment and unwraps the new key; the
-   device now shows a 6-digit code.
-2. The user **types** the code. A code that does not match the client's own is never sent as
-   CONFIRM: the claim is aborted (§ 8.4).
-3. The new key is **staged** in the key store, durably, before CONFIRM is sent; a store that
-   cannot hold it aborts the claim (§ 8.8 rule 1).
-4. CONFIRM. Only a verified ``tag_d`` **promotes** the key; otherwise it stays a candidate.
-"""
+"""Offline BLE claiming (OpenDisplay 3.0 §15). Only explicit selection spends a Start."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
-import logging
+import re
 import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from enum import Enum, IntEnum, auto
+from typing import TYPE_CHECKING
 
-from cryptography.exceptions import InvalidTag
-
-from .. import redraw
 from ..exceptions import OpenDisplayTimeoutError
-from . import kdf, wire
-from .errors import (
-    ClaimAttemptsExhaustedError,
-    Sec2ClaimUnconfirmedError,
-    Sec2CodeMismatchError,
-    Sec2DeviceError,
-    Sec2Error,
-    Sec2InterferenceError,
-    SecErr,
-    typed_device_error,
-)
-from .keystore import KeyStore
-from .primitives import PrivateKey, ccm_decrypt, ecdh, generate_key_pair, is_valid_point
-from .session import TIMEOUT_HANDSHAKE, Sec2Session, receive, send_fragments
+from . import kdf, primitives, wire
+from .errors import Sec2Error, Sec2FragmentError
+from .keystore import ClaimStore, PendingClaim
+from .session import Sec2Session, authenticate, receive, send_fragments
+from .wire import ClaimKind as Kind
 
 if TYPE_CHECKING:
     from ..transport import Transport
 
-_LOGGER = logging.getLogger(__name__)
-_CMD: Final = wire.CMD_SEC_CLAIM & 0xFF
-_ACCEPT_WINDOW_S: Final = 60
+
+def claim_time() -> float:
+    """Elapsed seconds including time asleep on the supported Linux host."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic()
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - claim_time()
+    if remaining <= 0:
+        raise OpenDisplayTimeoutError("Claim deadline expired")
+    return remaining
+
+
+class Eligibility(IntEnum):
+    """Advisory eligibility in firmware priority order."""
+
+    ELIGIBLE = 0
+    LOCKED = 1
+    CHECKING = 2
+    CLAIMED = 3
+    BUSY = 4
+    CONFIGURE = 5
+    UNUSABLE = 6
+    WAIT = 7
 
 
 @dataclass(frozen=True)
-class ClaimCode:
-    """What the device now shows (or would show): ask the user to type it."""
+class Availability:
+    """One display snapshot. A failed recovery update requires an explicit new read."""
 
-    code: str  # six digits
-    display: str  # "123 456"
-    has_panel: bool  # False: the device has no screen to show it on (§ 8.6)
+    reason: Eligibility
+    wait_s: int
+    auth: int
+    recovery_required: bool = False
+
+    @classmethod
+    def parse(cls, data: bytes, *, update: bool = False) -> Availability:
+        """Validate the permitted reason, wait and authentication pairs."""
+        reason, wait, auth = data[0], int.from_bytes(data[1:3], "little"), data[3]
+        if reason > 7 or (reason == 7) != bool(wait) or auth not in {2: (1, 4), 3: (1, 2)}.get(reason, (0,)):
+            raise Sec2FragmentError("Invalid claim availability")
+        return cls(Eligibility(reason), wait, auth, update and auth == 4)
 
 
-class ClaimFlow:  # pylint: disable=too-many-instance-attributes
-    """One claim of one device over one connection.
+class Phase(Enum):
+    """Visible states of one selection."""
 
-    Args:
-        transport: The connected BLE transport (claims are BLE only).
-        store: Where the new key is staged and promoted.
-        name: The device's name in the store (its advertised name).
-        uid: The device's uid, from SEC_STATUS.
-    """
+    DISCOVERY = auto()
+    AVAILABLE = auto()
+    PREPARING = auto()
+    DRAWING = auto()
+    READY = auto()
+    PROVING = auto()
+    COMMITTING = auto()
+    VERIFYING = auto()
+    VERIFIED = auto()
+    ENDED = auto()
+    UNCONFIRMED = auto()
 
-    def __init__(  # pylint: disable=too-many-arguments
+
+class InvalidClaimCode(ValueError):
+    """Input can be corrected locally without spending an attempt."""
+
+
+class ClaimEnded(Sec2Error):
+    """Terminal display outcome. The wait applies to a future explicit selection."""
+
+    def __init__(self, cause: int, wait_s: int) -> None:
+        self.cause, self.wait_s = cause, wait_s
+        super().__init__(f"Claim ended (cause {cause}, wait {wait_s}s)")
+
+
+class OwnershipUnconfirmed(Sec2Error):
+    """A commit may have reached the display. Keep the pending key for recovery."""
+
+
+class ClaimFlow:
+    """One selected display. All transitions run on the owning event loop."""
+
+    def __init__(
         self,
         transport: Transport,
-        store: KeyStore,
-        name: str,
+        store: ClaimStore,
         uid: bytes,
         *,
-        frag_max: int = wire.FRAG_MAX_MIN,
-        on_session: Callable[[Sec2Session], None] | None = None,
-        on_end: Callable[[], None] | None = None,
-        redraw_keys: tuple[str, ...] = (),
-        _key_pair: tuple[PrivateKey, bytes] | None = None,
-        _nc: bytes | None = None,
+        next_serial: Callable[[], int],
+        require_link: Callable[[], None],
+        transaction: Callable[[], contextlib.AbstractAsyncContextManager[None]],
+        on_session: Callable[[Sec2Session, bytes], None],
+        selected_at: float | None = None,
     ) -> None:
-        #: Ask the user once to hold the button again. Return immediately so CONFIRM can poll.
-        self.on_accept_pending: Callable[[], None] | None = None
-        self._on_session = on_session
-        self._on_end = on_end  # claim mode ends: the device reboots into normal mode and redraws
-        self._redraw_keys = redraw_keys  # BEGIN during a display pass is retried (BUSY)
-        if len(uid) != kdf.UID_LEN:
-            raise ValueError("uid must be 8 bytes")
-        self._transport, self._store, self._name, self._uid = transport, store, name, uid
-        self._frag_max = frag_max
-        self._private: PrivateKey | None = None
-        self._key_pair = _key_pair
-        self._nc = _nc
-        self._qc = self._qd = self._cd = self._tc = self._prk = b""
-        self._dflags = 0
-        self._code: ClaimCode | None = None
-        self.k_dev: bytes | None = None
+        self._transport, self._store, self.uid = transport, store, uid
+        self._next_serial, self._require_link, self._on_session = next_serial, require_link, on_session
+        self._transaction = transaction
+        self._selected = selected_at
+        self.phase = Phase.DISCOVERY
+        self.availability: Availability | None = None
+        self.entry_deadline = 0.0
+        self.attempts = 0
+        self._serial = 0
+        self._challenge: kdf.Challenge | None = None
+        self.cleanup_failed = False
+        self._reading = False
+        self._refresh_at = 0.0
+        self._active: asyncio.Task[object] | None = None
 
-    async def _exchange(self, sub: int, body: bytes) -> bytes:
-        await send_fragments(self._transport, _CMD, sub, body, self._frag_max)
+    @property
+    def remaining(self) -> float:
+        """Local input time in seconds. The display independently checks its own deadline."""
+        return max(0.0, self.entry_deadline - claim_time()) if self.phase is Phase.READY else 0.0
+
+    def _check(self) -> None:
+        self._require_link()
+        if self.phase in (Phase.ENDED, Phase.UNCONFIRMED, Phase.VERIFIED):
+            raise Sec2Error("Claim no longer active")
+
+    async def _send(self, kind: Kind, data: bytes = b"") -> None:
+        submission = self.attempts if kind in wire.SUBMISSIONS else 0
+        for frame in wire.claim_frames(kind, self._serial, submission, data):
+            self._check()
+            await self._transport.write_command(frame, response=True, drain_stale=False)
+
+    async def _read(self, deadline: float) -> tuple[Kind, int, bytes, float]:
+        while True:
+            self._check()
+            timeout = _remaining(deadline)
+            async with asyncio.timeout(timeout):
+                frame = await self._transport.read_response(timeout=timeout)
+            self._check()
+            now = claim_time()
+            _remaining(deadline)
+            if len(frame) < 10 or frame[:2] != b"\x00\x59":
+                continue
+            _, raw, fragment, serial, submission = wire.CLAIM_HEADER.unpack_from(frame)
+            if serial != self._serial or raw < 0x80:
+                continue
+            if raw not in Kind:
+                raise Sec2FragmentError("Unknown claim response kind")
+            kind = Kind(raw)
+            if kind in wire.SUBMISSIONS:
+                if submission < self.attempts:
+                    continue
+                if submission != self.attempts or submission == 0:
+                    raise Sec2FragmentError("Unexpected claim submission")
+            elif submission and (kind != Kind.REJECTED or submission != self.attempts):
+                continue
+            if kind == Kind.END:
+                if fragment != 0x80 or len(frame) != 13:
+                    raise Sec2FragmentError("Malformed End")
+                raise ClaimEnded(frame[10], int.from_bytes(frame[11:], "little"))
+            if kind == Kind.REJECTED:
+                if self.phase == Phase.COMMITTING:
+                    continue
+                raise Sec2Error("Display rejected claim request. Compatible firmware required")
+            if kind == Kind.CLEANUP_FAILED:
+                if fragment == 0x80 and len(frame) == 10:
+                    self.cleanup_failed = True
+                continue
+            return kind, fragment, frame[10:], getattr(frame, "arrived", now)
+
+    async def _receive(self, deadline: float, *expected: Kind) -> tuple[Kind, bytes, float]:
+        message = wire.ClaimAssembly()
+        while True:
+            kind, fragment, part, arrival = await self._read(min(deadline, message.deadline))
+            if kind not in expected:
+                completed = {Kind.READY: Kind.ACCEPTED, Kind.CONFIRM_B: Kind.SHARE_B, Kind.RECOVERY: Kind.STATUS}
+                if any(completed.get(next_kind) == kind for next_kind in expected):
+                    continue
+                raise Sec2FragmentError("Out-of-order claim message")
+            payload = message.feed(kind, fragment, part, arrival)
+            if payload is not None:
+                return kind, payload, message.first
+
+    async def discover(self) -> Availability:
+        """Read eligibility without starting or resuming a transaction."""
+        if self._reading or self.phase not in (Phase.DISCOVERY, Phase.AVAILABLE):
+            raise Sec2Error("Claim link is busy")
+        self._reading = True
+        self._active = asyncio.current_task()
+        self.availability = None
+        self._serial = self._next_serial()
         try:
-            return await receive(self._transport, _CMD, sub, self._frag_max)
-        except Sec2DeviceError as err:
-            typed = typed_device_error(err)
-            if isinstance(typed, ClaimAttemptsExhaustedError) and self._on_end is not None:
-                self._on_end()  # the third code is spent: claim mode ends, the device reboots
-            raise typed from err
+            deadline = claim_time() + 5
+            async with asyncio.timeout(5), self._transaction():
+                await self._send(Kind.DISCOVER, wire.CLAIM_PROFILE)
+                _, body, _ = await self._receive(deadline, Kind.STATUS)
+            if body[:10] != wire.CLAIM_PROFILE + self.uid:
+                raise Sec2Error("Incompatible claim profile or changed UID")
+            return self._snapshot(Availability.parse(body[10:]))
+        except (OpenDisplayTimeoutError, TimeoutError) as exc:
+            raise Sec2Error("Compatible claim firmware required. No discovery response") from exc
+        finally:
+            self._active = None
+            self._reading = False
 
-    async def begin(self) -> None:
-        """BEGIN: send ``Qc``, receive ``dflags``, ``Qd`` and the commitment ``Cd``.
+    def _snapshot(self, status: Availability) -> Availability:
+        self.availability = status
+        self.phase = Phase.AVAILABLE
+        self._refresh_at = claim_time() + (364 if status.reason == Eligibility.CHECKING else status.wait_s or 1)
+        return status
 
-        Raises:
-            NotInClaimModeError, AlreadyClaimedError, ClaimAttemptsExhaustedError,
-            DeviceLockedError, RateLimitedError, Sec2BusyError: the device refused, and why.
-        """
-        self._transport.drain_notifications()
-        self._private, self._qc = self._key_pair if self._key_pair is not None else generate_key_pair()
-        begin = bytes([wire.VERSION, self._frag_max]) + self._qc
-        reply = await redraw.retry_busy(lambda: self._exchange(wire.ClaimSub.BEGIN, begin), *self._redraw_keys)
-        self._dflags, self._qd, self._cd = reply[0], reply[1:65], reply[65:81]
-        if not is_valid_point(self._qd):
-            await self.abort()
-            raise Sec2InterferenceError("The display sent an invalid public key; the claim was aborted.")
+    async def refresh(self) -> Availability:
+        """Wait for the next automatic update while the picker is visible. Never Start."""
+        status = self.availability
+        if self._reading or self.phase != Phase.AVAILABLE or status is None:
+            raise Sec2Error("No active availability snapshot")
+        if status.reason == Eligibility.CHECKING and not status.recovery_required:
+            self._reading = True
+            self._active = asyncio.current_task()
+            self.availability = None
+            try:
+                async with self._transaction():
+                    _, data, _ = await self._receive(self._refresh_at, Kind.RECOVERY)
+                return self._snapshot(Availability.parse(data, update=True))
+            finally:
+                self._active = None
+                self._reading = False
+        if status.reason in (Eligibility.BUSY, Eligibility.WAIT) or (
+            status.reason == Eligibility.CLAIMED and status.auth == 1
+        ):
+            self._reading = True
+            self._active = asyncio.current_task()
+            try:
+                await asyncio.sleep(max(0, self._refresh_at - claim_time()))
+            finally:
+                self._active = None
+                self._reading = False
+            return await self.discover()
+        return status
 
-    async def exchange_nonces(self) -> ClaimCode:
-        """NONCE: reveal ``Nc``, receive ``Nd`` and the wrapped key; the device now shows the code.
-
-        Raises:
-            Sec2InterferenceError: The commitment does not open, or the key does not unwrap.
-        """
-        nc = self._nc if self._nc is not None else secrets.token_bytes(16)
-        reply = await self._exchange(wire.ClaimSub.NONCE, nc)
-        nd, wrapped = reply[:16], reply[16:44]
-        if not hmac.compare_digest(self._cd, kdf.commitment(nd, self._uid, self._qd, self._qc)):
-            await self.abort()
-            raise Sec2InterferenceError("The display's commitment does not match: someone may be interfering.")
-        assert self._private is not None
-        z = ecdh(self._private, self._qd)
-        self._private = None
-        self._tc = kdf.claim_transcript(self._dflags, self._uid, self._qc, self._qd, nc, nd)
-        self._prk = kdf.extract(bytes(16), z)
+    async def start(self, *, selected_at: float | None = None) -> Availability | None:
+        """Spend one explicit selection. Return a refusal or None when the code is visible."""
+        if self._reading or self.phase != Phase.AVAILABLE or not self.availability:
+            raise Sec2Error("A fresh eligible selection is required")
+        if self.availability.reason != Eligibility.ELIGIBLE:
+            self._selected = None
+            return self.availability
+        selected = self._selected if selected_at is None else selected_at
+        selected = claim_time() if selected is None else selected
+        self._selected = None
+        if not 0 <= selected <= claim_time():
+            raise Sec2Error("Invalid selection timestamp")
+        self._check()
+        self.phase = Phase.PREPARING
+        self._active = asyncio.current_task()
         try:
-            self.k_dev = ccm_decrypt(
-                kdf.kdf(self._prk, "OD2/wrap", self._tc), kdf.WRAP_NONCE, kdf.wrap_aad(self._uid), wrapped
-            )
-        except InvalidTag as err:
-            await self.abort()
-            raise Sec2InterferenceError("Could not unwrap the key: someone may be interfering.") from err
-        code = kdf.code_from_raw(kdf.code_raw(nc, self._uid, self._qc, self._qd, nd))
-        self._code = ClaimCode(code, kdf.format_code(code), bool(self._dflags & wire.DFLAG_HAS_PANEL))
-        return self._code
-
-    def code_matches(self, typed: str) -> bool:
-        """Whether ``typed`` ("123 456", "123456", ...) is the client's own code."""
-        return self._code is not None and kdf.normalize_typed_code(typed) == self._code.code
-
-    async def confirm(self, typed: str) -> Sec2Session:
-        """CONFIRM with the code the user typed; returns the session the claim opens.
-
-        Raises:
-            Sec2CodeMismatchError: The code differs; ABORT was sent and nothing is kept.
-            Sec2StorageError: The key could not be stored; ABORT was sent.
-            Sec2ClaimUnconfirmedError: The device's proof failed; the key stays a candidate.
-        """
-        if not self.code_matches(typed):
-            await self.abort()
-            raise Sec2CodeMismatchError()
-        return await self._confirm()
-
-    async def confirm_without_code(self, *, acknowledged: bool) -> Sec2Session:
-        """CONFIRM without a code check: only for a display without a working screen (§ 8.6).
-
-        The caller must have refused this path when it has any record of a display for this
-        device, and must have shown the warning; ``acknowledged`` is the user's explicit yes.
-        """
-        if not acknowledged:
-            raise ValueError("A claim without the code check needs the user to acknowledge the warning")
-        return await self._confirm()
-
-    async def _send_confirm(self, tag: bytes) -> bytes | None:
-        try:
-            return await self._exchange(wire.ClaimSub.CONFIRM, tag)
-        except Sec2DeviceError as err:
-            if not (
-                self._dflags & wire.DFLAG_HOLD and err.sub == wire.ClaimSub.CONFIRM and err.err == SecErr.ACCEPT_PENDING
-            ):
-                raise
-            return None
-
-    async def _confirm_reply(self, tag: bytes) -> bytes:
-        reply = await self._send_confirm(tag)
-        if reply is not None:
-            return reply
-        # A hold completed just before expiry can still be collected on the next poll (§ 8.9).
-        deadline = time.monotonic() + _ACCEPT_WINDOW_S
-        try:
-            async with asyncio.timeout(_ACCEPT_WINDOW_S + 1 + TIMEOUT_HANDSHAKE):
-                if self.on_accept_pending is not None:
-                    self.on_accept_pending()
-                while True:
-                    await asyncio.sleep(1)
-                    final_poll = time.monotonic() >= deadline
-                    reply = await self._send_confirm(tag)
-                    if reply is not None:
-                        return reply
-                    if final_poll:
-                        raise TimeoutError
-        except TimeoutError as exc:
-            raise OpenDisplayTimeoutError("Timed out waiting for the second button hold.") from exc
-
-    async def _confirm(self) -> Sec2Session:
-        assert self.k_dev is not None and self._code is not None
-        try:
-            self._store.stage(self._name, self.k_dev, "claim")
-        except Exception:
+            async with asyncio.timeout(_remaining(selected + 65)), self._transaction():
+                return await self._start(selected)
+        except BaseException:
             await self.abort()
             raise
-        k_conf = kdf.key_hierarchy(self.k_dev, self._uid).k_conf
-        reply = await self._confirm_reply(kdf.kdf(k_conf, "OD2/claim-c", self._tc))
-        if not hmac.compare_digest(reply[:16], kdf.kdf(k_conf, "OD2/claim-d", self._tc)):
-            raise Sec2ClaimUnconfirmedError()
-        self._store.promote(self._name, self.k_dev, uid=self._uid)
-        keys = kdf.session_keys(self._prk, self._tc)
-        self._prk = b""
-        _LOGGER.info("Claimed %s", self._name)
-        session = Sec2Session(
-            k_h2d=keys.k_h2d,
-            k_d2h=keys.k_d2h,
-            sid=keys.sid,
-            timeout_s=int.from_bytes(reply[16:18], "little"),
-            established_at=time.monotonic(),
+        finally:
+            self._active = None
+
+    async def _start(self, selected: float) -> Availability | None:
+        primitives.check_claim_crypto()
+        await asyncio.to_thread(self._store.check_claim_storage)
+        self._check()
+        _remaining(selected + 65)
+        host = secrets.token_bytes(8)
+        self._serial = self._next_serial()
+        self.phase = Phase.DRAWING
+        await self._send(Kind.START, wire.CLAIM_PROFILE + host)
+        kind, body, _ = await self._receive(selected + 65, Kind.ACCEPTED, Kind.REFUSED)
+        if kind == Kind.REFUSED:
+            if not body[0]:
+                raise Sec2FragmentError("Invalid refusal")
+            auth = {2: 1, 3: 2}.get(body[0], 0)
+            return self._snapshot(Availability.parse(body + bytes([auth])))
+        draw = int.from_bytes(body, "little")
+        if not 1 <= draw <= 60000:
+            raise Sec2FragmentError("Invalid draw duration")
+        _, ready, first = await self._receive(selected + 5 + draw / 1000, Kind.READY)
+        remaining = int.from_bytes(ready[16:], "little")
+        if not 1 <= remaining <= 120000:
+            raise Sec2FragmentError("Invalid Ready duration")
+        self.entry_deadline = first + remaining / 1000 - 2
+        _remaining(self.entry_deadline)
+        self._challenge = kdf.Challenge(
+            self.uid, self._serial.to_bytes(4, "little"), host, ready[:16], body, ready[16:]
         )
-        if self._on_session is not None:
-            self._on_session(session)
-        if self._on_end is not None:
-            self._on_end()  # claim mode ends at the disconnect (SECURITY_V2 U5)
-        return session
+        self.phase = Phase.READY
+        return None
 
     async def abort(self) -> None:
-        """ABORT: the device discards the pending claim and its key candidate."""
-        self._private, self._prk = None, b""
-        await send_fragments(self._transport, _CMD, wire.ClaimSub.ABORT, b"", self._frag_max)
-        try:  # read the (empty) reply so it is not taken for the next command's answer
-            await receive(self._transport, _CMD, wire.ClaimSub.ABORT, self._frag_max)
-        except (OpenDisplayTimeoutError, Sec2Error) as err:
-            _LOGGER.debug("No clean ABORT reply: %s", err)
+        """Cancel once before the first possible commit write. Never undo a handoff."""
+        if self.phase in (Phase.COMMITTING, Phase.VERIFYING, Phase.VERIFIED, Phase.UNCONFIRMED, Phase.ENDED):
+            return
+        live = self.phase in (Phase.DRAWING, Phase.READY, Phase.PROVING)
+        self.phase = Phase.ENDED
+        self._challenge = None
+        if self._active and self._active is not asyncio.current_task():
+            self._active.cancel()
+        if live:
+            with contextlib.suppress(Exception):
+                self._require_link()
+                async with asyncio.timeout(1), self._transaction():
+                    self._require_link()
+                    await self._transport.write_command(
+                        wire.claim_frames(Kind.CANCEL, self._serial, 0)[0], drain_stale=False
+                    )
+
+    async def _prove(self, digits: bytes, challenge: kdf.Challenge, click: float) -> kdf.Installation | None:
+        attempt = bytes([self.attempts])
+        submission = self.attempts.to_bytes(2, "little")
+        password = challenge.password(digits)
+        private = primitives.claim_scalar()
+        host = primitives.claim_share(private, password)
+        await self._send(Kind.SHARE_A, host)
+        _, reply, _ = await self._receive(click + 14, Kind.SHARE_B)
+        if reply[:1] != attempt:
+            raise Sec2FragmentError("Unexpected claim attempt")
+        joint = primitives.claim_joint(private, password, host, reply[1:])
+        proof = challenge.proof(submission, attempt, host, reply[1:], joint, password)
+        await self._send(Kind.CONFIRM_A, proof.host)
+        kind, body, _ = await self._receive(click + 14, Kind.CONFIRM_B, Kind.MISMATCH)
+        if body[:1] != attempt:
+            raise Sec2FragmentError("Unexpected confirmation attempt")
+        if kind == Kind.MISMATCH:
+            # Eight seconds to hand off the mismatch, plus one for delivery and editing.
+            if self.attempts >= 3 or body[1] != 3 - self.attempts or claim_time() > click + 9:
+                raise Sec2FragmentError("Invalid retry response")
+            return None
+        return proof.verify(body[1:], challenge.serial, submission, attempt)
+
+    async def submit(self, code: str) -> bool:
+        """True only after live mutual authentication. False requests correction on this link."""
+        if self.phase != Phase.READY or self._challenge is None:
+            raise Sec2Error("Claim input is closed")
+        click = claim_time()
+        if click >= self.entry_deadline:
+            await self.abort()
+            raise OpenDisplayTimeoutError("Claim code expired")
+        if not re.fullmatch("[0-9]{3} ?[0-9]{3}", code):
+            raise InvalidClaimCode("Enter six ASCII digits, optionally grouped in threes")
+        self.phase = Phase.PROVING
+        self.attempts += 1
+        self._active = asyncio.current_task()
+        try:
+            async with self._transaction():
+                self._check()
+                return await self._submit(code, click, self._challenge)
+        except BaseException:
+            await self.abort()
+            raise
+        finally:
+            self._active = None
+
+    async def _submit(self, code: str, click: float, challenge: kdf.Challenge) -> bool:
+        async with asyncio.timeout(_remaining(click + 14)):
+            result = await self._prove(code.replace(" ", "").encode("ascii"), challenge, click)
+            if result is None:
+                self.entry_deadline = max(self.entry_deadline, claim_time() + 30)
+                self.phase = Phase.READY
+                return False
+            pending = PendingClaim(self.uid, challenge.transaction, result.owner)
+            await asyncio.to_thread(self._store.stage_claim, pending)
+        # No suspension between the final cancellation/link check and handoff.
+        self._check()
+        _remaining(click + 14)
+        self._challenge = None
+        self.phase = Phase.COMMITTING
+        try:
+            await self._commit(result, pending, click)
+            self.phase = Phase.VERIFIED
+            return True
+        except asyncio.CancelledError:
+            self.phase = Phase.UNCONFIRMED
+            raise
+        except Exception as exc:
+            self.phase = Phase.UNCONFIRMED
+            raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery") from exc
+
+    async def _commit(self, result: kdf.Installation, pending: PendingClaim, click: float) -> None:
+        handoff = claim_time()
+        async with asyncio.timeout(_remaining(click + 15)):
+            await self._send(Kind.COMMIT, result.commit)
+        ready = await self._ready(result.receipt, handoff, click + 30)
+        self.phase = Phase.VERIFYING
+        # Exclusive, single reserved HELLO. Ordinary key iteration and BUSY retries
+        # would consume the reservation on a different credential.
+        self._check()
+        limit = ready + 8
+        if claim_time() > ready + 2:
+            raise OpenDisplayTimeoutError("Claim reservation expired")
+        async with asyncio.timeout(_remaining(limit)):
+            session = await authenticate(self._transport, pending.key, pending.uid, require_link=self._check)
+        self._check()
+        if claim_time() > limit:
+            raise OpenDisplayTimeoutError("Claim verification expired")
+        await asyncio.to_thread(self._store.promote_claim, pending)
+        self._check()
+        self._on_session(session, pending.key)
+
+    async def _ready(self, expected: bytes, handoff: float, deadline: float) -> float:
+        receipt: wire.ClaimAssembly | None = wire.ClaimAssembly()
+        poll = handoff + 1
+        while True:
+            now = claim_time()
+            _remaining(deadline)
+            if receipt and now >= receipt.deadline:
+                receipt = None
+            if now >= poll:
+                poll = now + 1
+                async with asyncio.timeout(_remaining(min(poll, deadline))):
+                    await self._send(Kind.READINESS)
+            until = min(deadline, poll, receipt.deadline if receipt else deadline)
+            try:
+                kind, fragment, data, arrival = await self._read(until)
+            except (OpenDisplayTimeoutError, TimeoutError):
+                continue
+            except Sec2FragmentError:
+                continue
+            if kind == Kind.AUTH and fragment == 0x80:
+                if data in (b"\x02", b"\x03"):
+                    return arrival
+                if data == b"\x04":
+                    raise Sec2Error("Ownership recovery required")
+            if kind == Kind.RECEIPT and receipt:
+                try:
+                    body = receipt.feed(kind, fragment, data, arrival)
+                except Sec2FragmentError:
+                    receipt = None
+                    continue
+                if body is not None:
+                    if hmac.compare_digest(body, expected):
+                        return receipt.first
+                    receipt = None
 
 
 async def exit_claim_mode(transport: Transport, *, frag_max: int = wire.FRAG_MAX_MIN) -> None:
-    """EXIT: end claim mode and use the device without a key (it reboots into normal mode)."""
-    await send_fragments(transport, _CMD, wire.ClaimSub.EXIT, b"", frag_max)
-    await receive(transport, _CMD, wire.ClaimSub.EXIT, frag_max)
+    """Leave an older display's claim mode without installing a key."""
+    await send_fragments(transport, 0x55, wire.ClaimSub.EXIT, b"", frag_max)
+    await receive(transport, 0x55, wire.ClaimSub.EXIT, frag_max)

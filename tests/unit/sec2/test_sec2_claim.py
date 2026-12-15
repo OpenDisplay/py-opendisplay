@@ -1,335 +1,422 @@
-"""Claiming a firmware 3.0 device: CMD_SEC_CLAIM (SECURITY_V2.md § 8; vectors V3_claim)."""
+"""OpenDisplay 3.0 §15 conformance, pinned at protocol 80456af7617e3cf91cabcbfcdf112c13c438561d."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections import deque
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
-from refdevice import RefDevice
+from refdevice import ClaimPeer
 
-from opendisplay import redraw
+import opendisplay
 from opendisplay.exceptions import OpenDisplayTimeoutError
-from opendisplay.sec2 import claim, errors, wire
-from opendisplay.sec2.claim import ClaimFlow, exit_claim_mode
-from opendisplay.sec2.keystore import MemoryKeyStore
-from opendisplay.sec2.primitives import key_pair_from_scalar
+from opendisplay.sec2 import claim, errors, kdf, primitives, wire
+from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
+from opendisplay.sec2.wire import ClaimKind as K
 
-VECTORS = json.loads((Path(__file__).parents[2] / "fixtures" / "sec2_vectors.json").read_text())
-_h = bytes.fromhex
-NAME = "OD4064C9"
+V = json.loads((Path(__file__).parents[2] / "fixtures/ble_claim_vectors.json").read_text())
+h = bytes.fromhex
 
 
-class _ScriptedTransport:
-    """Answers each LAST fragment with the next scripted reply frames."""
-
-    max_frame = 244
-    supports_write_without_response = True
-
-    def __init__(self, replies: list[list[bytes]]) -> None:
-        self.written: list[bytes] = []
-        self._replies = deque(replies)
-        self._queue: deque[bytes] = deque()
-
-    async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
-        self.written.append(data)
-        if data[3] & wire.FRAG_LAST:
-            self._queue.extend(self._replies.popleft() if self._replies else [])
-
-    async def read_response(self, timeout: float = 5.0) -> bytes:
-        return self._queue.popleft()
-
-    def drain_notifications(self) -> int:
-        return 0
+def test_rfc9382():
+    row = {name: h(data) for name, data in V["rfc9382"].items()}
+    assert primitives.claim_share(row["x"], row["w"]) == row["pA"]
+    joint = primitives.claim_joint(row["x"], row["w"], row["pA"], row["pB"])
+    assert joint == row["K"]
+    transcript = kdf.fields(b"server", b"client", row["pA"], row["pB"], joint, row["w"])
+    assert transcript == row["TT"]
+    proof = kdf.confirmations(transcript, b"")
+    assert (proof.ke, proof.host, proof.display) == (row["Ke"], row["cA"], row["cB"])
 
 
-def _flow(row: dict[str, Any], transport: _ScriptedTransport, store: MemoryKeyStore) -> ClaimFlow:
-    i = row["inputs"]
-    return ClaimFlow(
-        transport,  # type: ignore[arg-type]
-        store,
-        NAME,
-        _h(i["uid"]),
-        frag_max=row["frag_max"],
-        _key_pair=key_pair_from_scalar(_h(i["dc"])),
-        _nc=_h(i["Nc"]),
+@pytest.mark.parametrize("row", V["success"])
+def test_profile(row):
+    i = row["input"]
+    expected = {name: h(data) for name, data in row["expected"].items()}
+    challenge = kdf.Challenge(
+        h(i["uid"]),
+        i["T"].to_bytes(4, "little"),
+        h(i["H"]),
+        h(i["D"]),
+        i["draw_ms"].to_bytes(2, "little"),
+        i["remaining_ms"].to_bytes(4, "little"),
     )
-
-
-def _replies(row: dict[str, Any], *names: str) -> list[list[bytes]]:
-    return [[_h(f) for f in row["messages"][name]["d2h"]] for name in names]
-
-
-@pytest.mark.parametrize("row", VECTORS["V3_claim"], ids=lambda r: f"frag{r['frag_max']}-{r['inputs']['claim_mode']}")
-async def test_a_claim_matches_the_vectors_end_to_end(row: dict[str, Any]) -> None:
-    store = MemoryKeyStore()
-    transport = _ScriptedTransport(_replies(row, "BEGIN", "NONCE", "CONFIRM"))
-    flow = _flow(row, transport, store)
-
-    await flow.begin()
-    code = await flow.exchange_nonces()
-    assert (code.code, code.display) == (row["code"], row["code_display"])
-    assert flow.code_matches(row["code_display"])
-    session = await flow.confirm(row["code_display"])
-
-    messages = row["messages"]
-    assert transport.written == [
-        _h(f) for f in messages["BEGIN"]["h2d"] + messages["NONCE"]["h2d"] + messages["CONFIRM"]["h2d"]
-    ]
-    assert (session.k_h2d, session.k_d2h, session.sid) == (_h(row["k_h2d"]), _h(row["k_d2h"]), _h(row["sid"]))
-    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]
-    assert store.uid(NAME) == _h(row["inputs"]["uid"])
-    assert flow.k_dev == _h(row["inputs"]["K_new"])
-
-
-async def test_a_wrong_code_is_never_confirmed() -> None:
-    row = VECTORS["V3_claim"][0]
-    store = MemoryKeyStore()
-    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [_h(f) for f in row["messages"]["ABORT"]["d2h"]]])
-    flow = _flow(row, transport, store)
-    await flow.begin()
-    await flow.exchange_nonces()
-    wrong = "000000" if row["code"] != "000000" else "111111"
-
-    with pytest.raises(errors.Sec2CodeMismatchError):
-        await flow.confirm(wrong)
-
-    assert transport.written[-1] == _h(row["messages"]["ABORT"]["h2d"][0])  # ABORT, not CONFIRM
-    assert all(f[2] != wire.ClaimSub.CONFIRM for f in transport.written)
-    assert store.keys_to_try(NAME) == []  # a wrong code keeps nothing
-
-
-async def test_a_broken_commitment_aborts() -> None:
-    row = VECTORS["V3_claim"][0]
-    nonce_body = bytearray(_h(row["messages"]["NONCE"]["d2h_body"]))
-    nonce_body[0] ^= 0x01  # Nd no longer opens Cd
-    transport = _ScriptedTransport(
-        [
-            _replies(row, "BEGIN")[0],
-            wire.fragment(0x55, 2, bytes(nonce_body), row["frag_max"]),
-            [bytes([0x00, 0x55, 0x04, 0x80])],
-        ]
+    assert challenge.transaction == expected["transaction"]
+    password = challenge.password(i["digits"].encode())
+    assert password == expected["w"]
+    private = h(i["x"])
+    host = primitives.claim_share(private, password)
+    assert host == expected["pA"]
+    joint = primitives.claim_joint(private, password, host, expected["pB"])
+    assert joint == expected["K"]
+    sub, attempt = i["S"].to_bytes(2, "little"), bytes([i["a"]])
+    proof = challenge.proof(sub, attempt, host, expected["pB"], joint, password)
+    assert (proof.aad, proof.host, proof.display) == (expected["AAD"], expected["cA"], expected["cB"])
+    result = proof.verify(expected["cB"], challenge.serial, sub, attempt)
+    assert (result.owner, result.commit, result.receipt) == (
+        expected["owner"],
+        attempt + b"\x01" + expected["U"],
+        attempt + b"\x01" + expected["V"],
     )
-    flow = _flow(row, transport, MemoryKeyStore())
-    await flow.begin()
-
-    with pytest.raises(errors.Sec2InterferenceError, match="commitment"):
-        await flow.exchange_nonces()
-    assert transport.written[-1][2] == wire.ClaimSub.ABORT
+    with pytest.raises(errors.Sec2MutualAuthError):
+        proof.verify(bytes(32), challenge.serial, sub, attempt)
 
 
-async def test_the_key_is_staged_before_confirm_and_a_store_failure_aborts() -> None:
-    row = VECTORS["V3_claim"][0]
+@pytest.mark.parametrize("case", V["invalid_shares"], ids=lambda case: case["name"])
+def test_invalid_point(case):
+    row = V["success"][0]["expected"]
+    from opendisplay.sec2._p256 import Curve, M
 
-    class _BrokenStore(MemoryKeyStore):
-        def stage(self, name: str, key: bytes, kind: str) -> None:
-            raise errors.Sec2StorageError("disk full")
-
-    transport = _ScriptedTransport([*_replies(row, "BEGIN", "NONCE"), [bytes([0x00, 0x55, 0x04, 0x80])]])
-    flow = _flow(row, transport, _BrokenStore())
-    await flow.begin()
-    await flow.exchange_nonces()
-
-    with pytest.raises(errors.Sec2StorageError):
-        await flow.confirm(row["code"])
-    assert all(f[2] != wire.ClaimSub.CONFIRM for f in transport.written)
-    assert transport.written[-1][2] == wire.ClaimSub.ABORT
-
-
-async def test_an_unverified_device_proof_keeps_the_key_as_a_candidate() -> None:
-    row = VECTORS["V3_claim"][0]
-    confirm_body = bytearray(_h(row["messages"]["CONFIRM"]["d2h_body"]))
-    confirm_body[0] ^= 0x01  # a wrong tag_d
-    store = MemoryKeyStore()
-    transport = _ScriptedTransport(
-        [*_replies(row, "BEGIN", "NONCE"), wire.fragment(0x55, 3, bytes(confirm_body), row["frag_max"])]
-    )
-    flow = _flow(row, transport, store)
-    await flow.begin()
-    await flow.exchange_nonces()
-
-    with pytest.raises(errors.Sec2ClaimUnconfirmedError):
-        await flow.confirm(row["code"])
-    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]  # kept: rule 4 of § 8.8
-    assert store.uid(NAME) is None  # not confirmed
-
-
-@pytest.mark.parametrize(
-    ("err", "error"),
-    [
-        (wire.SecErr.NOT_IN_CLAIM_MODE, errors.NotInClaimModeError),
-        (wire.SecErr.ALREADY_CLAIMED, errors.AlreadyClaimedError),
-        (wire.SecErr.ATTEMPTS_EXHAUSTED, errors.ClaimAttemptsExhaustedError),
-        (wire.SecErr.LOCKED, errors.DeviceLockedError),
-        (wire.SecErr.RATE_LIMITED, errors.RateLimitedError),
-        (wire.SecErr.BUSY, errors.Sec2BusyError),
-    ],
-)
-async def test_each_device_refusal_is_typed_and_says_what_to_do(
-    err: wire.SecErr, error: type[Exception], monkeypatch: pytest.MonkeyPatch
-) -> None:  # Review Focus 6
-    t = [0.0]
-
-    async def sleep(seconds: float) -> None:  # BUSY is retried after the pass: let its allowance run out
-        t[0] += redraw.REDRAW_ALLOWANCE_S
-
-    monkeypatch.setattr(redraw, "_clock", lambda: t[0])
-    monkeypatch.setattr(redraw, "_sleep", sleep)
-    row = VECTORS["V3_claim"][0]
-    transport = _ScriptedTransport([[bytes([0xFF, 0x55, 0x01, int(err)])]])
-    flow = _flow(row, transport, MemoryKeyStore())
-
-    with pytest.raises(error) as raised:
-        await flow.begin()
-    assert len(str(raised.value)) > 20  # a sentence for the user, not just a code
-
-
-async def test_no_panel_claim_needs_an_explicit_acknowledgement() -> None:  # § 8.6
-    row = next(r for r in VECTORS["V3_claim"])
-    store = MemoryKeyStore()
-    transport = _ScriptedTransport(_replies(row, "BEGIN", "NONCE", "CONFIRM"))
-    flow = _flow(row, transport, store)
-    await flow.begin()
-    await flow.exchange_nonces()
-
-    with pytest.raises(ValueError, match="acknowledge"):
-        await flow.confirm_without_code(acknowledged=False)
-    session = await flow.confirm_without_code(acknowledged=True)
-
-    assert session.sid == _h(row["sid"])
-    assert store.keys_to_try(NAME) == [_h(row["inputs"]["K_new"])]
-
-
-async def test_exit_claim_mode_sends_exit() -> None:
-    row = VECTORS["V3_claim"][0]
-    transport = _ScriptedTransport([[_h(f) for f in row["messages"]["EXIT"]["d2h"]]])
-
-    await exit_claim_mode(transport, frag_max=row["frag_max"])  # type: ignore[arg-type]
-
-    assert transport.written == [_h(f) for f in row["messages"]["EXIT"]["h2d"]]
-
-
-@pytest.mark.parametrize("panel", [True, False])
-async def test_hold_repeats_only_confirm_and_prompts_once(monkeypatch: pytest.MonkeyPatch, panel: bool) -> None:
-    device = RefDevice(claim_mode=True, dflags=0x11 if panel else 0x10)
-    device.pending_holds = 2
-    store = MemoryKeyStore()
-    stage = Mock(wraps=store.stage)
-    monkeypatch.setattr(store, "stage", stage)
-    on_session, on_end = Mock(), Mock()
-    flow = ClaimFlow(device, store, NAME, device.uid, on_session=on_session, on_end=on_end)
-
-    def prompt() -> None:
-        stage.assert_called_once_with(NAME, flow.k_dev, "claim")
-        assert store.uid(NAME) is None and not device.claimed
-        assert device.pending_holds == 1
-        on_session.assert_not_called()
-        on_end.assert_not_called()
-
-    flow.on_accept_pending = Mock(side_effect=prompt)
-    sleep = AsyncMock()
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-    await flow.begin()
-    code = await flow.exchange_nonces()
-    device.written.clear()
-    session = await flow.confirm(code.code) if panel else await flow.confirm_without_code(acknowledged=True)
-
-    assert [call.args for call in sleep.await_args_list] == [(1,), (1,)]
-    assert len(device.written) == 3 and len(set(device.written)) == 1
-    assert device.written[0][2] == wire.ClaimSub.CONFIRM
-    flow.on_accept_pending.assert_called_once_with()
-    stage.assert_called_once()
-    on_session.assert_called_once_with(session)
-    on_end.assert_called_once_with()
-    assert store.uid(NAME) == device.uid and store.keys_to_try(NAME) == [device.k_dev]
-
-
-@pytest.mark.parametrize(
-    ("flags", "replies", "expected"),
-    [
-        (0x01, [_h("ff550310")], errors.Sec2DeviceError),
-        (0x11, [_h("ff550210")], errors.Sec2DeviceError),
-        (0x11, [_h("ff550310"), _h("ff550302")], errors.Sec2DeviceError),
-        (0x11, [_h("ff550310"), _h("ff55030d")], errors.ClaimAttemptsExhaustedError),
-        (0x11, [_h("ff550310"), _h("00550380") + bytes(18)], errors.Sec2ClaimUnconfirmedError),
-        (0x11, [_h("ff550310"), ConnectionError()], ConnectionError),
-    ],
-)
-async def test_hold_stops_on_other_replies(
-    monkeypatch: pytest.MonkeyPatch, flags: int, replies: list[bytes | Exception], expected: type[Exception]
-) -> None:
-    device = RefDevice(claim_mode=True, dflags=flags)
-    store = MemoryKeyStore()
-    flow = ClaimFlow(device, store, NAME, device.uid, frag_max=244)
-    await flow.begin()
-    code = await flow.exchange_nonces()
-    monkeypatch.setattr(device, "read_response", AsyncMock(side_effect=replies))
-    sleep = AsyncMock()
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-    with pytest.raises(expected):
-        await flow.confirm(code.code)
-    assert sleep.await_count == len(replies) - 1
-    assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_hold_timeout_or_cancellation_keeps_the_candidate(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
-    device = RefDevice(claim_mode=True, dflags=0x11)
-    device.pending_holds = 2
-    store = MemoryKeyStore()
-    flow = ClaimFlow(device, store, NAME, device.uid)
-    await flow.begin()
-    code = await flow.exchange_nonces()
-    assert claim._ACCEPT_WINDOW_S == 60
-    if cancel:
-        monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
-    else:
-        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-        monkeypatch.setattr(claim, "_ACCEPT_WINDOW_S", 0)
-    with pytest.raises(asyncio.CancelledError if cancel else OpenDisplayTimeoutError):
-        await flow.confirm(code.code)
-    assert device.pending_holds == int(cancel)
-    assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
-
-
-@pytest.mark.parametrize("accepted", [True, False])
-async def test_hold_collects_the_final_reply_at_the_deadline(monkeypatch: pytest.MonkeyPatch, accepted: bool) -> None:
-    device = RefDevice(claim_mode=True, dflags=0x11)
-    device.pending_holds = 2
-    store = MemoryKeyStore()
-    flow = ClaimFlow(device, store, NAME, device.uid)
-    await flow.begin()
-    code = await flow.exchange_nonces()
-    device.written.clear()
-    timeout = Mock(wraps=asyncio.timeout)
-    monkeypatch.setattr(asyncio, "timeout", timeout)
-    clock = Mock()
-    clock.monotonic.return_value = 0.0
-    monkeypatch.setattr(claim, "time", clock)
-
-    async def sleep(seconds: float) -> None:
-        assert seconds == 1
-        if clock.monotonic() == 0:
-            clock.monotonic.return_value = 59.25
+    peer = h(case["bytes"])
+    with pytest.raises(errors.Sec2BadPointError):
+        # P2 negatives are Share A inputs to B. The reflected share is B's own
+        # and the identity input is wM, whereas a host subtracts wN.
+        if case["reject"] == "identity":
+            with Curve() as curve:
+                curve.spake(h(row["y"]), h(row["w"]), M, peer)
         else:
-            assert device.pending_holds == 0
-            clock.monotonic.return_value = 60.25
-            if not accepted:
-                monkeypatch.setattr(device, "read_response", AsyncMock(return_value=_h("ff550302")))
+            primitives.claim_joint(h(row["y"]), h(row["w"]), h(row["pB"]), peer)
 
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-    if accepted:
-        session = await flow.confirm(code.code)
-        assert device.session is not None and session.sid == device.session.sid
-        assert store.uid(NAME) == device.uid
-    else:
-        with pytest.raises(errors.Sec2DeviceError) as exc:
-            await flow.confirm(code.code)
-        assert exc.value.err == wire.SecErr.BAD_STATE
-        assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
-    assert len(device.written) == 3 and len(set(device.written)) == 1
-    timeout.assert_called_once_with(60 + 1 + claim.TIMEOUT_HANDSHAKE)
+
+@pytest.mark.parametrize("row", V["wire"].values(), ids=V["wire"])
+def test_frames(row):
+    frames = list(map(h, row["frames"]))
+    kind = K(frames[0][2])
+    assert wire.claim_frames(kind, row["T"], row["S"], h(row["payload"])) == frames
+    message = wire.ClaimAssembly()
+    for frame in frames:
+        result = message.feed(kind, frame[3], frame[10:], 0)
+    assert result == h(row["payload"])
+
+
+@pytest.fixture
+def peer(monkeypatch):
+    device = ClaimPeer()
+    monkeypatch.setattr(claim, "claim_time", lambda: device.now)
+    return device
+
+
+@pytest.fixture
+def store(tmp_path):
+    return JsonFileKeyStore(tmp_path / "keys.json")
+
+
+async def test_two_late_corrections_same_code(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        assert peer.events == ["discover"]
+        assert await flow.start() is None
+        assert flow.remaining == 118
+        for invalid in ("12345", "1234567", " 123456", "123  456", "１２３４５６", "123\t456"):
+            with pytest.raises(ValueError):
+                await flow.submit(invalid)
+        assert flow.attempts == 0
+        peer.mismatch_delay = 8.75
+        for _ in range(2):
+            peer.advance(flow.remaining - 0.001)
+            assert not await flow.submit("123456")
+            assert flow.remaining == pytest.approx(30)
+            assert peer.shown_code == "004729"
+        peer.advance(flow.remaining - 0.001)
+        assert await flow.submit("004 729")
+        assert flow.phase == claim.Phase.VERIFIED and dev.security.sec2_session_open
+        assert peer.events.count("draw") == peer.events.count("start") == peer.events.count("commit") == 1
+        assert len({frame[10:] for frame in peer.written if frame[:4] == b"\x00Y\x03\0"}) == 3
+        assert store.keys_to_try(owner_slot(peer.uid)) == [peer.k_dev]
+        assert not store.pending_claims(peer.uid)
+        assert all(frame[:2] != b"\0U" for frame in peer.written)
+
+
+async def test_third_mismatch_terminal(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        for _ in range(2):
+            assert not await flow.submit("111111")
+        with pytest.raises(claim.ClaimEnded) as end:
+            await flow.submit("111111")
+        assert end.value.cause == 5
+        with pytest.raises(errors.Sec2Error):
+            await flow.submit("004729")
+        assert peer.attempts == 3 and peer.events.count("cancel") == 1
+
+
+@pytest.mark.parametrize("receipt", ["lost", "partial", "gap", "duplicate", "corrupt"])
+async def test_reserved_auth(peer, store, receipt):
+    peer.receipt = receipt
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        assert await flow.submit("004729")
+        assert peer.handshake_starts == 1 and peer.events.count("commit") == 1
+        assert peer.events.count("readiness") == int(receipt != "duplicate")
+
+
+async def test_recovery_update(peer, store):
+    peer.reason, peer.auth = 2, 4
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        assert not flow.availability.recovery_required
+        peer.reply(K.RECOVERY, b"\2\0\0\4")
+        assert (await flow.refresh()).recovery_required
+        assert (await flow.refresh()).recovery_required
+        assert peer.events == ["discover"]
+
+
+async def test_refusal_does_not_replay_start(peer, store):
+    peer.refuse = 4
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        assert (await flow.start()).reason == claim.Eligibility.BUSY
+        assert (await flow.discover()).reason == claim.Eligibility.ELIGIBLE
+        assert peer.events == ["discover", "start", "discover"]
+
+
+async def test_deadlines(peer, store):
+    peer.draw_ms = 1000
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        peer.advance(6)
+        with pytest.raises(OpenDisplayTimeoutError):
+            await flow.start()
+        assert peer.events[-1] == "cancel"
+        flow = await dev.security.claim()
+        await flow.start()
+        peer.advance(flow.remaining)
+        with pytest.raises(OpenDisplayTimeoutError):
+            await flow.submit("004729")
+        assert peer.attempts == 0
+
+
+async def test_replaced_link(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        peer.link_identity = object()
+        with pytest.raises(opendisplay.OpenDisplayError):
+            await flow.submit("004729")
+        assert "share_a" not in peer.events and "cancel" not in peer.events
+
+
+async def test_unavailable_native_backend(peer, store, monkeypatch):
+    from opendisplay.sec2 import _p256
+
+    monkeypatch.setattr(_p256, "backend", Mock(side_effect=errors.Sec2Error("missing provider")))
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        with pytest.raises(errors.Sec2Error, match="missing provider"):
+            await flow.start()
+        assert peer.events == ["discover"]
+
+
+async def test_proxy_rejected(peer, store):
+    peer.direct_ble = False
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        with pytest.raises(errors.Sec2Error, match="direct"):
+            await dev.security.claim()
+        assert not peer.events
+
+
+async def test_double_submit(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        results = await asyncio.gather(flow.submit("004729"), flow.submit("004729"), return_exceptions=True)
+        assert results[0] is True and isinstance(results[1], errors.Sec2Error)
+        assert peer.attempts == 1
+
+
+def test_context_mutations():
+    import hashlib
+
+    row = V["success"][0]["expected"]
+    transcript = h(row["TT"])
+    offset = 0
+    for _ in V["altered_context"]:
+        context = bytearray(h(row["C"]))
+        length = int.from_bytes(context[offset : offset + 8], "little")
+        context[offset + 8] ^= 1
+        offset += 8 + length
+        changed = kdf.confirmations(transcript, hashlib.sha256(context).digest())
+        assert changed.host != h(row["cA"])
+        assert changed.display != h(row["cB"])
+    assert offset == len(context)
+
+
+@pytest.mark.parametrize("case", V["replay"], ids=lambda row: row["name"])
+def test_fragment_sequences(case):
+    message = wire.ClaimAssembly()
+    serial = V["success"][0]["input"]["T"]
+    submission = V["success"][0]["input"]["S"]
+    outcome = "partial"
+    progress = 0
+    for raw in case["frames"]:
+        frame = h(raw)
+        _, kind, fragment, t, s = wire.CLAIM_HEADER.unpack_from(frame)
+        if t != serial or s != submission:
+            continue
+        deadline = message.deadline
+        try:
+            payload = message.feed(K(kind), fragment, frame[10:], progress / 10)
+        except errors.Sec2FragmentError:
+            outcome = "End 03"
+            break
+        if message.deadline != deadline:
+            progress += 1
+        if payload is not None:
+            outcome = "complete"
+    assert [outcome, progress] == case["expect"]
+
+
+@pytest.mark.parametrize("kind", [K.SHARE_B, K.CONFIRM_B, K.MISMATCH])
+async def test_bad_attempt_never_stages(peer, store, kind, monkeypatch):
+    original = peer.reply
+
+    def corrupt(response, body):
+        if response == kind:
+            body = b"\x02" + body[1:]
+        original(response, body)
+
+    monkeypatch.setattr(peer, "reply", corrupt)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(errors.Sec2FragmentError):
+            await flow.submit("111111" if kind == K.MISMATCH else "004729")
+    assert not store.pending_claims(peer.uid) and peer.events[-1] == "cancel"
+
+
+@pytest.mark.parametrize("auth", [1, 4])
+async def test_no_positive_readiness_never_promotes(peer, store, auth):
+    peer.receipt = "lost"
+    peer.readiness = auth
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(claim.OwnershipUnconfirmed):
+            await flow.submit("004729")
+    assert peer.now == (30 if auth == 1 else 1)
+    assert not peer.handshake_starts and not store.confirmed(owner_slot(peer.uid))
+    assert len(store.pending_claims(peer.uid)) == 1
+
+
+def test_system_provider_selection(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from opendisplay.sec2 import _p256
+
+    platform = SimpleNamespace(
+        platform="win32", base_prefix=str(tmp_path), implementation=SimpleNamespace(name="cpython")
+    )
+    monkeypatch.setattr(_p256, "sys", platform)
+    loader = Mock()
+    loader.return_value.OPENSSL_version_major.return_value = 3
+    monkeypatch.setattr(_p256._ffi, "dlopen", loader)
+    with pytest.raises(errors.Sec2Error):
+        _p256.backend.__wrapped__()
+    loader.assert_not_called()
+    dll = tmp_path / "DLLs" / "libcrypto-3.dll"
+    dll.parent.mkdir()
+    dll.touch()
+    assert _p256.backend.__wrapped__() is loader.return_value
+    loader.assert_called_once_with(str(dll))
+    platform.platform = "darwin"
+    with pytest.raises(errors.Sec2Error):
+        _p256.backend.__wrapped__()
+
+
+async def test_cancel_at_context_exit(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(errors.Sec2Error):
+            await flow.discover()
+        with pytest.raises(errors.Sec2Error):
+            await dev.security.claim()
+    await flow.abort()
+    assert peer.events == ["discover", "start", "draw", "ready", "cancel"]
+
+
+async def test_interleaved_pending_and_late_replies(peer, store, monkeypatch):
+    original = peer.reply
+
+    def reordered(kind, body):
+        if kind == K.RECEIPT:
+            original(K.AUTH, b"\3")
+        original(kind, body)
+
+    monkeypatch.setattr(peer, "reply", reordered)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        assert not await flow.submit("123456")
+        peer._queue.extend(wire.claim_frames(K.MISMATCH, 2, 1, b"\1\2"))
+        peer._queue.extend(wire.claim_frames(K.END, 1, 0, b"\3\0\0"))
+        assert await flow.submit("004729")
+    assert peer.handshake_starts == 1 and "readiness" not in peer.events
+
+
+async def test_changed_discovery_identity_stops_before_start(peer, store, monkeypatch):
+    original = peer.reply
+
+    def changed(kind, body):
+        if kind == K.STATUS:
+            body = body[:9] + bytes([body[9] ^ 1]) + body[10:]
+        original(kind, body)
+
+    monkeypatch.setattr(peer, "reply", changed)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        with pytest.raises(errors.Sec2Error, match="UID"):
+            await dev.security.claim()
+    assert peer.events == ["discover"]
+
+
+async def test_late_stage_never_hands_off_commit(peer, store, monkeypatch):
+    stage = store.stage_claim
+
+    def late(record):
+        stage(record)
+        peer.advance(14)
+
+    monkeypatch.setattr(store, "stage_claim", late)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(OpenDisplayTimeoutError):
+            await flow.submit("004729")
+    assert peer.events[-1] == "cancel" and "commit" not in peer.events
+
+
+async def test_ready_timestamp_is_first_fragment(peer, store, monkeypatch):
+    original = peer.read_response
+
+    async def delayed(timeout):
+        frame = await original(timeout)
+        if frame[:4] == b"\x00\x59\x84\x81":
+            peer.advance(0.5)
+        return frame
+
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        monkeypatch.setattr(peer, "read_response", delayed)
+        await flow.start()
+        assert flow.remaining == 117.5
+
+
+async def test_direct_route_and_notification_time(monkeypatch):
+    from types import SimpleNamespace
+
+    from opendisplay.transport.connection import BLEConnection
+
+    connection = BLEConnection("AA:BB:CC:DD:EE:FF")
+    assert not connection.direct_ble
+    connection._client = SimpleNamespace(_backend=object())
+    assert not connection.direct_ble
+    backend = type("BleakClientBlueZDBus", (), {"__module__": "bleak.backends.bluezdbus.client"})
+    connection._client = SimpleNamespace(_backend=backend())
+    assert connection.direct_ble
+    monkeypatch.setattr(claim, "claim_time", lambda: 7.25)
+    connection._notification_callback(None, bytearray.fromhex(V["wire"]["Ready"]["frames"][0]))
+    assert (await connection.read_response()).arrived == 7.25

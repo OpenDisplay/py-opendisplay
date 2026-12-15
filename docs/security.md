@@ -1,33 +1,42 @@
-# Security: firmware 2.x encryption and firmware 3.0 claiming
+# Security and BLE claiming
 
 Two security schemes exist:
 
 - **Firmware 2.x**: a 16-byte AES-128 master key set in the Config Builder, passed as
   `encryption_key=`.
-- **Firmware 3.0**: the display generates its own key when **claimed**; keys live in a local key
+- **SEC2** uses a device key kept in a local key
   store. `opendisplay.connect()` reads the display's security state before any handshake and picks
   the scheme itself.
 
-## Firmware 3.0 security (claiming a display)
+## Claiming a display over BLE
 
-Firmware 3.0 replaces the 2.x key with a key the display generates itself. A display without a key
-is open, as before. Claiming gives it a key that only you hold:
+New claims require compatible firmware that reports the OpenDisplay 3.0 §15 claim
+profile 01/01 on the connected link. Update older firmware first. If your target has
+no compatible build, new claiming is unavailable. Existing owners can continue to
+authenticate with their saved SEC2 keys.
 
-1. Put the display in claim mode: switch it off and on, wait about 5 seconds, switch it off and on
-   again. It shows SETUP MODE. Leave it off for at least 2 seconds each time. On supported
-   displays you can instead connect and wait for any refresh to finish. Keep the button
-   released for 3 seconds, then hold it for about 5 seconds and release it. The display
-   restarts in claim mode and skips SETUP MODE.
-2. Run `opendisplay claim --device OD4064C9`. The display draws a 6-digit code (a colour panel can
-   take a minute); type it in. **If a code was already showing before you started, stop: someone
-   else is claiming the display.**
-3. If you used the button, wait for both the prompt and the end of any display refresh.
-   Keep the button released for 3 seconds, then hold it again for about 5 seconds and release
-   it. Stay connected. You have 60 seconds from the prompt to accept the claim.
-4. The new key is saved in the key store. Every later connect opens an encrypted session with it.
+Configure the panel over BLE first or use a working factory configuration. Select
+the display with `opendisplay claim --device OD4064C9`, type the six digits on the
+panel into the hidden prompt and press Enter. The display can take a minute to draw.
+The first two mismatches allow another entry on the same link and code. A third
+ends the attempt. The display grants 120 seconds at Ready. The host reserves two
+seconds for delivery and allows at least 30 seconds after each correction prompt.
 
-A wrong code is never sent to the display, and nothing is kept. If the key is lost, factory-reset
-the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
+The built-in file store requires Linux, a private account-owned file and a directory
+only its owner can write. The default path is `~/.config/opendisplay/keys.json`.
+Owner keys are plaintext. Protect the file and backups. The code is never stored.
+Use the host's local BlueZ adapter. Proxy and unknown routes are refused.
+
+SPAKE2 uses CFFI in ABI mode with the public OpenSSL 3 API. Linux needs
+`libcrypto.so.3`. Windows CPython can use its bundled `DLLs/libcrypto-3.dll` with
+local WinRT and a caller-supplied durable, account-private `ClaimStore`. The
+built-in file store cannot verify Windows access controls and disables new claims
+there. Other providers and macOS are unsupported for new claims. Existing SEC2
+sessions do not require this provider. Native timing, host access controls and
+connected BLE behavior still require qualification. Python cannot guarantee
+erasure of immutable temporary values.
+
+If the key is lost, factory-reset the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
 `SecurityConfig.no_reset_pattern`; `info` shows it as "Reset pattern"). Without a reset pin as well,
 a lost key then needs a wired reflash, so `dev.config.write()` and `write-config` warn before writing
 such a config to a claimed display.
@@ -38,26 +47,62 @@ BG22 with encryption on gets its 2.x handshake before the firmware version read,
 refuses. A display that does not answer READ_IDENT is treated as open unless a key was passed, as
 the OpenDisplay standard says: a display that is not open still refuses the commands that follow, and
 those refusals raise `AuthenticationRequiredError` (needs a session) or `ClaimModeError` (setup in
-progress):
+progress).
+
+### Migrating the Python claim API
+
+Replace `begin()`, `exchange_nonces()` and `confirm()` with `start()` and `submit()`.
+Remove button callbacks and claim-mode checks. Only an explicit selection may call
+`start()`. If selection precedes connection, take the timestamp before connecting.
+Use your trusted UI to collect the code privately.
 
 ```python
 import opendisplay
+from opendisplay.sec2.claim import InvalidClaimCode, claim_time
 from opendisplay.sec2.keystore import JsonFileKeyStore
 
-store = JsonFileKeyStore()   # ~/.config/opendisplay/keys.json, mode 0600
-
+store = JsonFileKeyStore()
+selected = claim_time()
 async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
-    if dev.security.status.claim_mode:
-        flow = await dev.security.claim()
-        flow.on_accept_pending = lambda: print(
-            "Once any refresh finishes, keep the button released for 3 seconds, "
-            "then hold it again for about 5 seconds and release it. You have 60 seconds."
-        )
-        await flow.begin()
-        code = await flow.exchange_nonces()     # the display now draws the code
-        await flow.confirm(input("Code: "))     # checked here before anything is sent
-    await dev.display.show(image)               # sealed in the session
+    flow = await dev.security.claim(selected_at=selected)
+    try:
+        refusal = await flow.start()
+        if refusal is None:
+            while True:
+                code = await private_code_field(flow.remaining)
+                try:
+                    if await flow.submit(code):
+                        break
+                except InvalidClaimCode:
+                    continue
+            await dev.display.show(image)
+        else:
+            show_availability(refusal.reason, refusal.wait_s)
+    finally:
+        await flow.abort()
 ```
+
+`dev.security.claim()` performs discovery only. To display availability before
+selection, omit `selected_at` and read `flow.availability`. While the picker is
+visible, await `flow.refresh()` for busy, checking, temporarily unavailable or
+cooldown results. Stop on `recovery_required` or timeout. A fresh user selection
+can start an eligible display. `flow.phase` tracks drawing, input, verification
+and completion. `submit()` returns `False` only for a retryable mismatch and
+`True` after mutual authentication installs a live SEC2 session. Local input
+errors spend no attempt. A refusal or terminal error never starts another claim.
+
+The host atomically stages a credential before commit. If you see
+`OwnershipUnconfirmed`, keep it and reconnect with the same store. For explicit
+recovery, choose a record from `store.pending_claims(uid)` and pass it as
+`pending_claim=record` to `connect()`. This tries only that transaction for the
+original eight-byte UID. A verified replacement can retire older pending copies
+for that UID. **Discarding a pending key can permanently lose access.** Only
+after an explicit user decision call
+`store.discard_claim(record, accept_loss_of_access=True)`.
+
+Verified keys use `uid:` followed by the full UID in hexadecimal as their store
+index, including for `key export --device uid:000102aabbccddff`. Advertised names
+are labels. Existing named owner records remain readable.
 
 - **Keys.** `encryption_key=` takes a `DeviceKey` (firmware 3.0), a `LegacyKey` (2.x) or plain
   bytes, tried with whichever scheme the display speaks. A key is stored as confirmed only after it
@@ -71,8 +116,8 @@ async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
   `opendisplay.org/l/` link that carries the key). Anyone with the key can change the display,
   update its firmware, and read its WiFi password and FindMy keys. After `rotate-key`, every other
   client needs the new key.
-- **Errors** say what to do: `NotInClaimModeError` (power-cycle twice), `Sec2KeyRequiredError` (no
-  key opened a session; import it, or factory-reset), `Sec2CodeMismatchError`, `DeviceLockedError`,
+- **Errors** include `Sec2KeyRequiredError` (no
+  key opened a session; import it, or factory-reset), `DeviceLockedError`,
   `RateLimitedError`, `Sec2BusyError`, and `Sec2RequiredError` when a 2.x-only API meets a claimed
   display. `Sec2KeyRequiredError`, `DeviceLockedError` and `Sec2RequiredError` import from
   `opendisplay`; the others from `opendisplay.sec2.errors`.

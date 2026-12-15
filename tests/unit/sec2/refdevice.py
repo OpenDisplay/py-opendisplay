@@ -255,3 +255,151 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
                 self.claim_mode = False
             p.clear()
             self._queue.extend(wire.fragment(0x55, sub, b"", 20))
+
+
+class ClaimPeer(RefDevice):
+    """Synthetic BLE peer with the H0 panel event, clock and ordinary SEC2 handshake."""
+
+    direct_ble = True
+    draw_ms = 60000
+    remaining_ms = 120000
+    reason = 0
+    auth = 0
+    wait_s = 0
+    refuse = 0
+    receipt = "valid"
+    readiness = 3
+    mismatch_delay = 0.0
+    panel_delay = 0.0
+    auto_ready = True
+    fail_auth = False
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.events: list[str] = []
+        self.attempts = 0
+        self.now = 0.0
+        self.link_identity = object()
+        self._message = wire.ClaimAssembly()
+        self._serial = 0
+        self._submission = 0
+
+    async def connect(self) -> None:
+        self.link_identity = object()
+        await super().connect()
+
+    async def disconnect(self) -> None:
+        self.shown_code = None
+        self._queue.clear()
+        await super().disconnect()
+
+    def advance(self, seconds: float) -> None:
+        assert seconds >= 0
+        self.now += seconds
+
+    def panel_complete(self) -> None:
+        self.advance(self.panel_delay)
+        self.shown_code = "004729"
+        self.events.append("ready")
+        self.reply(wire.ClaimKind.READY, self.challenge.display_nonce + self.challenge.remaining)
+
+    def reply(self, kind: wire.ClaimKind, body: bytes) -> None:
+        submission = self._submission if kind in wire.SUBMISSIONS else 0
+        frames = wire.claim_frames(kind, self._serial, submission, body)
+        if kind == wire.ClaimKind.RECEIPT:
+            if self.receipt == "lost":
+                return
+            if self.receipt == "partial":
+                frames = frames[:1]
+            if self.receipt == "corrupt":
+                frames[-1] = frames[-1][:-1] + bytes([frames[-1][-1] ^ 1])
+            if self.receipt == "gap":
+                del frames[1]
+            if self.receipt == "duplicate":
+                frames.insert(1, frames[0])
+        self._queue.extend(frames)
+
+    async def read_response(self, timeout: float = 5.0) -> bytes:
+        if not self._queue:
+            self.advance(timeout)
+        return await super().read_response(timeout)
+
+    async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
+        if data[:2] != b"\x00Y":
+            if drain_stale:
+                self._queue.clear()
+            await super().write_command(data, response, drain_stale)
+            return
+        self.written.append(data)
+        _, raw, frag, self._serial, self._submission = wire.CLAIM_HEADER.unpack_from(data)
+        kind = wire.ClaimKind(raw)
+        if kind == wire.ClaimKind.CANCEL:
+            self._message = wire.ClaimAssembly()
+        body = self._message.feed(kind, frag, data[10:], self.now)
+        if body is not None:
+            self._message = wire.ClaimAssembly()
+            self.request(kind, body)
+
+    def request(self, kind: wire.ClaimKind, body: bytes) -> None:
+        from opendisplay.sec2 import primitives
+        from opendisplay.sec2._p256 import Curve, M, N
+        from opendisplay.sec2.wire import ClaimKind as K
+
+        self.events.append(kind.name.lower())
+        serial = self._serial.to_bytes(4, "little")
+        sub = self._submission.to_bytes(2, "little")
+        if kind == K.DISCOVER:
+            assert body == wire.CLAIM_PROFILE
+            status = bytes([self.reason]) + self.wait_s.to_bytes(2, "little") + bytes([self.auth])
+            self.reply(K.STATUS, body + self.uid + status)
+        elif kind == K.START:
+            assert body[:2] == wire.CLAIM_PROFILE
+            if self.refuse:
+                self.reply(K.REFUSED, bytes([self.refuse, 0, 0]))
+                return
+            self.attempts = 0
+            self.events.append("draw")
+            self.challenge = kdf.Challenge(
+                self.uid,
+                serial,
+                body[2:],
+                secrets.token_bytes(16),
+                self.draw_ms.to_bytes(2, "little"),
+                self.remaining_ms.to_bytes(4, "little"),
+            )
+            self.reply(K.ACCEPTED, self.challenge.draw)
+            if self.auto_ready:
+                self.panel_complete()
+        elif kind == K.SHARE_A:
+            assert self.shown_code is not None
+            self.attempts += 1
+            password = self.challenge.password(self.shown_code.encode())
+            private = primitives.claim_scalar()
+            with Curve() as curve:
+                share = curve.spake(private, password, N, None)
+                joint = curve.spake(private, password, M, body)
+            attempt = bytes([self.attempts])
+            self.proof = self.challenge.proof(sub, attempt, body, share, joint, password)
+            self.reply(K.SHARE_B, attempt + share)
+        elif kind == K.CONFIRM_A:
+            if body != self.proof.host:
+                self.advance(self.mismatch_delay)
+                if self.attempts < 3:
+                    self.reply(K.MISMATCH, bytes([self.attempts, 3 - self.attempts]))
+                else:
+                    self.shown_code = None
+                    self.reply(K.END, b"\x05\0\0")
+                return
+            self.shown_code = None
+            attempt = bytes([self.attempts])
+            self.installation = self.proof.verify(self.proof.display, serial, sub, attempt)
+            self.reply(K.CONFIRM_B, attempt + self.proof.display)
+        elif kind == K.COMMIT:
+            assert body == self.installation.commit
+            self.k_dev = self.installation.owner
+            self.busy_replies = int(self.fail_auth)
+            self.reply(K.RECEIPT, self.installation.receipt)
+        elif kind == K.READINESS:
+            self.reply(K.AUTH, bytes([self.readiness]))
+        elif kind == K.CANCEL:
+            self.shown_code = None

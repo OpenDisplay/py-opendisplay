@@ -33,6 +33,7 @@ dependencies = [
     "bleak-retry-connector>=3.5.0",
     "epaper-dithering>=7.1.0,<8",
     "cryptography>=41.0.0",
+    "cffi>=1.17.1",
 ]
 
 [project.optional-dependencies]

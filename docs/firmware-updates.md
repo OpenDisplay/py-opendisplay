@@ -204,10 +204,10 @@ In Python the flow is `opendisplay.setup`:
   (`NeedClaimCode`, `NeedConfirmation`, `NeedWiredInstall`, ...), or `None` once the display is
   set up or the user declined a confirmation. `answer(request, value)` answers it.
 - `on_step`, if set, is called with each step just before it runs.
-- Set `run.on_accept_pending` to a no-argument callback that prompts for the
-  [second button hold](security.md#firmware-30-security-claiming-a-display). It runs once
-  inside `run_until_input()` after the code is accepted on a button claim. Return immediately
-  so the run can keep polling the display on the same connection.
+- Answer `NeedClaimSelection` with `True` only after selecting the indicated BLE display.
+  Answer each `NeedClaimCode` with the six digits in a private input. On a retry,
+  keep the current run and link open. Call `await run.abort_claim()` when dismissing
+  the prompt. A restarted run requires a new selection. See [BLE claiming](security.md#claiming-a-display-over-ble).
 - `to_json()` / `from_json()` save and restore a run across a restart; the saved run never holds a
   secret. A resumed run reads the device again, so it never repeats a step the device shows as done.
 

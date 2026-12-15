@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from refdevice import RefDevice
+from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
 from opendisplay import cli, cli_sec2
-from opendisplay.sec2.keystore import JsonFileKeyStore
+from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
 
 NAME = "OD4064C9"
 
@@ -35,74 +35,36 @@ def _run(tmp_path: Path, *argv: str) -> None:
     args.func(args)
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_claim_asks_for_the_code_and_stores_the_key(
-    hold: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    device = RefDevice(claim_mode=True, dflags=0x11 if hold else 0x01)
-    device.pending_holds = int(hold)
+def test_claim_asks_for_the_code_and_stores_the_key(monkeypatch, tmp_path, capsys):
+    device = ClaimPeer()
     _patch(monkeypatch, device)
-    prompts: list[str] = []
-
-    def answer(prompt: str) -> str:
-        prompts.append(prompt)
-        assert device.shown_code is not None
-        return device.shown_code[:3] + " " + device.shown_code[3:]
-
-    monkeypatch.setattr(cli_sec2, "_input", answer)
-
+    monkeypatch.setattr(cli_sec2, "_require_claim_terminal", lambda: None)
+    codes = iter(["000000", "000001", "004 729"])
+    monkeypatch.setattr(cli_sec2.getpass, "getpass", lambda prompt: next(codes))
     _run(tmp_path, "claim")
-
-    assert device.claimed
-    assert JsonFileKeyStore(tmp_path / "keys.json").keys_to_try(NAME) == [device.k_dev]
-    assert "6-digit code" in prompts[0] and "someone else is claiming" in prompts[0]
-    out = " ".join(capsys.readouterr().err.split()).lower()
-    assert "claimed" in out
-    assert out.count("once any refresh finishes, keep the button released for 3 seconds") == int(hold)
-    assert out.count("hold the display button again for about 5 seconds and release it") == int(hold)
-    assert out.count("60 seconds to accept") == int(hold)
-    assert len(prompts) == 1
+    assert device.claimed and device.attempts == 3 and device.events.count("start") == 1
+    assert JsonFileKeyStore(tmp_path / "keys.json").keys_to_try(owner_slot(device.uid)) == [device.k_dev]
+    out = capsys.readouterr().err
+    assert "claimed" in out and "004 729" not in out and "hold the display" not in out
 
 
-def test_a_wrong_code_aborts_and_keeps_nothing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    device = RefDevice(claim_mode=True)
+def test_old_firmware_never_uses_legacy_claim(monkeypatch, tmp_path, capsys):
+    device = RefDevice()
+    device.direct_ble = True
     _patch(monkeypatch, device)
-    monkeypatch.setattr(cli_sec2, "_input", lambda prompt: "000000" if device.shown_code != "000000" else "111111")
-
-    with pytest.raises(SystemExit) as exit_info:
-        _run(tmp_path, "claim")
-
-    assert exit_info.value.code == 1
-    assert not device.claimed
-    assert JsonFileKeyStore(tmp_path / "keys.json").keys_to_try(NAME) == []
-    assert "does not match" in " ".join(capsys.readouterr().err.split())
-
-
-def test_claim_outside_claim_mode_says_how_to_start_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _patch(monkeypatch, RefDevice())
-
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
+    assert all(frame[:2] != b"\0U" for frame in device.written)
+    assert "compatible" in capsys.readouterr().err.lower()
 
-    assert "power-cycle it twice" in " ".join(capsys.readouterr().err.split()).lower()
 
-
-def test_claim_without_a_screen_needs_the_acknowledgement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    device = RefDevice(claim_mode=True, dflags=0x00)  # HAS_PANEL clear
+def test_unusable_panel_cannot_skip_the_code(monkeypatch, tmp_path):
+    device = ClaimPeer()
+    device.reason = 6
     _patch(monkeypatch, device)
-    monkeypatch.setattr(cli_sec2, "_input", lambda prompt: "no")
-
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
-    assert not device.claimed
-
-    monkeypatch.setattr(cli_sec2, "_input", lambda prompt: "yes")
-    _run(tmp_path, "claim")
-    assert device.claimed
+    assert device.events == ["discover"] and not device.claimed
 
 
 def test_rotate_key_replaces_the_stored_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -141,3 +103,12 @@ def test_a_claimed_device_without_a_known_key_is_explained(
         _run(tmp_path, "rotate-key")
 
     assert "factory-reset" in " ".join(capsys.readouterr().err.split())
+
+
+def test_no_private_terminal_never_draws(monkeypatch, tmp_path):
+    device = ClaimPeer()
+    _patch(monkeypatch, device)
+    monkeypatch.setattr(cli_sec2.sys, "stdin", None)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert device.events == ["discover"]

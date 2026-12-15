@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from .cli_common import _add_device_options, _console, _error, _handle_ble_error, _run
-from .cli_sec2 import _connect_kwargs, _input, _prompt_claim_hold
+from .cli_sec2 import _claim_input, _connect_kwargs, _input, _require_claim_terminal
 from .device import connect
 from .exceptions import OpenDisplayError
 from .firmware.download import ReleaseDownloader
@@ -30,10 +30,6 @@ _YES: Final = ("y", "yes")
 _KEY_CHOICE: Final = (
     "Claim this display? It then answers only to clients that hold its key; without a key anyone "
     "nearby can change it. [y/N] "
-)
-_GESTURE: Final = (
-    "Put the display in claim mode: power-cycle it twice quickly (off, on, off, on). "
-    "Press Enter when it shows that it waits to be claimed. "
 )
 _STEP_LINES: Final = {
     Step.BACK_UP: "Backing up the config...",
@@ -158,15 +154,13 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     """The answer to ``request``, from the options or the terminal."""
     if isinstance(request, rq.NeedKeyChoice):
         return _ask(_KEY_CHOICE)
-    if isinstance(request, rq.NeedGesture):
-        _input(_GESTURE)
-        return None
+    if isinstance(request, rq.NeedClaimSelection):
+        _require_claim_terminal()
+        return _ask(f"Select BLE display {request.uid} for claiming? [y/N] ")
     if isinstance(request, rq.NeedClaimCode):
-        if not request.has_panel:
-            _error("The display cannot show a claim code; claim it with `opendisplay claim` instead.")
         if request.retry:
-            _console.print("That code did not match; the display shows a new one.")
-        return _input("The 6-digit code on the display: ")
+            _console.print("Check the six digits on the same display.")
+        return _claim_input(request.remaining_s)
     if isinstance(request, rq.NeedConfirmation):
         return _confirm(request, args)
     if isinstance(request, rq.NeedBoardChoice):
@@ -237,7 +231,6 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
             _console.print(_STEP_LINES.get(step, f"{step.value}..."))
 
     run.on_step = announce
-    run.on_accept_pending = _prompt_claim_hold
     shown = [-1]
 
     def progress(percent: float) -> None:
@@ -269,6 +262,8 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
     except OpenDisplayError as exc:
         save()
         _handle_ble_error(exc)
+    finally:
+        await run.abort_claim()
     save()
     if run.stopped:
         _console.print(f"Stopped ({run.stopped}). Run the same command again to go on.")

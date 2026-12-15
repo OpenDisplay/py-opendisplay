@@ -30,6 +30,12 @@ MAX_CACHE_RETRIES = 2
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
 
 
+class _ClaimFrame(bytes):
+    """Stamp claim frames at notification delivery, including time queued behind the Start write."""
+
+    arrived: float
+
+
 class BLEConnection:
     """Manages BLE connection to OpenDisplay device.
 
@@ -376,10 +382,13 @@ class BLEConnection:
         )
 
         # Start notifications
-        await self._client.start_notify(
-            self._notification_characteristic,
-            self._notification_callback,
-        )
+        client = self._client
+
+        def notify(sender: BleakGATTCharacteristic, data: bytearray) -> None:
+            if self._client is client and client.is_connected:
+                self._notification_callback(sender, data)
+
+        await client.start_notify(self._notification_characteristic, notify)
 
         _LOGGER.debug("Notifications started")
 
@@ -409,7 +418,23 @@ class BLEConnection:
             data: Notification data
         """
         # Put notification in queue for processing
-        self._notification_queue.put_nowait(bytes(data))
+        if data[:2] == b"\x00\x59" and self.direct_ble:
+            from ..sec2.claim import claim_time
+
+            frame = _ClaimFrame(data)
+            frame.arrived = claim_time()
+            self._notification_queue.put_nowait(frame)
+        else:
+            self._notification_queue.put_nowait(bytes(data))
+
+    @property
+    def direct_ble(self) -> bool:
+        """Allow only known local adapter backends for claims."""
+        backend = type(getattr(self._client, "_backend", None))
+        return (backend.__module__, backend.__name__) in {
+            ("bleak.backends.bluezdbus.client", "BleakClientBlueZDBus"),
+            ("bleak.backends.winrt.client", "BleakClientWinRT"),
+        }
 
     @staticmethod
     def _describe_dropped_frame(frame: bytes) -> str:

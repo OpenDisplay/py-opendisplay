@@ -7,6 +7,7 @@ values are provisional in the spec (§ 3.1).
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Final
@@ -18,6 +19,7 @@ CMD_SEC_STATUS: Final = 0x0054  # plaintext, always allowed
 CMD_SEC_CLAIM: Final = 0x0055  # plaintext, fragmented, BLE only, claim mode
 CMD_SEC_AUTH: Final = 0x0056  # plaintext, fragmented, BLE only, claimed device
 CMD_SEC_KEY: Final = 0x0057  # sealed only, BLE only
+CMD_BLE_CLAIM: Final = 0x0059  # direct BLE, before an owner session
 CMD_AUTHENTICATE_V1: Final = 0x0050  # the 2.x handshake; 3.0 answers it with a clean refusal
 AUTH_STATUS_V2_REQUIRED: Final = 0x05  # 3.0's answer to the 2.x handshake on a claimed device
 VERSION: Final = 0x02
@@ -290,3 +292,84 @@ DIR_D2H: Final = b"D"
 def record_nonce(direction: bytes, counter: int) -> bytes:
     """The 13-byte record nonce: ``direction || counter:4 LE || 8 zero bytes`` (§ 9.4)."""
     return direction + counter.to_bytes(4, "little") + bytes(8)
+
+
+class ClaimKind(IntEnum):
+    """OpenDisplay 3.0 §15, host requests and display responses."""
+
+    DISCOVER = 1
+    START = 2
+    SHARE_A = 3
+    CONFIRM_A = 4
+    CANCEL = 5
+    COMMIT = 6
+    READINESS = 7
+    STATUS = 0x81
+    ACCEPTED = 0x82
+    REFUSED = 0x83
+    READY = 0x84
+    SHARE_B = 0x85
+    CONFIRM_B = 0x86
+    MISMATCH = 0x87
+    RECEIPT = 0x88
+    AUTH = 0x89
+    END = 0x8A
+    CLEANUP_FAILED = 0x8B
+    RECOVERY = 0x8C
+    REJECTED = 0x8F
+
+
+CLAIM_PROFILE: Final = b"\x01\x01"
+CLAIM_HEADER: Final = struct.Struct("<2sBBIH")
+_CLAIM_SIZE: Final = dict(
+    zip(ClaimKind, (2, 10, 65, 32, 0, 34, 0, 14, 2, 3, 20, 66, 33, 2, 34, 1, 3, 0, 4, 2), strict=True)
+)
+SUBMISSIONS: Final = frozenset((3, 4, 6, 0x85, 0x86, 0x87, 0x88))
+
+
+def claim_frames(kind: ClaimKind, serial: int, submission: int, payload: bytes = b"") -> list[bytes]:
+    """Repeat the complete routing header on every 20-byte ATT value."""
+    if not serial or len(payload) != _CLAIM_SIZE[kind]:
+        raise Sec2FragmentError("Invalid claim size or serial")
+    if kind != ClaimKind.REJECTED and bool(submission) != (kind in SUBMISSIONS):
+        raise Sec2FragmentError("Invalid claim submission")
+    return [
+        CLAIM_HEADER.pack(
+            CMD_BLE_CLAIM.to_bytes(2, "big"),
+            kind,
+            i // 10 | (FRAG_LAST if i + 10 >= len(payload) else 0),
+            serial,
+            submission,
+        )
+        + payload[i : i + 10]
+        for i in range(0, max(len(payload), 1), 10)
+    ]
+
+
+class ClaimAssembly:  # pylint: disable=too-few-public-methods
+    """A single correlated message. Exact repeats never advance the inactivity timer."""
+
+    def __init__(self) -> None:
+        self.kind: ClaimKind | None = None
+        self.first = 0.0
+        self.deadline = float("inf")
+        self._parts: list[bytes] = []
+
+    def feed(self, kind: ClaimKind, frag: int, data: bytes, now: float) -> bytes | None:
+        """Call only after checking the link, T, S and phase."""
+        size = _CLAIM_SIZE[kind]
+        index = frag & 0x7F
+        remaining = size - 10 * index
+        if now >= self.deadline or self.kind not in (None, kind) or index > len(self._parts):
+            raise Sec2FragmentError("Out-of-order or expired claim fragment")
+        if (index and remaining <= 0) or len(data) != min(10, remaining) or bool(frag & FRAG_LAST) != (remaining <= 10):
+            raise Sec2FragmentError("Invalid claim fragment")
+        if index < len(self._parts):
+            if self._parts[index] != data:
+                raise Sec2FragmentError("Conflicting claim fragment")
+            return None
+        if not index:
+            self.kind, self.first = kind, now
+        self._parts.append(data)
+        self.deadline = now + 5
+        return b"".join(self._parts) if remaining <= 10 else None
