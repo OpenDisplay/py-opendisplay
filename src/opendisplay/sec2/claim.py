@@ -39,7 +39,7 @@ from .errors import (
 )
 from .keystore import KeyStore
 from .primitives import PrivateKey, ccm_decrypt, ecdh, generate_key_pair, is_valid_point
-from .session import Sec2Session, receive, send_fragments
+from .session import TIMEOUT_HANDSHAKE, Sec2Session, receive, send_fragments
 
 if TYPE_CHECKING:
     from ..transport import Transport
@@ -194,16 +194,20 @@ class ClaimFlow:  # pylint: disable=too-many-instance-attributes
         reply = await self._send_confirm(tag)
         if reply is not None:
             return reply
-        # The first ACCEPT_PENDING opens one window on this connection (§ 8.9).
+        # A hold completed just before expiry can still be collected on the next poll (§ 8.9).
+        deadline = time.monotonic() + _ACCEPT_WINDOW_S
         try:
-            async with asyncio.timeout(_ACCEPT_WINDOW_S):
+            async with asyncio.timeout(_ACCEPT_WINDOW_S + 1 + TIMEOUT_HANDSHAKE):
                 if self.on_accept_pending is not None:
                     self.on_accept_pending()
                 while True:
                     await asyncio.sleep(1)
+                    final_poll = time.monotonic() >= deadline
                     reply = await self._send_confirm(tag)
                     if reply is not None:
                         return reply
+                    if final_poll:
+                        raise TimeoutError
         except TimeoutError as exc:
             raise OpenDisplayTimeoutError("Timed out waiting for the second button hold.") from exc
 

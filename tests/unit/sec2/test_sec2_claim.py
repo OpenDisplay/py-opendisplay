@@ -288,8 +288,48 @@ async def test_hold_timeout_or_cancellation_keeps_the_candidate(monkeypatch: pyt
     if cancel:
         monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
     else:
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
         monkeypatch.setattr(claim, "_ACCEPT_WINDOW_S", 0)
     with pytest.raises(asyncio.CancelledError if cancel else OpenDisplayTimeoutError):
         await flow.confirm(code.code)
-    assert device.pending_holds == 1
+    assert device.pending_holds == int(cancel)
     assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_hold_collects_the_final_reply_at_the_deadline(monkeypatch: pytest.MonkeyPatch, accepted: bool) -> None:
+    device = RefDevice(claim_mode=True, dflags=0x11)
+    device.pending_holds = 2
+    store = MemoryKeyStore()
+    flow = ClaimFlow(device, store, NAME, device.uid)
+    await flow.begin()
+    code = await flow.exchange_nonces()
+    device.written.clear()
+    timeout = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(claim, "time", clock)
+
+    async def sleep(seconds: float) -> None:
+        assert seconds == 1
+        if clock.monotonic() == 0:
+            clock.monotonic.return_value = 59.25
+        else:
+            assert device.pending_holds == 0
+            clock.monotonic.return_value = 60.25
+            if not accepted:
+                monkeypatch.setattr(device, "read_response", AsyncMock(return_value=_h("ff550302")))
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    if accepted:
+        session = await flow.confirm(code.code)
+        assert device.session is not None and session.sid == device.session.sid
+        assert store.uid(NAME) == device.uid
+    else:
+        with pytest.raises(errors.Sec2DeviceError) as exc:
+            await flow.confirm(code.code)
+        assert exc.value.err == wire.SecErr.BAD_STATE
+        assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
+    assert len(device.written) == 3 and len(set(device.written)) == 1
+    timeout.assert_called_once_with(60 + 1 + claim.TIMEOUT_HANDSHAKE)

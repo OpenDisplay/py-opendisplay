@@ -67,6 +67,8 @@ class _World:  # pylint: disable=too-many-instance-attributes
         if self.major < 3:
             return None
         flags = (0x01 if self.claim_mode else 0) | (0x20 if self.fresh else 0)
+        if self.claim_mode and self.hold:
+            flags |= 0x40  # CONFIG_LOCKED
         return SecStatus(
             2,
             self.state,
@@ -74,7 +76,9 @@ class _World:  # pylint: disable=too-many-instance-attributes
             300 if self.claim_mode else 0,
             bytes(8),
             3600,
-            (0x04 if self.key_legacy else 0) | (0x01 if self.config else 0),
+            (0x04 if self.key_legacy else 0)
+            | (0x01 if self.config else 0)
+            | (0x10 if self.hold and self.state == SecState.UNCLAIMED else 0),
             3,
         )
 
@@ -354,6 +358,42 @@ async def test_a_config_the_run_wrote_is_checked_on_the_panel_also_without_a_key
 
     assert await run.run_until_input(_factory(world)) is None
     assert run.finished and world.calls.count("show:800x480") == 2
+
+
+@pytest.mark.parametrize("want_key", [True, False])
+async def test_hold_resumed_with_panel_check_owed_draws_after_claim_mode(want_key: bool) -> None:
+    world = _World(claim_mode=True, fresh=True)
+    run = SetupRun.start(want_key=want_key, backup_sink=lambda b: None)
+    run.answer(await run.run_until_input(_factory(world)), _config(displays=[_display(panel_ic_type=0x0037)]))
+    run.answer(await run.run_until_input(_factory(world)), True)  # untested panel
+    check = await run.run_until_input(_factory(world))
+    assert isinstance(check, rq.NeedConfirmation) and check.reason == "panel_ok"
+    assert "config_write" in world.calls
+    run.answer(check, False)
+    assert await run.run_until_input(_factory(world)) is None and not run.finished
+
+    world.claim_mode, world.fresh = True, False
+    gesture = _restart(run)
+    check = await gesture.run_until_input(_factory(world))
+    assert isinstance(check, rq.NeedConfirmation) and "SETUP MODE" in check.detail
+
+    world.hold = True
+    world.calls.clear()
+    run = _restart(run)
+    run.on_accept_pending = lambda: world.calls.append("hold_prompt")
+    request = await run.run_until_input(_factory(world))
+    if want_key:
+        assert isinstance(request, rq.NeedClaimCode)
+        run.answer(request, world.code)
+        request = await run.run_until_input(_factory(world))
+        assert world.calls.index("hold_prompt") < world.calls.index("claim_confirm")
+    action = "claim_confirm" if want_key else "use_without_key"
+    assert world.calls.index(action) < world.calls.index("show:800x480")
+    assert isinstance(request, rq.NeedConfirmation) and request.reason == "panel_ok"
+    assert "bands" in request.detail and not run.finished
+    run.answer(request, True)
+    assert await run.run_until_input(_factory(world)) is None and run.finished
+    assert world.calls.count("show:800x480") == 1
 
 
 async def test_each_step_is_announced_before_it_runs() -> None:

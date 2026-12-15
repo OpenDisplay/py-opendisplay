@@ -43,6 +43,7 @@ from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
 from ..sec2.errors import Sec2CodeMismatchError
+from ..sec2.wire import DFLAG_HOLD
 from . import requests as rq
 from .configure import strip_secrets, write_and_verify
 from .planner import Step, plan_setup
@@ -341,8 +342,10 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.notes = plan.notes
         steps = plan.steps
         if self._verify_owed and Step.VERIFY_PANEL not in steps and Step.VERIFY_PANEL not in self._done:
-            # Once configured, the device no longer plans the check of the config this run wrote.
-            steps = (Step.VERIFY_PANEL, *(steps or (Step.DONE,)))
+            # HOLD skips the setup screen. Keep the check owed until we can draw a pattern
+            # after claiming or leaving claim mode without a key.
+            if not (status is not None and status.claim_mode and status.dflags & DFLAG_HOLD):
+                steps = (Step.VERIFY_PANEL, *(steps or (Step.DONE,)))
         if not steps:
             if "claim_choice" in plan.notes:
                 return None, rq.NeedKeyChoice()
