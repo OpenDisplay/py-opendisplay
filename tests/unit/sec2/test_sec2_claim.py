@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import deque
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from refdevice import RefDevice
 
 from opendisplay import redraw
-from opendisplay.sec2 import errors, wire
+from opendisplay.exceptions import OpenDisplayTimeoutError
+from opendisplay.sec2 import claim, errors, wire
 from opendisplay.sec2.claim import ClaimFlow, exit_claim_mode
 from opendisplay.sec2.keystore import MemoryKeyStore
 from opendisplay.sec2.primitives import key_pair_from_scalar
@@ -207,3 +211,125 @@ async def test_exit_claim_mode_sends_exit() -> None:
     await exit_claim_mode(transport, frag_max=row["frag_max"])  # type: ignore[arg-type]
 
     assert transport.written == [_h(f) for f in row["messages"]["EXIT"]["h2d"]]
+
+
+@pytest.mark.parametrize("panel", [True, False])
+async def test_hold_repeats_only_confirm_and_prompts_once(monkeypatch: pytest.MonkeyPatch, panel: bool) -> None:
+    device = RefDevice(claim_mode=True, dflags=0x11 if panel else 0x10)
+    device.pending_holds = 2
+    store = MemoryKeyStore()
+    stage = Mock(wraps=store.stage)
+    monkeypatch.setattr(store, "stage", stage)
+    on_session, on_end = Mock(), Mock()
+    flow = ClaimFlow(device, store, NAME, device.uid, on_session=on_session, on_end=on_end)
+
+    def prompt() -> None:
+        stage.assert_called_once_with(NAME, flow.k_dev, "claim")
+        assert store.uid(NAME) is None and not device.claimed
+        assert device.pending_holds == 1
+        on_session.assert_not_called()
+        on_end.assert_not_called()
+
+    flow.on_accept_pending = Mock(side_effect=prompt)
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    await flow.begin()
+    code = await flow.exchange_nonces()
+    device.written.clear()
+    session = await flow.confirm(code.code) if panel else await flow.confirm_without_code(acknowledged=True)
+
+    assert [call.args for call in sleep.await_args_list] == [(1,), (1,)]
+    assert len(device.written) == 3 and len(set(device.written)) == 1
+    assert device.written[0][2] == wire.ClaimSub.CONFIRM
+    flow.on_accept_pending.assert_called_once_with()
+    stage.assert_called_once()
+    on_session.assert_called_once_with(session)
+    on_end.assert_called_once_with()
+    assert store.uid(NAME) == device.uid and store.keys_to_try(NAME) == [device.k_dev]
+
+
+@pytest.mark.parametrize(
+    ("flags", "replies", "expected"),
+    [
+        (0x01, [_h("ff550310")], errors.Sec2DeviceError),
+        (0x11, [_h("ff550210")], errors.Sec2DeviceError),
+        (0x11, [_h("ff550310"), _h("ff550302")], errors.Sec2DeviceError),
+        (0x11, [_h("ff550310"), _h("ff55030d")], errors.ClaimAttemptsExhaustedError),
+        (0x11, [_h("ff550310"), _h("00550380") + bytes(18)], errors.Sec2ClaimUnconfirmedError),
+        (0x11, [_h("ff550310"), ConnectionError()], ConnectionError),
+    ],
+)
+async def test_hold_stops_on_other_replies(
+    monkeypatch: pytest.MonkeyPatch, flags: int, replies: list[bytes | Exception], expected: type[Exception]
+) -> None:
+    device = RefDevice(claim_mode=True, dflags=flags)
+    store = MemoryKeyStore()
+    flow = ClaimFlow(device, store, NAME, device.uid, frag_max=244)
+    await flow.begin()
+    code = await flow.exchange_nonces()
+    monkeypatch.setattr(device, "read_response", AsyncMock(side_effect=replies))
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(expected):
+        await flow.confirm(code.code)
+    assert sleep.await_count == len(replies) - 1
+    assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_hold_timeout_or_cancellation_keeps_the_candidate(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    device = RefDevice(claim_mode=True, dflags=0x11)
+    device.pending_holds = 2
+    store = MemoryKeyStore()
+    flow = ClaimFlow(device, store, NAME, device.uid)
+    await flow.begin()
+    code = await flow.exchange_nonces()
+    assert claim._ACCEPT_WINDOW_S == 60
+    if cancel:
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
+    else:
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr(claim, "_ACCEPT_WINDOW_S", 0)
+    with pytest.raises(asyncio.CancelledError if cancel else OpenDisplayTimeoutError):
+        await flow.confirm(code.code)
+    assert device.pending_holds == int(cancel)
+    assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_hold_collects_the_final_reply_at_the_deadline(monkeypatch: pytest.MonkeyPatch, accepted: bool) -> None:
+    device = RefDevice(claim_mode=True, dflags=0x11)
+    device.pending_holds = 2
+    store = MemoryKeyStore()
+    flow = ClaimFlow(device, store, NAME, device.uid)
+    await flow.begin()
+    code = await flow.exchange_nonces()
+    device.written.clear()
+    timeout = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(claim, "time", clock)
+
+    async def sleep(seconds: float) -> None:
+        assert seconds == 1
+        if clock.monotonic() == 0:
+            clock.monotonic.return_value = 59.25
+        else:
+            assert device.pending_holds == 0
+            clock.monotonic.return_value = 60.25
+            if not accepted:
+                monkeypatch.setattr(device, "read_response", AsyncMock(return_value=_h("ff550302")))
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    if accepted:
+        session = await flow.confirm(code.code)
+        assert device.session is not None and session.sid == device.session.sid
+        assert store.uid(NAME) == device.uid
+    else:
+        with pytest.raises(errors.Sec2DeviceError) as exc:
+            await flow.confirm(code.code)
+        assert exc.value.err == wire.SecErr.BAD_STATE
+        assert store.uid(NAME) is None and store.keys_to_try(NAME) == [flow.k_dev]
+    assert len(device.written) == 3 and len(set(device.written)) == 1
+    timeout.assert_called_once_with(60 + 1 + claim.TIMEOUT_HANDSHAKE)

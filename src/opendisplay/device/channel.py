@@ -52,7 +52,7 @@ from ..protocol.responses import (
     parse_authenticate_success,
 )
 from ..protocol.slots import FLASH_ERASE_ALL
-from ..sec2.errors import Sec2RecordError
+from ..sec2.errors import ClaimQuarantinedError, Sec2RecordError
 from ..sec2.session import D2H_OVERHEAD, Sec2Session
 from ..sec2.wire import Refusal
 from ..transport import Transport
@@ -410,6 +410,7 @@ class SecureChannel:
         Raises:
             AuthenticationRequiredError: A plaintext reply reports that a session is required.
             ClaimModeError: The device refused the command in claim mode.
+            ClaimQuarantinedError: The unclaimed device is temporarily refusing writes.
             FrameTooLongError: The device refused a frame over its limit.
             IntegrityCheckError: A plaintext reply reports legacy decryption failure.
             Sec2RecordError: A sealed SEC2 reply reports that the device rejected the command record.
@@ -420,6 +421,11 @@ class SecureChannel:
         status, command, code = raw
         if status == 0xFF:
             # The dispatcher uses the same refusal bytes in plaintext and sealed replies (header § 10).
+            if code == Refusal.QUARANTINED and self.session is None:
+                raise ClaimQuarantinedError(
+                    "The display is quarantined after leaving claim mode without a key. "
+                    "Wait 10 minutes or power-cycle it once before trying again."
+                )
             if code == Refusal.CLAIM_MODE:
                 raise ClaimModeError(command)
             if code == Refusal.OVERSIZE:

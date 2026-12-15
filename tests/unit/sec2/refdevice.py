@@ -50,6 +50,7 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         self._connected = False
         #: Refuse this many HELLO / BEGIN with ``refusal`` first (a display pass holds the device).
         self.busy_replies = 0
+        self.pending_holds = 0
         self.refusal = wire.SecErr.BUSY
         self.handshake_starts = 0
         #: Answer these opcodes inside a session with the given refusal frame instead of OK.
@@ -239,6 +240,10 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
             k_conf = kdf.key_hierarchy(p["k_new"], self.uid).k_conf
             if body != kdf.kdf(k_conf, "OD2/claim-c", p["tc"]):
                 self._error(0x55, sub, wire.SecErr.AUTH_FAILED)
+                return
+            if self.pending_holds:
+                self.pending_holds -= 1
+                self._queue.append(bytes.fromhex("ff550310"))
                 return
             self.k_dev = p["k_new"]
             keys = kdf.session_keys(p["prk"], p["tc"])

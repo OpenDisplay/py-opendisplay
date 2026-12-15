@@ -74,6 +74,7 @@ class Refusal(IntEnum):
     RECORD = 0xF1
     REPLAY = 0xF2
     INTEGRITY = 0xF3
+    QUARANTINED = 0xFB
     CLAIM_MODE = 0xFD
     OVERSIZE = 0xFE
 
@@ -200,6 +201,7 @@ DFLAG_HAS_PANEL: Final = 0x01
 DFLAG_HAS_RESET_PIN: Final = 0x02
 DFLAG_KEY_LEGACY: Final = 0x04
 DFLAG_CLAIM_MODE_FRESH: Final = 0x08
+DFLAG_HOLD: Final = 0x10
 _STATUS_LEN: Final = 19
 
 

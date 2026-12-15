@@ -35,10 +35,12 @@ def _run(tmp_path: Path, *argv: str) -> None:
     args.func(args)
 
 
+@pytest.mark.parametrize("hold", [False, True])
 def test_claim_asks_for_the_code_and_stores_the_key(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    hold: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    device = RefDevice(claim_mode=True)
+    device = RefDevice(claim_mode=True, dflags=0x11 if hold else 0x01)
+    device.pending_holds = int(hold)
     _patch(monkeypatch, device)
     prompts: list[str] = []
 
@@ -54,7 +56,12 @@ def test_claim_asks_for_the_code_and_stores_the_key(
     assert device.claimed
     assert JsonFileKeyStore(tmp_path / "keys.json").keys_to_try(NAME) == [device.k_dev]
     assert "6-digit code" in prompts[0] and "someone else is claiming" in prompts[0]
-    assert "claimed" in " ".join(capsys.readouterr().err.split()).lower()
+    out = " ".join(capsys.readouterr().err.split()).lower()
+    assert "claimed" in out
+    assert out.count("once any refresh finishes, keep the button released for 3 seconds") == int(hold)
+    assert out.count("hold the display button again for about 5 seconds and release it") == int(hold)
+    assert out.count("60 seconds to accept") == int(hold)
+    assert len(prompts) == 1
 
 
 def test_a_wrong_code_aborts_and_keeps_nothing(

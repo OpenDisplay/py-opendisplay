@@ -52,7 +52,8 @@ class NeedConfirmation:
     """A yes/no before going on; ``False`` stops the run (it asks again when run next).
 
     ``reason`` is one of ``untested_panel`` (drive data nobody has seen draw), ``no_rollback`` (a
-    BG22 install: no old image to return to), ``panel_ok`` (does the test pattern look right).
+    BG22 install: no old image to return to), ``quarantine`` (ready to retry after waiting or
+    cycling power), ``panel_ok`` (does the test pattern look right).
     """
 
     reason: str

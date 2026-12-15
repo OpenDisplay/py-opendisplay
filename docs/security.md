@@ -14,11 +14,17 @@ Firmware 3.0 replaces the 2.x key with a key the display generates itself. A dis
 is open, as before. Claiming gives it a key that only you hold:
 
 1. Put the display in claim mode: switch it off and on, wait about 5 seconds, switch it off and on
-   again. It shows SETUP MODE. Leave it off for at least 2 seconds each time.
+   again. It shows SETUP MODE. Leave it off for at least 2 seconds each time. On supported
+   displays you can instead connect and wait for any refresh to finish. Keep the button
+   released for 3 seconds, then hold it for about 5 seconds and release it. The display
+   restarts in claim mode and skips SETUP MODE.
 2. Run `opendisplay claim --device OD4064C9`. The display draws a 6-digit code (a colour panel can
    take a minute); type it in. **If a code was already showing before you started, stop: someone
    else is claiming the display.**
-3. The new key is saved in the key store. Every later connect opens an encrypted session with it.
+3. If you used the button, wait for both the prompt and the end of any display refresh.
+   Keep the button released for 3 seconds, then hold it again for about 5 seconds and release
+   it. Stay connected. You have 60 seconds from the prompt to accept the claim.
+4. The new key is saved in the key store. Every later connect opens an encrypted session with it.
 
 A wrong code is never sent to the display, and nothing is kept. If the key is lost, factory-reset
 the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
@@ -43,6 +49,10 @@ store = JsonFileKeyStore()   # ~/.config/opendisplay/keys.json, mode 0600
 async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
     if dev.security.status.claim_mode:
         flow = await dev.security.claim()
+        flow.on_accept_pending = lambda: print(
+            "Once any refresh finishes, keep the button released for 3 seconds, "
+            "then hold it again for about 5 seconds and release it. You have 60 seconds."
+        )
         await flow.begin()
         code = await flow.exchange_nonces()     # the display now draws the code
         await flow.confirm(input("Code: "))     # checked here before anything is sent

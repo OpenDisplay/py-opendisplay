@@ -134,10 +134,18 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
+def _prompt_claim_hold() -> None:
+    _console.print(
+        "You have 60 seconds to accept. Once any refresh finishes, keep the button released for 3 seconds, "
+        "then hold the display button again for about 5 seconds and release it."
+    )
+
+
 async def _claim(kwargs: dict[str, Any]) -> None:
     try:
         async with connect(**kwargs) as dev:
             flow = await dev.security.claim()
+            flow.on_accept_pending = _prompt_claim_hold
             await flow.begin()
             code = await flow.exchange_nonces()
             if code.has_panel:

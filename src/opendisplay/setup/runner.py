@@ -15,6 +15,7 @@ the run keeps a copy without secrets to configure the device from if its config 
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -42,7 +43,8 @@ from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
-from ..sec2.errors import Sec2CodeMismatchError
+from ..sec2.errors import ClaimQuarantinedError, Sec2CodeMismatchError
+from ..sec2.wire import DFLAG_HOLD, SecState
 from . import requests as rq
 from .configure import strip_secrets, write_and_verify
 from .planner import Step, plan_setup
@@ -146,6 +148,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.on_step: Callable[[Step], None] | None = None
         #: Called with the percentage (0-100) of an install over USB sent so far.
         self.on_progress: Callable[[float], None] | None = None
+        #: Prompt for the second button hold without interrupting the live claim.
+        self.on_accept_pending: Callable[[], None] | None = None
 
     # ── making, saving, answering ────────────────────────────────────────────
 
@@ -311,7 +315,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         last: Step | None = None
         for _ in range(_MAX_STEPS):
             async with AsyncExitStack() as stack:
-                dev = await stack.enter_async_context(device_factory())
+                dev = await self._open_for_step(stack, device_factory)
                 step, request = await self._next(dev, stack.aclose)
                 if isinstance(request, rq.NeedClaimCode):
                     self._live = (stack.pop_all(), dev)
@@ -322,6 +326,24 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 raise SetupError(f"The step '{step.value}' did not take; the device still needs it")
             last = step
         raise SetupError("The setup did not finish within its step limit")
+
+    async def _open_for_step(self, stack: AsyncExitStack, device_factory: DeviceFactory) -> Any:
+        """Allow one reconnect if the claim is still finishing when a panel check is due."""
+        for attempt in range(2):
+            dev = await stack.enter_async_context(device_factory())
+            status = dev.security.status
+            if not (
+                self._verify_owed
+                and Step.VERIFY_PANEL not in self._done
+                and status is not None
+                and status.claim_mode
+                and status.state == SecState.CLAIMED
+            ):
+                return dev
+            await stack.aclose()
+            if attempt == 0:
+                await asyncio.sleep(1)  # firmware keeps claim mode active for a 500 ms flush
+        raise SetupError("The display is still leaving claim mode. Resume setup after it restarts to check the panel.")
 
     async def _next(self, dev: Any, close: Callable[[], Awaitable[None]]) -> tuple[Step | None, rq.Request | None]:
         """Plan from the device and perform the first step not done: (step, request)."""
@@ -339,8 +361,10 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.notes = plan.notes
         steps = plan.steps
         if self._verify_owed and Step.VERIFY_PANEL not in steps and Step.VERIFY_PANEL not in self._done:
-            # Once configured, the device no longer plans the check of the config this run wrote.
-            steps = (Step.VERIFY_PANEL, *(steps or (Step.DONE,)))
+            # HOLD skips the setup screen. Keep the check owed until we can draw a pattern
+            # after claiming or leaving claim mode without a key.
+            if not (status is not None and status.claim_mode and status.dflags & DFLAG_HOLD):
+                steps = (Step.VERIFY_PANEL, *(steps or (Step.DONE,)))
         if not steps:
             if "claim_choice" in plan.notes:
                 return None, rq.NeedKeyChoice()
@@ -578,7 +602,10 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             )
         profile = dev.profile
         image, names = panel_pattern(profile.width or 400, profile.height or 300, profile.color_scheme)
-        await dev.display.show(image, dither_mode=DitherMode.NONE)
+        try:
+            await dev.display.show(image, dither_mode=DitherMode.NONE)
+        except ClaimQuarantinedError as exc:
+            return rq.NeedConfirmation(reason="quarantine", detail=str(exc))
         return rq.NeedConfirmation(
             reason="panel_ok",
             detail="The display shows bands, left to right: " + ", ".join(names) + ". Do they look right?",
@@ -606,6 +633,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 await flow.abort()  # run again without an answer: start the claim over
                 return
             try:
+                flow.on_accept_pending = self.on_accept_pending
                 await flow.confirm(code)
                 self._claim_retry = False
             except Sec2CodeMismatchError:
