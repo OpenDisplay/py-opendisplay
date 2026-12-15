@@ -140,6 +140,13 @@ class ClaimFlow:
         """Local input time in seconds. The display independently checks its own deadline."""
         return max(0.0, self.entry_deadline - claim_time()) if self.phase is Phase.READY else 0.0
 
+    def check_active(self) -> None:
+        """Close an idle selection or entry prompt when its original link is gone."""
+        try:
+            self._check()
+        except OpenDisplayConnectionError as exc:
+            raise OpenDisplayConnectionError("Claim connection lost. Select the display again.") from exc
+
     def _check(self) -> None:
         self._require_link()
         if self.phase in (Phase.ENDED, Phase.UNCONFIRMED, Phase.VERIFIED):

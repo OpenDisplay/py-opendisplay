@@ -43,7 +43,7 @@ from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
-from ..sec2.claim import InvalidClaimCode, claim_time
+from ..sec2.claim import ClaimFlow, InvalidClaimCode, claim_time
 from ..sec2.errors import ClaimQuarantinedError
 from ..sec2.wire import DFLAG_HOLD, SecState
 from . import requests as rq
@@ -147,6 +147,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.notes: tuple[str, ...] = ()
         #: Called with each step just before it runs (a step that pauses runs again on resume).
         self.on_step: Callable[[Step], None] | None = None
+        #: Optional live UI for selection, input and verification on this step's connection.
+        self.on_claim: Callable[[ClaimFlow], Awaitable[None]] | None = None
         #: Called with the percentage (0-100) of an install over USB sent so far.
         self.on_progress: Callable[[float], None] | None = None
 
@@ -412,6 +414,9 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         if step is Step.VERIFY_PANEL:
             return await self._verify(dev)
         if step is Step.CLAIM:
+            if self.on_claim is not None:
+                await self.on_claim(await dev.security.claim())
+                return None
             return await self._claim(dev)
         if step is Step.ROTATE_KEY:
             await dev.security.rotate_key()

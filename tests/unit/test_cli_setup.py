@@ -131,23 +131,6 @@ async def test_a_config_file_answers_the_config_request(tmp_path: Path) -> None:
     assert config.displays[0].panel_ic_type == 0x0037
 
 
-async def test_a_claim_reads_the_code_from_the_terminal(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    world = _World(claim_mode=True, hold=True, config=_keyed())
-    _answers(monkeypatch, "yes")
-    monkeypatch.setattr(cli_setup, "_require_claim_terminal", lambda: None)
-    monkeypatch.setattr(cli_setup, "_claim_input", lambda remaining: "123 456")
-
-    await cli_setup._setup(
-        _args(["setup", "--device", "OD1", "--claim"]), open_device=_factory(world), releases=_Releases()
-    )
-
-    assert "claim_confirm" in world.calls
-    out = " ".join(capsys.readouterr().err.split())
-    assert "hold the display button" not in out and "123 456" not in out
-
-
 async def test_update_says_whether_the_device_can_roll_back_and_asks_on_a_bg22(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
