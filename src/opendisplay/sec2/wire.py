@@ -74,6 +74,7 @@ class Refusal(IntEnum):
     RECORD = 0xF1
     REPLAY = 0xF2
     INTEGRITY = 0xF3
+    QUARANTINED = 0xFB
     CLAIM_MODE = 0xFD
     OVERSIZE = 0xFE
 

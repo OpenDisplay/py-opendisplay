@@ -32,6 +32,10 @@ class Sec2Error(ProtocolError):
     """A SEC2 handshake or session failed."""
 
 
+class ClaimQuarantinedError(Sec2Error):
+    """The unclaimed display temporarily refuses drawing and config writes (§ 7.12)."""
+
+
 class Sec2BadPointError(Sec2Error):
     """A received P-256 public key is not a valid point (§ 2, point validation)."""
 

@@ -14,10 +14,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from test_profile import _config, _display
 
+from opendisplay.device.channel import SecureChannel
 from opendisplay.firmware.releases import ReleaseManifest
 from opendisplay.models.config import FlashConfig, GlobalConfig, SecurityConfig
 from opendisplay.models.enums import ColorScheme, ICType
@@ -54,6 +56,8 @@ class _World:  # pylint: disable=too-many-instance-attributes
     state: SecState = SecState.UNCLAIMED
     claim_mode: bool = False
     hold: bool = False
+    ending_reads: int = 0
+    quarantined: bool = False
     fresh: bool = False
     key_legacy: bool = False
     config: GlobalConfig | None = None
@@ -78,7 +82,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
             3600,
             (0x04 if self.key_legacy else 0)
             | (0x01 if self.config else 0)
-            | (0x10 if self.hold and self.state == SecState.UNCLAIMED else 0),
+            | (0x10 if self.hold and (self.claim_mode or self.state == SecState.UNCLAIMED) else 0),
             3,
         )
 
@@ -100,7 +104,8 @@ class _Flow:
         if self.world.hold:
             self.on_accept_pending()
         self.world.calls.append("claim_confirm")
-        self.world.state, self.world.claim_mode, self.world.fresh = SecState.CLAIMED, False, False
+        self.world.state, self.world.fresh = SecState.CLAIMED, False
+        self.world.claim_mode = bool(self.world.ending_reads)
 
     async def abort(self) -> None:
         self.world.calls.append("claim_abort")
@@ -122,6 +127,7 @@ class _Dev:
 
         async def use_without_key() -> None:
             w.calls.append("use_without_key")
+            w.quarantined = w.hold
             w.claim_mode = w.fresh = False
 
         async def claim() -> _Flow:
@@ -150,6 +156,11 @@ class _Dev:
             w.calls.append("read_ident")
 
         async def show(image: Any, **kw: Any) -> None:
+            if w.quarantined:
+                w.calls.append("quarantined")
+                await SecureChannel(
+                    SimpleNamespace(read_response=AsyncMock(return_value=bytes.fromhex("ff70fb")))
+                ).read(1)
             w.calls.append(f"show:{image.size[0]}x{image.size[1]}")
 
         self.security = SimpleNamespace(
@@ -175,8 +186,14 @@ def _factory(world: _World) -> Any:
     @asynccontextmanager
     async def open_device() -> AsyncIterator[_Dev]:
         world.calls.append("connect")
-        yield _Dev(world)
+        dev = _Dev(world)
+        yield dev
         world.calls.append("disconnect")
+        if world.ending_reads and dev.security.status.state == SecState.CLAIMED:
+            world.calls.append("claim_ending")
+            world.ending_reads -= 1
+            if not world.ending_reads:
+                world.claim_mode = False
 
     return open_device
 
@@ -360,8 +377,10 @@ async def test_a_config_the_run_wrote_is_checked_on_the_panel_also_without_a_key
     assert run.finished and world.calls.count("show:800x480") == 2
 
 
-@pytest.mark.parametrize("want_key", [True, False])
-async def test_hold_resumed_with_panel_check_owed_draws_after_claim_mode(want_key: bool) -> None:
+@pytest.mark.parametrize(("want_key", "ending_reads"), [(True, 1), (True, 2), (False, 0)])
+async def test_hold_resumed_with_panel_check_owed_draws_after_claim_mode(
+    monkeypatch: pytest.MonkeyPatch, want_key: bool, ending_reads: int
+) -> None:
     world = _World(claim_mode=True, fresh=True)
     run = SetupRun.start(want_key=want_key, backup_sink=lambda b: None)
     run.answer(await run.run_until_input(_factory(world)), _config(displays=[_display(panel_ic_type=0x0037)]))
@@ -378,15 +397,39 @@ async def test_hold_resumed_with_panel_check_owed_draws_after_claim_mode(want_ke
     assert isinstance(check, rq.NeedConfirmation) and "SETUP MODE" in check.detail
 
     world.hold = True
+    world.ending_reads = ending_reads
     world.calls.clear()
+    sleep = AsyncMock()
+    monkeypatch.setattr(runner_mod.asyncio, "sleep", sleep)
     run = _restart(run)
     run.on_accept_pending = lambda: world.calls.append("hold_prompt")
     request = await run.run_until_input(_factory(world))
     if want_key:
         assert isinstance(request, rq.NeedClaimCode)
         run.answer(request, world.code)
+        if ending_reads == 2:
+            with pytest.raises(SetupError, match="Resume setup"):
+                await run.run_until_input(_factory(world))
+            assert not run.finished and "show:800x480" not in world.calls
+            run = _restart(run)
         request = await run.run_until_input(_factory(world))
         assert world.calls.index("hold_prompt") < world.calls.index("claim_confirm")
+        assert world.calls.count("claim_ending") == ending_reads
+        sleep.assert_awaited_once_with(1)
+    else:
+        assert isinstance(request, rq.NeedConfirmation) and request.reason == "quarantine"
+        assert "10 minutes" in request.detail and "power-cycle" in request.detail
+        assert not run.finished and "show:800x480" not in world.calls and "claim_begin" not in world.calls
+        assert world.calls.count("quarantined") == 1
+        run.answer(request, False)
+        assert await run.run_until_input(_factory(world)) is None and not run.finished
+        run = _restart(run)
+        again = await run.run_until_input(_factory(world))
+        assert again == request
+        world.quarantined = False  # the owner power-cycles once
+        run.answer(again, True)
+        request = await run.run_until_input(_factory(world))
+        assert world.calls.count("use_without_key") == 1 and world.state == SecState.UNCLAIMED
     action = "claim_confirm" if want_key else "use_without_key"
     assert world.calls.index(action) < world.calls.index("show:800x480")
     assert isinstance(request, rq.NeedConfirmation) and request.reason == "panel_ok"
