@@ -284,7 +284,7 @@ the current occupant. A match alone cannot prove that the attempt committed.
 ## Qualified image stores
 
 Use `dev.stores` on an active connection to inspect and address several configured
-image stores. By default, qualified discovery requires READ_IDENT protocol 2.14 or newer and
+image stores. Qualified discovery requires READ_IDENT protocol 2.10 or newer and
 a valid store directory from the device.
 
 ```python
@@ -303,12 +303,8 @@ async with connect("OD4064C9", key_store=key_store) as dev:
                 print(await stores.list_slots(info.ref))
 ```
 
-For a known compatible test build reporting protocol 2.10, use
-`await dev.stores.discover(bench_minor_10=True)` on each bench discovery.
-Verify the build supports the 11-byte INITIALIZE payload before using it.
-This option applies only to that device and discovery. It allows STORE and
-advertised SLIDESHOW operations while keeping BINDINGS and ACTION disabled.
-All other protocol versions follow the usual rules.
+The LIST reply advertises SLIDESHOW, BINDINGS and ACTION independently.
+The optional `bench_minor_10` keyword has no effect.
 
 An empty directory is valid. Inventory includes unavailable locations and
 describes the observed medium without writing it. The store ID identifies a
@@ -366,7 +362,7 @@ Inspect each medium again after reset.
 
 ## Slideshow sources and status
 
-A device that reports protocol 2.15 or later and advertises
+A device that reports protocol 2.10 or later and advertises
 `StoreCapability.SLIDESHOW` supports persistent source order. Use
 `configure_slideshow()` on a claimed SEC2 BLE owner connection. This preference
 is stored separately from the board configuration. Read status on any

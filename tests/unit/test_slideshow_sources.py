@@ -1,4 +1,4 @@
-"""Replay the ordered-source wire vectors from opendisplay-protocol bc1a8e9."""
+"""Replay the ordered-source wire vectors from opendisplay-protocol 686445b."""
 
 from __future__ import annotations
 
@@ -178,6 +178,12 @@ async def test_info_requires_ident_minor_and_independent_list_capability(fake_tr
     fake = fake_transport([_H(peer["ident"]), _H(peer["reply"]), *([legacy] if with_slideshow else [])])
     async with _device(fake) as dev:
         directory = await dev.stores.discover()
+        if _H(peer["ident"])[2] < 10:
+            assert directory is None
+            with pytest.raises(StoreDiscoveryRequiredError):
+                await dev.stores.slideshow_info()
+            assert fake.written == [_IDENT_REQUEST]
+            return
         assert directory is not None
         assert [
             bool(directory.capabilities & cap)
@@ -191,41 +197,28 @@ async def test_info_requires_ident_minor_and_independent_list_capability(fake_tr
     assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST, *([_INFO_REQUEST] if with_slideshow else [])]
 
 
-@pytest.mark.parametrize("minor", [9, 11, 12, 13])
-async def test_bench_only_probes_minor_10_below_store_threshold(fake_transport, minor) -> None:
-    fake = fake_transport([bytes([0, 0x46, minor, 1, 0])])
+async def test_bench_cannot_enable_store_on_minor_9(fake_transport) -> None:
+    fake = fake_transport([_H("00 46 09 01 00")])
     async with _device(fake) as dev:
         assert await dev.stores.discover(bench_minor_10=True) is None
     assert fake.written == [_IDENT_REQUEST]
 
 
-async def test_bench_is_local_to_one_discovery(fake_transport) -> None:
-    ident = _H("00 46 0a 01 00")
-    fake = fake_transport([ident, _DIRECTORY, ident])
-    other = fake_transport([ident])
-    async with _device(fake) as dev, _device(other) as stock:
-        directory = await dev.stores.discover(bench_minor_10=True)
-        assert directory is not None and directory.capabilities == StoreCapability.SLIDESHOW
-        assert await stock.stores.discover() is None
-        with pytest.raises(Sec2RequiredError):
-            await dev.stores.configure_slideshow(_ORDERED)
-        assert await dev.stores.discover() is None
-        with pytest.raises(StoreDiscoveryRequiredError):
-            await dev.stores.slideshow_info()
-    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST, _IDENT_REQUEST]
-    assert other.written == [_IDENT_REQUEST]
-
-
-@pytest.mark.parametrize("minor", [10, 14, 15])
-async def test_bench_preserves_slideshow_gates(fake_transport, minor) -> None:
-    reply = _DIRECTORY if minor == 14 else _H(_PEERS[0]["reply"])
-    fake = fake_transport([bytes([0, 0x46, minor, 1, 0]), reply])
+@pytest.mark.parametrize("minor", [10, 11])
+@pytest.mark.parametrize("flags", [0, 8, 16, 32, 56])
+async def test_discovery_preserves_independent_flags_with_or_without_bench(fake_transport, minor, flags) -> None:
+    ident = bytes([0, 0x46, minor, 1, 0])
+    empty = bytes([0, 0x58, 1, flags, 0, 0xFF, 0])
+    fake = fake_transport([ident, empty, ident, empty])
     async with _device(fake) as dev:
-        directory = await dev.stores.discover(bench_minor_10=True)
-        assert directory is not None and not directory.capabilities
-        with pytest.raises(StoreNotSupportedError):
-            await dev.stores.slideshow_info()
-    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST]
+        directory = await dev.stores.discover()
+        assert directory is not None and directory.ids == ()
+        assert directory.capabilities == flags
+        assert await dev.stores.discover(bench_minor_10=True) == directory
+        if not flags & StoreCapability.SLIDESHOW:
+            with pytest.raises(StoreNotSupportedError):
+                await dev.stores.slideshow_info()
+    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST] * 2
 
 
 async def test_info_without_discovery_never_sends_a_command(fake_transport) -> None:
@@ -314,19 +307,16 @@ async def test_config_without_discovery_never_sends_a_command(fake_transport, mo
     assert not fake.written
 
 
-@pytest.mark.parametrize(("ident", "bench"), [(_IDENT, False), (_H("00 46 0a 01 00"), True)])
-async def test_config_keeps_owner_order_including_configured_absent_store(
-    fake_transport, monkeypatch, ident, bench
-) -> None:
+async def test_config_keeps_owner_order_including_configured_absent_store(fake_transport, monkeypatch) -> None:
     exchanges = _SELECTION[0]["exchanges"]
     ordered_info = _H(_VECTORS["info_replies"][1]["reply"])
     absent = _H(EXCHANGES["absent_info"]["reply"])
     absent_at_9 = absent[:3] + b"\x09" + absent[4:]
     fake = fake_transport(
         [
-            ident,
+            _IDENT,
             *_sealed(_DIRECTORY, absent_at_9, _H(exchanges[0]["reply"]), ordered_info),
-            ident,
+            _IDENT,
             *_sealed(
                 _DIRECTORY,
                 ordered_info,
@@ -337,7 +327,7 @@ async def test_config_keeps_owner_order_including_configured_absent_store(
     dev = _device(_ble(monkeypatch, fake))
     async with dev:
         _owner_session(dev)
-        await dev.stores.discover(bench_minor_10=bench)
+        await dev.stores.discover()
         assert (await dev.stores.info(9)).state is StoreState.ABSENT
         assert await dev.stores.configure_slideshow(_ORDERED) == _ORDERED
         pending = await dev.stores.slideshow_info()
@@ -353,7 +343,7 @@ async def test_config_keeps_owner_order_including_configured_absent_store(
         assert _owner_commands(fake) == requests
     async with dev:
         _owner_session(dev)
-        await dev.stores.discover(bench_minor_10=bench)
+        await dev.stores.discover()
         assert (await dev.stores.slideshow_info()).preference == _ORDERED
         for exchange in exchanges[1:]:
             request = _H(exchange["request"])
@@ -485,27 +475,32 @@ def test_config_serializer_places_store_bindings_after_baseline_extensions() -> 
 @pytest.mark.parametrize(
     ("ident", "directory", "target", "read_only", "error"),
     [
-        pytest.param(_IDENT, None, (7, 0), False, StoreDiscoveryRequiredError, id="no-discovery"),
+        pytest.param(None, None, (7, 0), False, StoreDiscoveryRequiredError, id="no-discovery"),
         pytest.param(_IDENT, _H("00 58 01 08 00 ff 01 07"), (7, 0), False, StoreNotSupportedError, id="slideshow-only"),
-        pytest.param(_H(_PEERS[3]["ident"]), _DIRECTORY, (7, 0), False, StoreNotSupportedError, id="old-protocol"),
+        pytest.param(_H(_PEERS[3]["ident"]), None, (7, 0), False, StoreDiscoveryRequiredError, id="old-protocol"),
         pytest.param(_IDENT, _DIRECTORY, (255, 0), False, ValueError, id="reserved-id"),
         pytest.param(_IDENT, _DIRECTORY, (7, 240), False, ValueError, id="reserved-slot"),
         pytest.param(_IDENT, _DIRECTORY, (7, 0), True, ConfigReadOnlyError, id="read-only"),
-        pytest.param(_H("00 46 0f 80 00"), _DIRECTORY, (7, 0), False, NotPermittedError, id="third-party"),
+        pytest.param(_H("00 46 0a 80 00"), _DIRECTORY, (7, 0), False, NotPermittedError, id="third-party"),
     ],
 )
 async def test_introducing_qualified_action_checks_capability_and_arguments(
     fake_transport, ident, directory, target, read_only, error
 ) -> None:
-    prefix = [ident, directory] if directory else []
+    prefix = [frame for frame in (ident, directory) if frame]
     raw = _READ_ONLY_CONFIG if read_only else _config(_CONFIG_PACKETS)
     fake = fake_transport([*prefix, _ACTION_INFO + bytes(8), _read_reply(raw)])
     async with _device(fake) as dev:
-        if directory:
+        if ident:
             await dev.stores.discover()
         with pytest.raises(error):
             await dev.write_action_table((_display_action(*target),))
-    assert fake.written == [*([_IDENT_REQUEST, _LIST_REQUEST] if directory else []), _ACTION_INFO, _READ_CONFIG]
+    assert fake.written == [
+        *([_IDENT_REQUEST] if ident else []),
+        *([_LIST_REQUEST] if directory else []),
+        _ACTION_INFO,
+        _READ_CONFIG,
+    ]
 
 
 @pytest.mark.parametrize("add_timer", [False, True], ids=["no-op", "add-legacy-timer"])
@@ -540,7 +535,7 @@ def test_section_14_accepts_a_complete_ident_board_field() -> None:
     records = _H("1e 00 a8 00 80 01 03") * 4
     tail = _H("00 00 10 00 00 00")
     name = b"a" * 32
-    ident = parse_read_ident(_H("00 46 0f 01 04") + records + tail + bytes([len(name)]) + name + b"\xaa")
+    ident = parse_read_ident(_H("00 46 0a 01 04") + records + tail + bytes([len(name)]) + name + b"\xaa")
     assert len(ident.displays) == 4 and ident.board == name.decode()
     assert ident.extra == b"\xaa"
 
@@ -548,8 +543,8 @@ def test_section_14_accepts_a_complete_ident_board_field() -> None:
 @pytest.mark.parametrize(
     "reply",
     [
-        pytest.param(_H("00 46 0f 01 05") + _H("1e 00 a8 00 80 01 03") * 5, id="too-many-displays"),
-        pytest.param(_H("00 46 0f 01 00 00 00 10 00 00 00 21") + b"a" * 33, id="oversize-board-field"),
+        pytest.param(_H("00 46 0a 01 05") + _H("1e 00 a8 00 80 01 03") * 5, id="too-many-displays"),
+        pytest.param(_H("00 46 0a 01 00 00 00 10 00 00 00 21") + b"a" * 33, id="oversize-board-field"),
     ],
 )
 def test_section_14_rejects_ident_fields_over_the_limit(reply) -> None:

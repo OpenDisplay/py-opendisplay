@@ -51,7 +51,7 @@ from .slots import (
     validate_slot_index,
 )
 
-STORE_MIN_PROTO_MINOR = 14
+STORE_MIN_PROTO_MINOR = 10
 STORE_PAGE_MAX = 32
 STORE_LIST_END = 0xFF
 

@@ -1,4 +1,4 @@
-"""Replay opendisplay-protocol's STORE vectors from commit c48ffd3 offline."""
+"""Replay opendisplay-protocol's STORE vectors from commit 686445b offline."""
 
 from __future__ import annotations
 

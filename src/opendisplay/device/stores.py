@@ -24,7 +24,6 @@ from ..exceptions import (
     StoreRefusedError,
 )
 from ..models.actions import ActionStep
-from ..models.ident import SLIDESHOW_MIN_PROTO_MINOR
 from ..models.slots import FlashSlot, FlashSlotAvailability, FlashSlotDetail, FlashSlotRole, FlashSlotState
 from ..models.stores import (
     SlideshowPreference,
@@ -75,7 +74,6 @@ if TYPE_CHECKING:
     from .channel import SecureChannel, Session
     from .facade import OpenDisplayDevice
 
-_SECTION_14_CAPABILITIES = StoreCapability.SLIDESHOW | StoreCapability.BINDINGS | StoreCapability.ACTION
 _MIN_ERASE_TIMEOUT_S = 120.0
 
 
@@ -218,16 +216,16 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
     async def discover(self, *, bench_minor_10: bool = False) -> StoreDirectory | None:
         """Read IDENT and enumerate configured IDs. Return None for devices without support.
 
-        Set bench_minor_10=True only for a known compatible test build on this discovery.
+        The bench_minor_10 keyword is accepted for compatibility and has no effect.
         """
+        del bench_minor_10
         async with self._operation():
             self._invalidate()
             try:
                 ident = await self._device.read_ident()
             except IdentNotSupportedError:
                 return None
-            bench = bench_minor_10 is True and ident.proto_minor == 10
-            if not bench and ident.proto_minor < STORE_MIN_PROTO_MINOR:
+            if ident.proto_minor < STORE_MIN_PROTO_MINOR:
                 return None
 
             start = 0
@@ -250,10 +248,6 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 capabilities = page.capabilities
                 ids.extend(page.ids)
                 if page.next_start == STORE_LIST_END:
-                    if bench:
-                        capabilities &= StoreCapability.SLIDESHOW
-                    elif ident.proto_minor < SLIDESHOW_MIN_PROTO_MINOR:
-                        capabilities = StoreCapability(int(capabilities) & ~int(_SECTION_14_CAPABILITIES))
                     self._directory = StoreDirectory(capabilities, tuple(ids))
                     return self._directory
                 start = page.next_start
