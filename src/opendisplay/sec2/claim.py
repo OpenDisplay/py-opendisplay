@@ -411,8 +411,9 @@ class ClaimFlow:
             if not task.done():
                 for seconds in (5, 10):
                     self.recovery_wait = seconds == 10
-                    timeout = max(0, handoff.result() + seconds - claim_time())
-                    await asyncio.wait((task,), timeout=timeout)
+                    # The event loop clock can stop during suspend. Recheck boottime on resume.
+                    while not task.done() and (left := handoff.result() + seconds - claim_time()) > 0:
+                        await asyncio.wait((task,), timeout=min(left, 0.25))
                     if task.done():
                         break
             if not task.done():

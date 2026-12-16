@@ -15,6 +15,7 @@ from opendisplay.exceptions import OpenDisplayTimeoutError
 from opendisplay.sec2 import claim, errors, kdf, primitives, wire
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
 from opendisplay.sec2.wire import ClaimKind as K
+from opendisplay.transport.connection import _ClaimFrame
 
 V = json.loads((Path(__file__).parents[2] / "fixtures/ble_claim_vectors.json").read_text())
 h = bytes.fromhex
@@ -533,8 +534,10 @@ async def test_slow_commit_foreground_wait(peer, store, monkeypatch, outcome):
     async def elapsed(tasks, *, timeout=None, **kwargs):
         if timeout is None:
             return await wait(tasks, **kwargs)
-        waits.append((peer.now, timeout, flow.recovery_wait))
-        peer.advance(timeout)
+        assert timeout <= 0.25
+        if not waits or waits[-1][1] != flow.recovery_wait:
+            waits.append((peer.now, flow.recovery_wait))
+        peer.advance(3 if peer.now == 4 else timeout)  # suspend while the first timer is armed
         return set(), set(tasks)
 
     monkeypatch.setattr(store, "stage_claim", staged)
@@ -545,7 +548,7 @@ async def test_slow_commit_foreground_wait(peer, store, monkeypatch, outcome):
         await flow.start()
         with pytest.raises(claim.OwnershipUnconfirmed):
             await flow.submit("004729")
-        assert waits == [(4, 5, False), (9, 5, True)]
+        assert waits == [(4, False), (9, True)]
         assert peer.now * 1000 == vector["wait"][3][0]
         assert flow.reconciling and not polls and len(store.pending_claims(peer.uid)) == 1
         with pytest.raises(errors.Sec2Error):
@@ -560,6 +563,17 @@ async def test_slow_commit_foreground_wait(peer, store, monkeypatch, outcome):
             with pytest.raises(claim.OwnershipUnconfirmed):
                 await flow.wait_for_verification()
             assert polls == (vector["pending_polls"] if outcome == "pending" else [])
+            if outcome == "pending":
+                peer.advance(1)
+                assert peer.now == vector["click"] / 1000 + 31
+                for raw in wire.claim_frames(K.RECEIPT, peer._serial, peer.attempts, peer.installation.receipt):
+                    frame = _ClaimFrame(raw)
+                    frame.arrived = peer.now
+                    peer._queue.append(frame)
+                assert peer._queue[0].arrived == 32
+                await asyncio.sleep(0)
+                with pytest.raises(claim.OwnershipUnconfirmed):
+                    await flow.wait_for_verification()
             assert len(store.pending_claims(peer.uid)) == 1 and not peer.handshake_starts
         assert not flow.reconciling
         assert flow.missed_poll_target

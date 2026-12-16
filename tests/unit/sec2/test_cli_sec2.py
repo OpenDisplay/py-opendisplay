@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -434,3 +435,77 @@ def test_exit_during_slow_commit(terminal, peer, tmp_path, capsys, argv, monkeyp
     assert "Claim cancelled" not in out and "Display claimed" not in out
     assert "cancel" not in peer.events and peer.events.count("start") == 1
     assert len(JsonFileKeyStore(tmp_path / "keys.json").pending_claims(peer.uid)) == 1
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, monkeypatch):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    promote, sync = JsonFileKeyStore.promote_claim, os.fsync
+
+    def stalled(fd):
+        sync(fd)
+        if peer.handshake_starts and not entered.is_set():
+            peer.advance(10)
+            entered.set()
+            assert release.wait(3)
+
+    def tracked(store, record):
+        try:
+            promote(store, record)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(os, "fsync", stalled)
+    monkeypatch.setattr(JsonFileKeyStore, "promote_claim", tracked)
+    terminal.extend([b"1", b"004729\n\x1b"])
+    try:
+        with pytest.raises(SystemExit):
+            _run(tmp_path, *argv)
+        assert entered.is_set() and not finished.is_set()
+        assert "Ownership unconfirmed" in capsys.readouterr().err
+    finally:
+        release.set()
+    assert finished.wait(1)
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    assert not store.confirmed(owner_slot(peer.uid))
+    assert store.pending_claims(peer.uid)[0].key == peer.k_dev
+    assert list(tmp_path.iterdir()) == [store.path]
+    assert "cancel" not in peer.events
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_cli_waits_for_late_receipt(terminal, peer, tmp_path, capsys, argv, monkeypatch):
+    stage, write, show = JsonFileKeyStore.stage_claim, peer.write_command, cli_claim._console.print
+    release = asyncio.Event()
+    phases = []
+
+    def staged(store, record):
+        stage(store, record)
+        peer.advance(3)
+
+    async def slow(data, **kwargs):
+        if data[:4] == b"\0Y\6\0":
+            peer.advance(5)
+            await release.wait()
+        await write(data, **kwargs)
+
+    def progress(text, *args, **kwargs):
+        show(text, *args, **kwargs)
+        if "Still waiting" in text:
+            phases.append(peer.now)
+            peer.advance(5)
+        if "Checking in the background" in text:
+            phases.append(peer.now)
+            peer.advance(1.1)
+            release.set()
+
+    monkeypatch.setattr(JsonFileKeyStore, "stage_claim", staged)
+    monkeypatch.setattr(peer, "write_command", slow)
+    monkeypatch.setattr(cli_claim._console, "print", progress)
+    terminal.extend([b"1", b"004729\n"])
+    _run(tmp_path, *argv)
+    assert phases == [8, 13] and peer.now == 14.1
+    assert peer.events.count("commit") == peer.events.count("start") == 1
+    assert peer.handshake_starts >= 1 and "cancel" not in peer.events
+    assert JsonFileKeyStore(tmp_path / "keys.json").confirmed(owner_slot(peer.uid)) == peer.k_dev
+    assert "Ownership unconfirmed" in capsys.readouterr().err

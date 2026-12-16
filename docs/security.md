@@ -117,6 +117,11 @@ keeps the command lock and polls until 30 seconds from submission. A handshake
 already in progress gets its full window. `flow.recovery_wait` marks the second
 five-second wait. `flow.missed_poll_target` flags a Commit send lasting over a second.
 
+With the default `SetupRun` driver, catch `OwnershipUnconfirmed` and check
+`run.confirming_claim`. If true, call `run_until_input()` again with the same
+device factory to await the live result, or call `await run.abort_claim()` to
+close the link. Do not submit another code.
+
 For later verification, reconnect with the same store. For explicit
 recovery, choose a record from `store.pending_claims(uid)` and pass it as
 `pending_claim=record` to `connect()`. This tries only that transaction for the
