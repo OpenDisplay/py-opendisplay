@@ -36,10 +36,12 @@ New claims need a clock that includes sleep and the OpenSSL 3 API through CFFI.
 Linux provides CLOCK_BOOTTIME and needs libcrypto.so.3. Python cannot guarantee
 erasure of immutable temporary values.
 
-Custom claim stores must persist the recovery pass, cursor and revision through
+Ordinary UID-based owner login and atomic updates via `owner_update` work
+without recovery support. Custom claim stores must persist the recovery pass, cursor and revision through
 `recovery_step`, `pause_recovery`, `advance_recovery` and `confirm_recovery`.
 A paused-only lookup requires an existing pause on the current record. Advance
-clears that pause, and confirmation retires the pass in the same save as the key.
+clears that pause. Confirmation retires the pass in the same save as the key and
+returns the verified record index, including any historical name still in use.
 
 Custom claim stores must implement `owner_update(name, uid)` by taking a snapshot
 of the relevant owner and candidate records. Its callback receives the selected

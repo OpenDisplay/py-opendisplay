@@ -341,6 +341,25 @@ def _exit_stalled(directory, operation, *argv):
         return next(keys, "") if ready else ""
 
     patch.setattr(cli_claim, "_terminal", lambda: nullcontext(read))
+    if operation == "discard":
+        receive = device.read_response
+
+        async def invalid(timeout):
+            frame = await receive(timeout)
+            if device.written[-1][:3] == b"\0V\1":
+                device.advance(179.75)
+                return b""
+            return frame
+
+        def stall_discard(*args, **kwargs):
+            print("discard started", file=sys.stderr, flush=True)
+            threading.Event().wait()
+
+        patch.setattr(device, "read_response", invalid)
+        patch.setattr(JsonFileKeyStore, "discard_claim", stall_discard)
+        _run(Path(directory), *argv)
+        return
+
     module = tempfile if operation == "mkstemp" else os
     original = getattr(module, operation)
 
@@ -373,7 +392,7 @@ def _exit_stalled(directory, operation, *argv):
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace", "unlink"])
+@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace", "unlink", "discard"])
 def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation):
     result = subprocess.run(
         [
@@ -390,7 +409,8 @@ def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation):
         timeout=10,
         check=False,
     )
-    assert result.returncode == 1 and b"Ownership unconfirmed" in result.stderr
+    expected = b"discard started" if operation == "discard" else b"Ownership unconfirmed"
+    assert result.returncode == 1 and expected in result.stderr, result.stderr
     store = JsonFileKeyStore(tmp_path / "keys.json")
     assert list(tmp_path.iterdir()) == [store.path]
     uid = ClaimPeer().uid
@@ -513,13 +533,28 @@ def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, c
     disconnect = peer.disconnect
     deadline = None
     stalls = []
+    reported = []
+    release = asyncio.Event()
+    handle = cli_sec2._handle_ble_error
+
+    def report(exc):
+        import termios
+
+        assert termios.tcgetattr(sys.stdin.fileno())[3] & termios.ECHO
+        reported.append(time.monotonic())
+        asyncio.get_running_loop().call_later(0.02, release.set)
+        handle(exc)
+
+    monkeypatch.setattr(cli_sec2, "_handle_ble_error", report)
+    monkeypatch.setattr(cli_setup, "_handle_ble_error", report)
 
     async def hang():
         if deadline is None:
             await disconnect()
             return
         stalls.append(True)
-        await asyncio.sleep(2)
+        await release.wait()
+        await disconnect()
 
     async def delayed(timeout):
         nonlocal deadline
@@ -546,7 +581,7 @@ def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, c
         terminal.append(cancel)
     with pytest.raises(SystemExit):
         _run(tmp_path, *argv)
-    assert stalls and time.monotonic() < deadline + 0.5
+    assert stalls == [True] and reported[0] < deadline + 0.5 and not peer.is_connected
     assert ("Ownership unconfirmed" in capsys.readouterr().err) == (phase == "finish")
     store = JsonFileKeyStore(tmp_path / "keys.json")
     assert bool(store.pending_claims(peer.uid)) == (phase == "finish")

@@ -40,7 +40,7 @@ from ..models.profile import DeviceProfile, build_profile, find_drive_mode
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
-from ..sec2.claim import claim_time
+from ..sec2.claim import claim_time, disconnect_link
 from ..sec2.keystore import KeyStore, PendingClaim
 from ..sec2.wire import SecState
 from .drive_write import (
@@ -670,11 +670,18 @@ class Device:
             if not 0 < remaining <= 180:
                 raise OpenDisplayTimeoutError("Invalid or expired claim selection")
             async with asyncio.timeout(remaining):
-                await self.legacy.__aenter__()
+                try:
+                    await self.legacy.__aenter__()
+                except asyncio.CancelledError:
+                    # A cancellation during notification setup can leave a live client.
+                    transport = self.legacy._connection  # pylint: disable=protected-access
+                    if transport is not None:
+                        await disconnect_link(transport, 0)
+                    raise
                 try:
                     await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
                 except BaseException:
-                    await self._disconnect()
+                    await self.__aexit__(None, None, None)
                     raise
             return self
         await self.legacy.__aenter__()
@@ -696,20 +703,9 @@ class Device:
             raise
         return self
 
-    async def _disconnect(self) -> None:
-        remaining = self.security.claim_remaining()
-        if remaining is None:
-            await self.legacy.__aexit__(None, None, None)
-            return
-        with suppress(TimeoutError):
-            async with asyncio.timeout(remaining):
-                await self.legacy.__aexit__(None, None, None)
-
     async def __aexit__(self, *exc: object) -> None:
-        try:
-            await self.security.close_claim()
-        finally:
-            await self._disconnect()
+        if not await self.security.close_claim():
+            await self.legacy.__aexit__(None, None, None)
 
 
 def connect(  # pylint: disable=too-many-arguments

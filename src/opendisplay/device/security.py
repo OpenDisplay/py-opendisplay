@@ -17,7 +17,6 @@ first session when a key store can keep the new key, unless the caller opts out 
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -43,12 +42,11 @@ from ..sec2.keystore import (
     ClaimStore,
     JsonFileKeyStore,
     KeyStore,
+    OwnerStore,
     PendingClaim,
-    PromotionSnapshot,
     owner_slot,
     prepare_owner_update,
     promotion_check,
-    promotion_snapshot,
 )
 from ..sec2.session import Sec2Session, authenticate, require_capacity
 from ..sec2.wire import SecState, SecStatus
@@ -217,7 +215,7 @@ class SecurityView:
 
     @contextmanager
     def _live_operation(self) -> Iterator[None]:
-        """Retire to_thread work even when cancellation leaves its worker running."""
+        """Retire store operations even when cancellation leaves its worker running."""
         retired = Event()
         channel = self._channel()
         identity = channel.link_identity
@@ -232,8 +230,6 @@ class SecurityView:
                 raise Sec2Error("Recovery operation ended")
             channel.require_link(identity)
 
-        snapshot = PromotionSnapshot()
-        publication = promotion_snapshot.set(snapshot)
         token = promotion_check.set(check)
         try:
             check()
@@ -242,8 +238,6 @@ class SecurityView:
         finally:
             retired.set()
             promotion_check.reset(token)
-            promotion_snapshot.reset(publication)
-            snapshot.cleanup()
 
     async def _recover(self, record: PendingClaim) -> None:
         """Explicitly verify even a transaction outside the ordinary three-key budget."""
@@ -263,7 +257,7 @@ class SecurityView:
         channel.require_link(identity)
         session = await self._authenticate(record.key, record.uid)
         channel.require_link(identity)
-        await asyncio.to_thread(store.promote_claim, selected)
+        await claim_protocol.store_call(store.promote_claim, selected)
         promotion_check.get()()
         self._slot = owner_slot(record.uid)
         self._install(session, record.key, record.uid)
@@ -288,7 +282,7 @@ class SecurityView:
             # A named legacy record may have been bound to a different display.
             # Never use or overwrite it on a label collision.
             bound = store.owner_index(uid) if isinstance(store, JsonFileKeyStore) else None
-            if bound is None and isinstance(store, ClaimStore) and store.uid(slot) == uid:
+            if bound is None and isinstance(store, OwnerStore) and store.uid(slot) == uid:
                 bound = slot
             if bound:
                 keys.extend(store.keys_to_try(bound))
@@ -307,7 +301,7 @@ class SecurityView:
             if store is not None:
                 record = next((item for item in pending if item.key == key), None)
                 if record and isinstance(store, ClaimStore):
-                    await asyncio.to_thread(store.promote_claim, record)
+                    await claim_protocol.store_call(store.promote_claim, record)
                     name = slot
                 elif update is not None:
                     update(name, key)
@@ -323,7 +317,7 @@ class SecurityView:
         await require_capacity(self._transport(), claim=False)
         tried = 0
         while tried < MAX_TRY:
-            step = await asyncio.to_thread(store.recovery_step, uid)
+            step = await claim_protocol.store_call(store.recovery_step, uid)
             if step is None:
                 break
             channel.require_link(identity)
@@ -332,19 +326,21 @@ class SecurityView:
                 session = await authenticate(self._transport(), step.key, uid, require_link=promotion_check.get())
             except Sec2UncorrelatedRefusal:
                 promotion_check.get()()
-                await asyncio.to_thread(store.pause_recovery, step)
+                await claim_protocol.store_call(store.pause_recovery, step)
                 raise
             except Sec2AuthFailedError:
                 channel.require_link(identity)
-                await asyncio.to_thread(store.advance_recovery, step)
+                await claim_protocol.store_call(store.advance_recovery, step)
                 continue
             channel.require_link(identity)
-            await asyncio.to_thread(store.confirm_recovery, step)
+            index = await claim_protocol.store_call(store.confirm_recovery, step)
             promotion_check.get()()
-            self._slot = store.owner_index(uid) if isinstance(store, JsonFileKeyStore) else owner_slot(uid)
+            if not index or store.uid(index) != uid:
+                raise Sec2Error("Recovery did not identify the verified owner record")
+            self._slot = index
             self._install(session, step.key, uid)
             return
-        if tried == MAX_TRY and await asyncio.to_thread(store.recovery_step, uid) is not None:
+        if tried == MAX_TRY and await claim_protocol.store_call(store.recovery_step, uid) is not None:
             raise OwnershipUnconfirmed("Ownership unconfirmed. Reconnect to continue recovery")
         raise OwnershipUnconfirmed("Ownership unconfirmed. Explicit recovery required for another pass")
 
@@ -364,7 +360,7 @@ class SecurityView:
         store = self._store
         if self._credential is not None:
             return True
-        if not isinstance(store, ClaimStore):
+        if not isinstance(store, OwnerStore):
             return False
         if uid is None:
             return (
@@ -373,7 +369,7 @@ class SecurityView:
                 else bool(store.keys_to_try(self._name()))
             )
         slot = owner_slot(uid)
-        if store.pending_claims(uid) or store.keys_to_try(slot):
+        if store.keys_to_try(slot) or (isinstance(store, ClaimStore) and store.pending_claims(uid)):
             return True
         if isinstance(store, JsonFileKeyStore) and store.owner_index(uid):
             return True
@@ -407,7 +403,7 @@ class SecurityView:
                 raise Sec2Error("Recovery needs a claimed display and saved candidates")
             with self._live_operation():
                 await require_capacity(self._transport(), claim=False)
-                step = await asyncio.to_thread(
+                step = await claim_protocol.store_call(
                     store.recovery_step, status.uid, restart=recovery == "restart", paused_only=recovery == "next"
                 )
                 if recovery == "next":
@@ -415,7 +411,7 @@ class SecurityView:
                         raise Sec2Error("No paused recovery candidate")
                     await require_capacity(self._transport(), claim=False)
                     promotion_check.get()()
-                    await asyncio.to_thread(store.advance_recovery, step)
+                    await claim_protocol.store_call(store.advance_recovery, step)
                 await self._resume(store, status.uid)
         elif status.state == SecState.CLAIMED:
             await self._open_session(status)
@@ -484,23 +480,26 @@ class SecurityView:
         finally:
             self._claim_opening = False
 
-    def claim_remaining(self) -> float | None:
-        """Bound teardown by the same selection that owns the link."""
-        if self._claim_flow is not None:
-            return self._claim_flow.remaining
-        if self._selected_at is not None:
-            return max(0.0, self._selected_at + 180 - claim_protocol.claim_time())
-        return None
-
     async def abort_claim(self) -> None:
         """Cancel a selection if input ends without a submission."""
         if self._claim_flow is not None:
             await self._claim_flow.abort()
 
-    async def close_claim(self) -> None:
-        """Retire the claim exchange when the connection closes."""
-        if self._claim_flow is not None:
-            await self._claim_flow.abort()
+    async def close_claim(self) -> bool:
+        """Retire a selected link once, including failed preflight and ordinary recovery."""
+        flow = self._claim_flow
+        if flow is not None and flow.phase != claim_protocol.Phase.VERIFIED:
+            await flow.abort()
+            return True
+        if flow is not None:
+            remaining = flow.remaining
+        elif self._selected_at is not None:
+            remaining = max(0.0, self._selected_at + 180 - claim_protocol.claim_time())
+        else:
+            return False
+        self._channel().reset()
+        await claim_protocol.disconnect_link(self._transport(), remaining)
+        return True
 
     async def rotate_key(self) -> bytes:
         """Replace the device key with a new device-generated one (needs a SEC2 session and a store)."""

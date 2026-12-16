@@ -454,3 +454,75 @@ async def test_custom_store_recovery_action(peer, store, action):
     async with connection as dev:
         assert dev.security.sec2_session_open
     assert peer.handshake_starts == 1 and store.confirmed(owner_slot(peer.uid)) == peer.k_dev
+
+
+async def test_ordinary_owner_without_recovery(peer, store):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from opendisplay.sec2.keystore import ClaimStore, OwnerStore
+
+    peer.k_dev = b"k" * 16
+    slot = owner_slot(peer.uid)
+    store.promote(slot, peer.k_dev, uid=peer.uid)
+    methods = (
+        "keys_to_try uid add_candidate stage promote forget check_claim_storage "
+        "pending_claims stage_claim promote_claim discard_claim"
+    )
+    adapter = SimpleNamespace(
+        **{name: getattr(store, name) for name in methods.split()}, owner_update=Mock(wraps=store.owner_update)
+    )
+    assert isinstance(adapter, OwnerStore) and not isinstance(adapter, ClaimStore)
+    async with opendisplay.connect(transport=peer, key_store=adapter) as dev:
+        assert dev.security.sec2_session_open
+        await dev.security.unclaim()
+    assert adapter.owner_update.call_count == 2
+    assert not peer.claimed and store.confirmed(slot) is None
+
+
+@pytest.mark.parametrize("action", ["rotate_key", "unclaim"])
+async def test_recovered_named_owner(peer, store, action):
+    from unittest.mock import Mock
+
+    from opendisplay.sec2.keystore import ClaimStore, PendingClaim
+
+    peer.k_dev = b"k" * 16
+    store.promote("old-name", peer.k_dev, uid=peer.uid)
+    pending = PendingClaim(peer.uid, b"a" * 28, b"p" * 16)
+    store.stage_claim(pending)
+    adapter = Mock(spec=ClaimStore, wraps=store)
+    async with opendisplay.connect(transport=peer, key_store=adapter) as dev:
+        assert dev.security.sec2_session_open
+        result = await getattr(dev.security, action)()
+    adapter.confirm_recovery.assert_called_once()
+    assert store.confirmed("old-name") == result == peer.k_dev
+    assert store.confirmed(owner_slot(peer.uid)) is None
+    assert store.pending_claims(peer.uid) == [pending]
+
+
+async def test_cancel_selection_during_connect(peer, store, monkeypatch):
+    import asyncio
+
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    connect, disconnect = peer.connect, peer.disconnect
+
+    async def stall():
+        await connect()
+        started.set()
+        await asyncio.Event().wait()
+
+    async def close():
+        await disconnect()
+        closed.set()
+
+    monkeypatch.setattr(peer, "connect", stall)
+    monkeypatch.setattr(peer, "disconnect", close)
+    connection = opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now)
+    task = asyncio.create_task(connection.__aenter__())
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(closed.wait(), 1)
+    assert not peer.is_connected

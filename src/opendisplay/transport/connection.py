@@ -26,7 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 # genuinely broken link drops instead of looping.
 MAX_CACHE_RETRIES = 2
 
-# Ceiling on closing a client whose link already dropped (see disconnect()).
+# Bound each teardown step even when the backend never confirms a dropped link.
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
 
 
@@ -223,88 +223,40 @@ class BLEConnection:
         # Start notifications
         await self._setup_notifications()
 
-    async def _stop_notifications(self) -> None:
-        """Best-effort release of the notification subscription (and its BlueZ
-        watcher) for the current client.
-
-        Called before every disconnect so the watcher is released even if the
-        subsequent ACL disconnect raises or is flaky. A disconnect that fails
-        while notifications are still registered is the watcher-leak precondition:
-        stopping notifications first makes nulling the client reference afterwards
-        safe. Never raises.
-        """
-        client = self._client
-        char = self._notification_characteristic
-        if client is None or char is None or not client.is_connected:
-            return
-        try:
-            await client.stop_notify(char)
-        except Exception as err:  # noqa: BLE001 - best-effort; link may be tearing down
-            _LOGGER.debug("stop_notify during teardown failed: %s", err)
-
     async def _clear_cache_and_drop(self) -> None:
         """Clear the proxy GATT cache on the current client, then disconnect it."""
-        if self._client is None:
-            return
-        clear = getattr(self._client, "clear_cache", None)
-        if callable(clear):
-            try:
-                await clear()  # pylint: disable=not-callable
-            except Exception as err:  # noqa: BLE001 - best-effort
-                _LOGGER.debug("clear_cache during connect retry failed: %s", err)
-        # Release the notification watcher BEFORE disconnecting so a flaky
-        # disconnect can't strand it (the watcher-leak precondition). The retry
-        # loop relies on _client being None afterwards, so we always null below.
-        await self._stop_notifications()
+        client = self._client
         try:
-            await self._client.disconnect()
-        except Exception:  # noqa: BLE001
-            pass
-        self._notification_characteristic = None
-        self._client = None
-        # This path drops the client directly rather than via disconnect(), and a
-        # retried attempt reuses this object's queue: an attempt that got as far
-        # as starting notifications before failing can have queued a frame that
-        # would otherwise be read as the *next* attempt's first response.
-        self._retire_notifications("connect retry")
+            clear = getattr(client, "clear_cache", None)
+            if callable(clear):
+                await clear()  # pylint: disable=not-callable
+        except Exception as err:  # noqa: BLE001 - best-effort
+            _LOGGER.debug("clear_cache during connect retry failed: %s", err)
+        finally:
+            if self._client is client:
+                await self.disconnect()
 
     async def disconnect(self) -> None:
-        """Disconnect from device, releasing notifications first."""
-        if self._client and self._client.is_connected:
-            # Stop notifications before disconnecting so a disconnect that raises
-            # can't leave the BlueZ watcher registered (the watcher-leak that
-            # delivers stray/duplicate frames to a later connection).
-            await self._stop_notifications()
-            try:
-                _LOGGER.debug("Disconnecting from %s", self.mac_address)
-                await self._client.disconnect()
-            except Exception as e:
-                _LOGGER.warning("Error during disconnect: %s", e)
-            finally:
-                self._notification_characteristic = None
-                self._client = None
-        elif self._client is not None:
-            # The link dropped underneath us, but the client must still be closed:
-            # bleak's BlueZ backend opens one D-Bus connection per client and closes
-            # it only in disconnect(), not on a remote drop. BlueZ re-arms a leaked
-            # connection's notify session on the next connect to the same device,
-            # and every notification then arrives once more per leak
-            # (OpenDisplay/Home_Assistant_Integration#187).
-            client = self._client
-            self._notification_characteristic = None
-            self._client = None
-            _LOGGER.debug("Closing client for %s after a link drop", self.mac_address)
-            try:
-                # Bounded: a proxy may wait for a disconnect the dead link never confirms.
-                await asyncio.wait_for(client.disconnect(), DROPPED_CLIENT_CLOSE_TIMEOUT)
-            except Exception as e:  # noqa: BLE001 - best-effort; the link is gone
-                _LOGGER.debug("Closing dropped client failed: %r", e)
-        # Outside the branch: the link can already be down (dropped underneath us,
-        # or a second disconnect()) and still have left frames queued. Not all
-        # bleak backends invoke disconnected_callback for a caller-initiated
-        # disconnect either, so this path must flush on its own rather than rely
-        # on _on_disconnect having run.
+        """Retire this link immediately and close its client even on cancellation."""
+        client, char = self._client, self._notification_characteristic
+        self._client = self._notification_characteristic = None
         self._retire_notifications("disconnect")
+        if client is None:
+            return
+        try:
+            # Stop the BlueZ watcher first, in case the ACL disconnect fails.
+            if char is not None and client.is_connected:
+                async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
+                    await client.stop_notify(char)
+        except Exception as err:  # noqa: BLE001 - best-effort
+            _LOGGER.debug("stop_notify during teardown failed: %s", err)
+        finally:
+            # Even a remotely dropped link needs this to close its D-Bus connection.
+            try:
+                async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
+                    await client.disconnect()
+            except Exception as err:  # noqa: BLE001 - best-effort
+                _LOGGER.warning("Error during disconnect: %s", err)
 
     async def clear_cache(self) -> bool:
         """Clear the GATT services cache for this device.

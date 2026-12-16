@@ -8,14 +8,16 @@ import re
 import secrets
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
+from contextvars import copy_context
 from enum import Enum, auto
-from threading import Event
+from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 from ..exceptions import OpenDisplayTimeoutError
 from . import kdf, primitives, wire
 from .errors import Sec2Error, Sec2FragmentError, Sec2StorageError
-from .keystore import ClaimStore, PendingClaim, promotion_check
+from .keystore import ClaimStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
 from .session import Sec2Session, authenticate, require_capacity
 from .wire import Eligibility
 
@@ -33,6 +35,53 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise OpenDisplayTimeoutError("Claim deadline expired")
     return remaining
+
+
+_disconnects: set[asyncio.Task[None]] = set()
+
+
+async def disconnect_link(transport: Transport, remaining: float) -> None:
+    """Keep the original disconnect alive after the foreground budget expires."""
+    identity = getattr(transport, "link_identity", transport)
+
+    async def close() -> None:
+        if identity == getattr(transport, "link_identity", transport):
+            with contextlib.suppress(Exception):
+                await transport.disconnect()
+
+    task = asyncio.create_task(close())
+    _disconnects.add(task)
+    task.add_done_callback(_disconnects.discard)
+    await asyncio.wait((task,), timeout=remaining)
+
+
+async def drain_disconnects(timeout: float) -> None:
+    """Give pending disconnects on this loop a chance to finish before CLI shutdown."""
+    pending = [task for task in _disconnects.copy() if task.get_loop() is asyncio.get_running_loop()]
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
+
+
+async def store_call[T, **P](operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    """A stalled filesystem call cannot hold up asyncio.run's executor shutdown."""
+    snapshot = PromotionSnapshot()
+    context = copy_context()
+    context.run(promotion_snapshot.set, snapshot)
+    result: Future[T] = Future()
+
+    def worker() -> None:
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            result.set_result(context.run(operation, *args, **kwargs))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    Thread(target=worker, daemon=True).start()
+    try:
+        return await asyncio.wrap_future(result)
+    finally:
+        snapshot.cleanup()
 
 
 class Phase(Enum):
@@ -112,12 +161,8 @@ class ClaimFlow:
         self._retired.set()
         self._challenge = None
         self.phase = Phase.UNCONFIRMED if self.phase == Phase.INSTALLING else Phase.ENDED
-        if self._transport.is_connected and self._identity == getattr(
-            self._transport, "link_identity", self._transport
-        ):
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(self.remaining):
-                    await self._transport.disconnect()
+        if self._identity == getattr(self._transport, "link_identity", self._transport):
+            await disconnect_link(self._transport, self.remaining)
 
     async def _round(self, sub: int, body: bytes, expected: dict[int, int]) -> tuple[int, bytes]:
         await require_capacity(self._transport, claim=True)
@@ -143,7 +188,7 @@ class ClaimFlow:
                 self.check_active()
                 await require_capacity(self._transport, claim=True)
                 primitives.check_claim_crypto()
-                await asyncio.to_thread(self._store.check_claim_storage)
+                await store_call(self._store.check_claim_storage)
                 host = secrets.token_bytes(12)
                 while host[:4] == bytes(4):
                     host = secrets.token_bytes(12)
@@ -198,12 +243,13 @@ class ClaimFlow:
                 return True
         except BaseException as exc:
             await self.abort()
-            if self.phase == Phase.ENDED and self._staged is not None:
+            staged = self._staged
+            if self.phase == Phase.ENDED and staged is not None:
                 # The event-loop fence won before FINISH. A concurrent store change
                 # invalidates the revision, so leave the surviving snapshot alone.
                 with contextlib.suppress(Sec2StorageError, TimeoutError):
                     async with asyncio.timeout(self.remaining):
-                        await asyncio.to_thread(self._store.discard_claim, self._staged, accept_loss_of_access=True)
+                        await store_call(self._store.discard_claim, staged, accept_loss_of_access=True)
             if self.phase == Phase.UNCONFIRMED:
                 raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery") from exc
             raise
@@ -228,7 +274,7 @@ class ClaimFlow:
         self._staged = None
 
     async def _install(self, pending: PendingClaim) -> None:
-        staged = await asyncio.to_thread(self._store.stage_claim, pending)
+        staged = await store_call(self._store.stage_claim, pending)
         if staged is not None and staged != pending:
             raise Sec2StorageError("Staged credential changed")
         self._staged = staged or pending
@@ -244,7 +290,7 @@ class ClaimFlow:
         self.check_active()
         token = promotion_check.set(self.check_active)
         try:
-            await asyncio.to_thread(self._store.promote_claim, staged or pending)
+            await store_call(self._store.promote_claim, staged or pending)
         finally:
             promotion_check.reset(token)
         self.check_active()

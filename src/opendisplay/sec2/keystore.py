@@ -136,11 +136,16 @@ def _invalidate_pass(document: dict[str, Any], slot: str, *, owner_changed: bool
 
 
 @runtime_checkable
-class ClaimStore(KeyStore, Protocol):
-    """Additional durable operations for hosts supporting new claims."""
+class OwnerStore(KeyStore, Protocol):
+    """UID-indexed owners and atomic updates, independent of claim recovery."""
 
     def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
         """Return an atomic update conditional on the current selection still matching."""
+
+
+@runtime_checkable
+class ClaimStore(OwnerStore, Protocol):
+    """Additional durable operations for hosts supporting new claims."""
 
     def check_claim_storage(self) -> None:
         """Fail before Start if durable, account-private storage is unavailable."""
@@ -157,8 +162,8 @@ class ClaimStore(KeyStore, Protocol):
     def advance_recovery(self, step: RecoveryStep) -> None:
         """Persist one cursor advance after checking the selection and revision."""
 
-    def confirm_recovery(self, step: RecoveryStep) -> None:
-        """Atomically confirm a verified credential and retire its pass."""
+    def confirm_recovery(self, step: RecoveryStep) -> str:
+        """Atomically retire the pass and return the verified owner record index."""
 
     def stage_claim(self, claim: PendingClaim) -> PendingClaim | None:
         """Atomically retain and read back the exact credential before commit."""
@@ -181,7 +186,7 @@ type OwnerUpdate = Callable[[str, bytes | None], None]
 
 def prepare_owner_update(store: KeyStore, name: str, uid: bytes | None) -> OwnerUpdate:
     """Bind a successful handshake, rotation or release to the selected credentials."""
-    if isinstance(store, (_DocumentKeyStore, ClaimStore)):
+    if isinstance(store, OwnerStore):
         return store.owner_update(name, uid)
 
     def update(index: str, key: bytes | None) -> None:
@@ -649,11 +654,11 @@ class JsonFileKeyStore(_DocumentKeyStore):
             RecoveryStep(claim.uid, claim.selected_revision(self.path), claim.key, claim.transaction), recovery=False
         )
 
-    def confirm_recovery(self, step: RecoveryStep) -> None:
+    def confirm_recovery(self, step: RecoveryStep) -> str:
         """Confirm the selected active or pending credential after ordinary authentication."""
-        self._confirm(step, recovery=True)
+        return self._confirm(step, recovery=True)
 
-    def _confirm(self, step: RecoveryStep, *, recovery: bool) -> None:
+    def _confirm(self, step: RecoveryStep, *, recovery: bool) -> str:
         with self._locked(wait=False):
             self._private()
             slot = owner_slot(step.uid)
@@ -680,6 +685,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             if not index or self.uid(index) != step.uid or self.confirmed(index) != step.key:
                 raise Sec2StorageError("Verified owner did not read back")
             check()
+            return index
 
     def discard_claim(self, claim: PendingClaim, *, accept_loss_of_access: bool) -> None:
         """Explicit removal may permanently lose access to this display."""

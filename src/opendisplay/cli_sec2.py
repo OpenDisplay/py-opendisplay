@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
-from concurrent.futures import Future, wait
-from contextvars import copy_context
 from pathlib import Path
-from threading import Thread
 from typing import Any, Final
 
 from .cli_claim import claim_display
@@ -25,7 +22,7 @@ from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
 from .sec2.claim import claim_time
-from .sec2.keystore import JsonFileKeyStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
+from .sec2.keystore import JsonFileKeyStore
 
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
 _EXPORT_PROMPT: Final = (
@@ -46,44 +43,11 @@ def _input(prompt: str) -> str:
         return ""
 
 
-class _CliKeyStore(JsonFileKeyStore):
-    """Keep a stalled live promotion out of asyncio.run's executor shutdown wait."""
-
-    def promote_claim(self, claim: PendingClaim) -> None:
-        context = copy_context()
-        if promotion_check not in context:
-            super().promote_claim(claim)
-            return
-        check = promotion_check.get()
-        snapshot = PromotionSnapshot()
-        context.run(promotion_snapshot.set, snapshot)
-        result: Future[None] = Future()
-        promote = super().promote_claim
-
-        def worker() -> None:
-            try:
-                context.run(promote, claim)
-            except BaseException as exc:
-                result.set_exception(exc)
-            else:
-                result.set_result(None)
-
-        # The file store rechecks retirement after each temporary file sync,
-        # before atomic replace. Only the wait for its result ends on Esc.
-        Thread(target=worker, daemon=True).start()
-        try:
-            while not wait([result], timeout=0.05).done:
-                check()
-            result.result()
-        finally:
-            snapshot.cleanup()
-
-
 def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     kwargs = _device_kwargs(args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls)
     names = {"mac_address": "address", "device_name": "name"}
     out = {names.get(k, k): v for k, v in kwargs.items()}
-    out["key_store"] = _CliKeyStore(Path(args.key_store))
+    out["key_store"] = JsonFileKeyStore(Path(args.key_store))
     return out
 
 

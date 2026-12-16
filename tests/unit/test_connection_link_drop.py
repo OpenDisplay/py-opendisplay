@@ -94,3 +94,51 @@ async def test_stale_client_cannot_flush_or_retire_new_reader():
     conn._on_disconnect(_dropped_client())
     assert await asyncio.wait_for(read, 1) == b"current"
     dropped.assert_not_called()
+
+
+def test_shutdown_during_stop_notify_still_disconnects_original_link():
+    from opendisplay.sec2.claim import disconnect_link
+
+    client = _dropped_client()
+    client.is_connected = True
+    conn = _with_client(client)
+    replacement = _dropped_client()
+
+    async def stalled(char):
+        await asyncio.Event().wait()
+
+    async def run():
+        client.stop_notify.side_effect = stalled
+        await disconnect_link(conn, 0)
+        client.stop_notify.assert_awaited_once()
+        assert conn._client is None
+        conn._client = replacement
+
+    asyncio.run(run())
+    client.disconnect.assert_awaited_once()
+    replacement.disconnect.assert_not_awaited()
+    assert conn._client is replacement
+
+
+def test_cli_drains_both_teardown_steps(monkeypatch):
+    from opendisplay import cli_common
+    from opendisplay.sec2.claim import disconnect_link
+
+    monkeypatch.setattr(connection_module, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
+    monkeypatch.setattr(cli_common, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
+    client = _dropped_client()
+    client.is_connected = True
+
+    async def stall(char):
+        await asyncio.Event().wait()
+
+    async def disconnect():
+        await asyncio.sleep(0.02)
+        client.is_connected = False
+
+    client.stop_notify.side_effect = stall
+    client.disconnect.side_effect = disconnect
+    cli_common._run(disconnect_link(_with_client(client), 0))
+    client.stop_notify.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+    assert not client.is_connected

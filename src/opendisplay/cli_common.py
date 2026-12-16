@@ -20,7 +20,9 @@ from .exceptions import (
     BLETimeoutError,
     OpenDisplayError,
 )
+from .sec2.claim import drain_disconnects
 from .sec2.keystore import DEFAULT_PATH, JsonFileKeyStore
+from .transport.connection import DROPPED_CLIENT_CLOSE_TIMEOUT
 
 _T = TypeVar("_T")
 
@@ -30,7 +32,15 @@ _stdout = Console()  # structured data (--json output) → stdout
 
 def _run(coro: Coroutine[Any, Any, _T]) -> _T:
     """Run an async coroutine synchronously."""
-    return asyncio.run(coro)
+
+    async def run() -> _T:
+        try:
+            return await coro
+        finally:
+            # Allow both stop_notify and the subsequent platform disconnect to finish.
+            await drain_disconnects(2 * DROPPED_CLIENT_CLOSE_TIMEOUT)
+
+    return asyncio.run(run())
 
 
 def _error(msg: str) -> NoReturn:
