@@ -24,7 +24,7 @@ from .cli_common import (
 from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
-from .sec2.keystore import JsonFileKeyStore, PendingClaim, promotion_check
+from .sec2.keystore import JsonFileKeyStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
 
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
 _EXPORT_PROMPT: Final = (
@@ -54,6 +54,8 @@ class _CliKeyStore(JsonFileKeyStore):
             super().promote_claim(claim)
             return
         check = promotion_check.get()
+        snapshot = PromotionSnapshot()
+        context.run(promotion_snapshot.set, snapshot)
         result: Future[None] = Future()
         promote = super().promote_claim
 
@@ -68,9 +70,12 @@ class _CliKeyStore(JsonFileKeyStore):
         # The file store rechecks retirement after each temporary file sync,
         # before atomic replace. Only the wait for its result ends on Esc.
         Thread(target=worker, daemon=True).start()
-        while not wait([result], timeout=0.05).done:
-            check()
-        result.result()
+        try:
+            while not wait([result], timeout=0.05).done:
+                check()
+            result.result()
+        finally:
+            snapshot.cleanup()
 
 
 def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import subprocess
 import sys
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -73,6 +75,10 @@ def terminal(monkeypatch):
 
 @pytest.fixture
 def peer(monkeypatch):
+    return _claim_peer(monkeypatch)
+
+
+def _claim_peer(monkeypatch):
     config = parse_config_response(
         (Path(__file__).parents[2] / "fixtures/configs/bg22_alpha_drive_packets.bin").read_bytes()
     )
@@ -462,6 +468,7 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, mo
         with pytest.raises(SystemExit):
             _run(tmp_path, *argv)
         assert entered.is_set() and not finished.is_set()
+        assert list(tmp_path.iterdir()) == [tmp_path / "keys.json"]
         assert "Ownership unconfirmed" in capsys.readouterr().err
     finally:
         release.set()
@@ -509,3 +516,49 @@ def test_cli_waits_for_late_receipt(terminal, peer, tmp_path, capsys, argv, monk
     assert peer.handshake_starts >= 1 and "cancel" not in peer.events
     assert JsonFileKeyStore(tmp_path / "keys.json").confirmed(owner_slot(peer.uid)) == peer.k_dev
     assert "Ownership unconfirmed" in capsys.readouterr().err
+
+
+def _exit_stalled(directory, stall, *argv):
+    patch = pytest.MonkeyPatch()
+    device = _claim_peer(patch)
+    keys = iter("1004729\n\x1b")
+    patch.setattr(cli_claim, "_terminal", lambda: nullcontext(lambda flush: "" if flush else next(keys)))
+    sync = os.fsync
+
+    def pause(fd):
+        nonlocal stall
+        sync(fd)
+        if device.handshake_starts and stat.S_ISREG(os.fstat(fd).st_mode):
+            stall -= 1
+            if not stall:
+                device.advance(10)
+                threading.Event().wait()
+
+    patch.setattr(os, "fsync", pause)
+    _run(Path(directory), *argv)
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+@pytest.mark.parametrize("stall", [1, 2])
+def test_process_exit_removes_stalled_snapshot(tmp_path, argv, stall):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\nfrom test_cli_sec2 import _exit_stalled\n"
+            "_exit_stalled(sys.argv[1], int(sys.argv[2]), *sys.argv[3:])",
+            str(tmp_path),
+            str(stall),
+            *argv,
+        ],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 1 and b"Ownership unconfirmed" in result.stderr
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    assert list(tmp_path.iterdir()) == [store.path]
+    uid = ClaimPeer().uid
+    (pending,) = store.pending_claims(uid)
+    assert store.confirmed(owner_slot(uid)) == (pending.key if stall == 2 else None)
