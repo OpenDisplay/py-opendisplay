@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import nullcontext
 from pathlib import Path
@@ -444,16 +445,19 @@ def test_exit_during_slow_commit(terminal, peer, tmp_path, capsys, argv, monkeyp
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, monkeypatch):
+@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace"])
+def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, operation, monkeypatch):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-    promote, sync = JsonFileKeyStore.promote_claim, os.fsync
+    promote = JsonFileKeyStore.promote_claim
+    module = tempfile if operation == "mkstemp" else os
+    original = getattr(module, operation)
 
-    def stalled(fd):
-        sync(fd)
+    def stalled(*args, **kwargs):
         if peer.handshake_starts and not entered.is_set():
             peer.advance(10)
             entered.set()
             assert release.wait(3)
+        return original(*args, **kwargs)
 
     def tracked(store, record):
         try:
@@ -461,7 +465,7 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, mo
         finally:
             finished.set()
 
-    monkeypatch.setattr(os, "fsync", stalled)
+    monkeypatch.setattr(module, operation, stalled)
     monkeypatch.setattr(JsonFileKeyStore, "promote_claim", tracked)
     terminal.extend([b"1", b"004729\n\x1b"])
     try:
@@ -518,36 +522,39 @@ def test_cli_waits_for_late_receipt(terminal, peer, tmp_path, capsys, argv, monk
     assert "Ownership unconfirmed" in capsys.readouterr().err
 
 
-def _exit_stalled(directory, stall, *argv):
+def _exit_stalled(directory, operation, stall, *argv):
     patch = pytest.MonkeyPatch()
     device = _claim_peer(patch)
     keys = iter("1004729\n\x1b")
     patch.setattr(cli_claim, "_terminal", lambda: nullcontext(lambda flush: "" if flush else next(keys)))
-    sync = os.fsync
+    module = tempfile if operation == "mkstemp" else os
+    original = getattr(module, operation)
 
-    def pause(fd):
+    def pause(*args, **kwargs):
         nonlocal stall
-        sync(fd)
-        if device.handshake_starts and stat.S_ISREG(os.fstat(fd).st_mode):
+        if device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode)):
             stall -= 1
             if not stall:
                 device.advance(10)
                 threading.Event().wait()
+        return original(*args, **kwargs)
 
-    patch.setattr(os, "fsync", pause)
+    patch.setattr(module, operation, pause)
     _run(Path(directory), *argv)
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 @pytest.mark.parametrize("stall", [1, 2])
-def test_process_exit_removes_stalled_snapshot(tmp_path, argv, stall):
+@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace"])
+def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation, stall):
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import sys\nfrom test_cli_sec2 import _exit_stalled\n"
-            "_exit_stalled(sys.argv[1], int(sys.argv[2]), *sys.argv[3:])",
+            "_exit_stalled(sys.argv[1], sys.argv[2], int(sys.argv[3]), *sys.argv[4:])",
             str(tmp_path),
+            operation,
             str(stall),
             *argv,
         ],

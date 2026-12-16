@@ -34,6 +34,8 @@ update is lost or recovery is required, request a fresh check explicitly.
 The built-in file store requires Linux, a private account-owned file and a directory
 only its owner can write. The default path is `~/.config/opendisplay/keys.json`.
 Owner keys are plaintext. Protect the file and backups. The code is never stored.
+On exit the CLI removes any unpublished key snapshot. If the local filesystem
+hangs during removal, exit can still block until the filesystem responds.
 Use the host's local BlueZ adapter. Proxy and unknown routes are refused.
 
 SPAKE2 uses CFFI in ABI mode with the public OpenSSL 3 API. Linux needs

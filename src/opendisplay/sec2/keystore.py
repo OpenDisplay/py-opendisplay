@@ -140,7 +140,7 @@ promotion_check: ContextVar[Callable[[], None]] = ContextVar("promotion_check", 
 
 
 class PromotionSnapshot:
-    """Coordinate temporary file ownership with CLI retirement, without locking data sync."""
+    """Share the unpublished path with CLI retirement. Never hold the lock across filesystem I/O."""
 
     def __init__(self) -> None:
         self._lock = Lock()
@@ -148,27 +148,31 @@ class PromotionSnapshot:
 
     def create(self, directory: Path) -> int:
         """Register the private file before any credentials are written."""
+        fd, path = tempfile.mkstemp(dir=directory)
         with self._lock:
-            promotion_check.get()()
-            fd, self._path = tempfile.mkstemp(dir=directory)
-            return fd
+            self._path = path
+        return fd
 
     def publish(self, destination: Path) -> None:
         """Retirement can occur while syncing either temporary file."""
         with self._lock:
-            promotion_check.get()()
-            if self._path is None:
-                raise Sec2StorageError("Claim promotion retired")
-            os.replace(self._path, destination)
+            path = self._path
+        if path is None:
+            raise Sec2StorageError("Claim promotion retired")
+        promotion_check.get()()
+        # Replace and unlink compete for the same name. If retirement wins,
+        # a delayed replace fails without changing the canonical store.
+        os.replace(path, destination)
+        with self._lock:
             self._path = None
 
     def cleanup(self) -> None:
         """On POSIX unlink even while the worker still has the file open."""
         with self._lock:
-            if self._path is not None:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(self._path)
-                self._path = None
+            path, self._path = self._path, None
+        if path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
 
 
 promotion_snapshot: ContextVar[PromotionSnapshot | None] = ContextVar("promotion_snapshot", default=None)
@@ -367,6 +371,8 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = snapshot.create(self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
+                # Retirement may have run before mkstemp returned a path to register.
+                promotion_check.get()()
                 file.write(text)
                 file.flush()
                 os.fsync(file.fileno())
