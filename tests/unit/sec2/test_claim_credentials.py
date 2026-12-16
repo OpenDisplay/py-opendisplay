@@ -323,6 +323,8 @@ async def test_promotion_deadline_preserves_pending_after_worker_returns(store, 
         await flow.start()
         with pytest.raises(claim.OwnershipUnconfirmed):
             await flow.submit("004729")
+        with pytest.raises(claim.OwnershipUnconfirmed):
+            await asyncio.wait_for(flow.wait_for_verification(), 1)
         assert flow.phase is claim.Phase.UNCONFIRMED
     assert peer.handshake_starts == 1 and "cancel" not in peer.events
     assert reopen(store).pending_claims(B.uid)[0].key == peer.k_dev
