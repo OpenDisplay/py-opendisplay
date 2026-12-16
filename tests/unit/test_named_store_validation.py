@@ -37,7 +37,7 @@ from opendisplay.protocol.slots import parse_slot_detail_body
 from opendisplay.protocol.stores import parse_store_info
 
 _RAW = parse_store_info(bytes.fromhex(EXCHANGES["available_info"]["reply"]), 7)
-_IDENT = DeviceIdent(13, FirmwareTarget.ESP32, ())
+_IDENT = DeviceIdent(10, FirmwareTarget.ESP32, ())
 _CONFIG = replace(ALPHA, displays=[replace(ALPHA.displays[0], pixel_width=8, pixel_height=2, transmission_modes=1)])
 _FREE = parse_slot_detail_body(bytes.fromhex("FF 00 02 00 00 00 01 00 00 00 00 00 00 00 00 7F 7F"), 2)
 

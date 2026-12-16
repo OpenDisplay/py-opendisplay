@@ -54,7 +54,7 @@ class CommandCode(IntEnum):
     # still on 0x0052 for timer-wake sleep will now hit POWER_OFF instead.
     POWER_OFF = 0x0052  # Hard rail-cut via D-FF power latch; NACKs on latch-less boards
     DEEP_SLEEP = 0x0053  # Enter deep sleep now, optional [seconds:2 BE] one-shot wake timer
-    STORE = 0x0058  # Qualified image stores (protocol 2.14)
+    STORE = 0x0058  # Qualified image stores (protocol 2.10)
 
     # Sliding-window image transfer (PIPE_WRITE, firmware 2.x+)
     PIPE_WRITE_START = 0x0080  # Start + negotiate a sliding-window transfer

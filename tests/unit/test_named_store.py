@@ -23,7 +23,7 @@ from opendisplay.protocol.responses import parse_read_ident
 from opendisplay.transport import BLEConnection, TcpTransport
 
 _H = bytes.fromhex
-_IDENT = _H("00 46 0D 03 00 01 30 0C 80 00 00")
+_IDENT = _H("00 46 0A 03 00 01 30 0C 80 00 00")
 
 
 def _detail(
@@ -69,6 +69,14 @@ def _device(fake, config) -> OpenDisplayDevice:
 def _frames(config, image):
     mode = next(mode for mode in config.display_modes if mode.name == "colour16")
     return prepare_multipass(image, config, mode, dither_mode=DitherMode.NONE)[0]
+
+
+async def test_clear_config_on_minor_9_skips_named_store_checks(fake_transport, named_config):
+    fake = fake_transport([_H("00 45")])
+    async with _device(fake, named_config) as dev:
+        dev._ident = parse_read_ident(_H("00 46 09 03 00"))
+        await dev.clear_config()
+    assert fake.written == [_H("00 45")]
 
 
 async def test_clear_config_warns_without_probing_media(fake_transport, named_config, caplog):

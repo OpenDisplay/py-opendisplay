@@ -17,7 +17,7 @@
     "adopted_preload_arm_unowned": "00 4A FE"
   },
   "downgrade": {
-    "ident_reply": "00 46 0D 01 00",
+    "ident_reply": "00 46 09 01 00",
     "info_reply": "00 47 01 02 00 10 00 00 00 20 00 00",
     "list_reply": "00 48 02 00 FC 40 30 20 10 01 FF 00 00 00 00",
     "admitted_store_probe_reply": "FF 58"

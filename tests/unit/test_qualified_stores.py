@@ -33,7 +33,7 @@ from opendisplay.transport import BLEConnection, TcpTransport
 
 _H = bytes.fromhex
 _IDENT_REQUEST = _H("00 46")
-_IDENT = _H("00 46 0E 03 00")
+_IDENT = _H("00 46 0A 03 00")
 _LIST = _H("00 58 01 00 20")
 _INVENTORY = _H("00 58 01 00 00 FF 01 07")
 
@@ -154,18 +154,17 @@ async def test_adopt_requires_consent_and_returns_new_binding(fake_transport, mo
     ]
 
 
-@pytest.mark.parametrize(("ident", "bench"), [(_IDENT, False), (_H("00 46 0A 03 00"), True)])
 @pytest.mark.parametrize("consent", [False, True])
 @pytest.mark.parametrize(("scrub", "timeout"), [(False, 839.2), (True, 855.2)])
 async def test_initialize_requires_consent_and_sends_one_request(
-    fake_transport, monkeypatch, consent, scrub, timeout, ident, bench
+    fake_transport, monkeypatch, consent, scrub, timeout
 ) -> None:
     info = _reply("blank_info")
     info = info[:18] + (8 * 1024**2).to_bytes(4, "little") + info[22:]
-    fake = fake_transport([ident, *_sealed(_INVENTORY, info, info, _reply("initialize"))])
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, info, info, _reply("initialize"))])
     async with _device(_ble(monkeypatch, fake)) as dev:
         _owner_session(dev)
-        await dev.stores.discover(bench_minor_10=bench)
+        await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
         assert ref is not None
         prepared = await dev.stores.prepare_initialize(ref, scrub=scrub)

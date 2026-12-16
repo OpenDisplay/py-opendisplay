@@ -35,7 +35,7 @@ from opendisplay.sec2.session import Sec2Session, open_h2d
 from opendisplay.transport import BLEConnection
 
 _H = bytes.fromhex
-_IDENT = _H("00 46 0e 03 00 01 30 0c 80 00 00")
+_IDENT = _H("00 46 0a 03 00 01 30 0c 80 00 00")
 _REF = b"\x02store123"
 _SLOT = b"\x01"
 _FRAME = b"\xa5\x27"
