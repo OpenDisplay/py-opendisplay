@@ -115,7 +115,9 @@ class ClaimFlow:
         if self._transport.is_connected and self._identity == getattr(
             self._transport, "link_identity", self._transport
         ):
-            await self._transport.disconnect()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(self.remaining):
+                    await self._transport.disconnect()
 
     async def _round(self, sub: int, body: bytes, expected: dict[int, int]) -> tuple[int, bytes]:
         await require_capacity(self._transport, claim=True)
@@ -199,8 +201,9 @@ class ClaimFlow:
             if self.phase == Phase.ENDED and self._staged is not None:
                 # The event-loop fence won before FINISH. A concurrent store change
                 # invalidates the revision, so leave the surviving snapshot alone.
-                with contextlib.suppress(Sec2StorageError):
-                    await asyncio.to_thread(self._store.discard_claim, self._staged, accept_loss_of_access=True)
+                with contextlib.suppress(Sec2StorageError, TimeoutError):
+                    async with asyncio.timeout(self.remaining):
+                        await asyncio.to_thread(self._store.discard_claim, self._staged, accept_loss_of_access=True)
             if self.phase == Phase.UNCONFIRMED:
                 raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery") from exc
             raise

@@ -36,6 +36,11 @@ New claims need a clock that includes sleep and the OpenSSL 3 API through CFFI.
 Linux provides CLOCK_BOOTTIME and needs libcrypto.so.3. Python cannot guarantee
 erasure of immutable temporary values.
 
+Custom claim stores must persist the recovery pass, cursor and revision through
+`recovery_step`, `pause_recovery`, `advance_recovery` and `confirm_recovery`.
+A paused-only lookup requires an existing pause on the current record. Advance
+clears that pause, and confirmation retires the pass in the same save as the key.
+
 Custom claim stores must implement `owner_update(name, uid)` by taking a snapshot
 of the relevant owner and candidate records. Its callback receives the selected
 index and a verified key (or `None` for release). Compare and update atomically,
@@ -92,7 +97,9 @@ On a claimed display the file store resumes its saved pass through the active
 owner and newest pending credentials. Only a matching FINISH refusal advances
 the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
 to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
-to skip one ambiguous credential without deleting it. UID is the full 16 hex digits.
+after an ordinary AUTH_FAILED reply that could not be matched to FINISH. This
+requires a qualified link and skips only the paused credential without deleting
+it. UID is the full 16 hex digits.
 In Python, after exhaustion explicitly request
 `store.recovery_step(uid, restart=True)` before reconnecting. To try one
 specific pending record pass `pending_claim=record` to ordinary `connect()`.

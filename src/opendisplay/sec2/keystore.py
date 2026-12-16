@@ -148,6 +148,18 @@ class ClaimStore(KeyStore, Protocol):
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """All pending transactions for this UID, newest first."""
 
+    def recovery_step(self, uid: bytes, *, restart: bool = False, paused_only: bool = False) -> RecoveryStep | None:
+        """Resume a durable pass. A paused-only lookup never creates or restarts it."""
+
+    def pause_recovery(self, step: RecoveryStep) -> None:
+        """Allow one explicit skip after an uncorrelated ordinary FINISH refusal."""
+
+    def advance_recovery(self, step: RecoveryStep) -> None:
+        """Persist one cursor advance after checking the selection and revision."""
+
+    def confirm_recovery(self, step: RecoveryStep) -> None:
+        """Atomically confirm a verified credential and retire its pass."""
+
     def stage_claim(self, claim: PendingClaim) -> PendingClaim | None:
         """Atomically retain and read back the exact credential before commit."""
 
@@ -579,13 +591,17 @@ class JsonFileKeyStore(_DocumentKeyStore):
             uid, _revision(document, slot), bytes.fromhex(key), bytes.fromhex(transaction) if transaction else None
         )
 
-    def recovery_step(self, uid: bytes, *, restart: bool = False) -> RecoveryStep | None:
+    def recovery_step(self, uid: bytes, *, restart: bool = False, paused_only: bool = False) -> RecoveryStep | None:
         """Resume at the saved cursor. Only explicit recovery can restart an exhausted pass."""
         with self._locked(wait=False):
             self._private()
             slot = owner_slot(uid)
             document = self._document()
             passes = document.setdefault("recovery", {})
+            if paused_only:
+                if passes.get(slot, {}).get("paused") is not True:
+                    raise Sec2StorageError("No paused FINISH refusal for this display")
+                return self._step(document, uid)
             if slot in passes:
                 current = self._step(document, uid)
                 if current is not None or not restart:
@@ -602,8 +618,15 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self._save(document)
             return step
 
+    def pause_recovery(self, step: RecoveryStep) -> None:
+        """Keep the cursor on the candidate whose FINISH refusal was ambiguous."""
+        self._move_cursor(step, pause=True)
+
     def advance_recovery(self, step: RecoveryStep) -> None:
         """Advance once on a correlated FINISH refusal or explicit user choice."""
+        self._move_cursor(step, pause=False)
+
+    def _move_cursor(self, step: RecoveryStep, *, pause: bool) -> None:
         with self._locked(wait=False):
             self._private()
             slot = owner_slot(step.uid)
@@ -611,7 +634,12 @@ class JsonFileKeyStore(_DocumentKeyStore):
             if self._step(document, step.uid) != step:
                 raise Sec2StorageError("Stale recovery step")
             promotion_check.get()()
-            document["recovery"][slot]["cursor"] += 1
+            frozen = document["recovery"][slot]
+            if pause:
+                frozen["paused"] = True
+            else:
+                frozen.pop("paused", None)
+                frozen["cursor"] += 1
             document["revisions"][slot] += 1
             self._save(document)
 
@@ -671,6 +699,8 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 if frozen and row["transaction"] in frozen["ids"]:
                     position = frozen["ids"].index(row["transaction"])
                     frozen["ids"].pop(position)
+                    if position == frozen["cursor"]:
+                        frozen.pop("paused", None)
                     if position < frozen["cursor"]:
                         frozen["cursor"] -= 1
                 document.setdefault("revisions", {})[slot] = _revision(document, slot) + 1

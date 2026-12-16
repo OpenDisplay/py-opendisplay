@@ -345,11 +345,12 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         exc_tb: object,
     ) -> None:
         """Disconnect from device."""
-        if self._connection is not None:
-            await self._conn.disconnect()
-        # Forget the session so a reused device object re-authenticates cleanly.
-        if self._attached_channel is not None:
-            self._attached_channel.reset()
+        try:
+            if self._connection is not None:
+                await self._conn.disconnect()
+        finally:
+            if self._attached_channel is not None:
+                self._attached_channel.reset()
 
     @property
     def _conn(self) -> Transport:

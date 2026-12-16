@@ -27,6 +27,7 @@ from .errors import (
     Sec2MutualAuthError,
     Sec2RecordError,
     Sec2SessionLostError,
+    Sec2UncorrelatedRefusal,
     SecErr,
     typed_device_error,
 )
@@ -184,6 +185,9 @@ async def _round(
     if check:
         check()
     error = wire.parse_sec_error(response)
+    if error and error[0] == wire.CMD_SEC_AUTH and error[2] == SecErr.AUTH_FAILED:
+        if not installing and sub == wire.AuthSub.FINISH and error[1] != sub:
+            raise Sec2UncorrelatedRefusal("Uncorrelated FINISH refusal. Recovery paused")
     if error and error[:2] == (wire.CMD_SEC_AUTH, sub):
         if error[2] == SecErr.AUTH_FAILED and sub != wire.AuthSub.FINISH:
             raise Sec2FragmentError("Unexpected authentication refusal")

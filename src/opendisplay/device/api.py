@@ -674,7 +674,7 @@ class Device:
                 try:
                     await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
                 except BaseException:
-                    await self.legacy.__aexit__(None, None, None)
+                    await self._disconnect()
                     raise
             return self
         await self.legacy.__aenter__()
@@ -696,11 +696,20 @@ class Device:
             raise
         return self
 
+    async def _disconnect(self) -> None:
+        remaining = self.security.claim_remaining()
+        if remaining is None:
+            await self.legacy.__aexit__(None, None, None)
+            return
+        with suppress(TimeoutError):
+            async with asyncio.timeout(remaining):
+                await self.legacy.__aexit__(None, None, None)
+
     async def __aexit__(self, *exc: object) -> None:
         try:
             await self.security.close_claim()
         finally:
-            await self.legacy.__aexit__(None, None, None)
+            await self._disconnect()
 
 
 def connect(  # pylint: disable=too-many-arguments

@@ -260,6 +260,8 @@ async def test_recovery_pauses_on_ambiguity(peer, store, monkeypatch, failure):
     if failure == "exhausted":
         assert store.recovery_step(peer.uid) is None
         assert store.recovery_step(peer.uid, restart=True)
+    elif failure == "uncorrelated":
+        assert store.recovery_step(peer.uid, paused_only=True).transaction == step.transaction
     else:
         assert store.recovery_step(peer.uid) == step
     assert peer.handshake_starts == 1 and len(store.pending_claims(peer.uid)) == 1
@@ -267,17 +269,24 @@ async def test_recovery_pauses_on_ambiguity(peer, store, monkeypatch, failure):
         assert not any(frame[:3] == b"\0V\2" for frame in peer.written)
 
 
-async def test_recovery_resumes_oldest_after_limit(peer, store):
-    from opendisplay.sec2.keystore import PendingClaim
+@pytest.mark.parametrize("custom", [True, False])
+async def test_recovery_resumes_oldest_after_limit(peer, store, custom):
+    from unittest.mock import Mock
+
+    from opendisplay.sec2.keystore import ClaimStore, PendingClaim
+
+    def adapter():
+        reopened = JsonFileKeyStore(store.path)
+        return Mock(spec=ClaimStore, wraps=reopened) if custom else reopened
 
     peer.k_dev = bytes(16)
     for i in range(4):
         store.stage_claim(PendingClaim(peer.uid, bytes([i + 1]) * 28, bytes([i]) * 16))
     with pytest.raises(claim.OwnershipUnconfirmed):
-        async with opendisplay.connect(transport=peer, key_store=store):
+        async with opendisplay.connect(transport=peer, key_store=adapter()):
             pytest.fail("passed ordinary limit")
     assert peer.handshake_starts == 3
-    async with opendisplay.connect(transport=peer, key_store=JsonFileKeyStore(store.path)) as dev:
+    async with opendisplay.connect(transport=peer, key_store=adapter()) as dev:
         assert dev.security.sec2_session_open
     assert peer.handshake_starts == 4
     assert len(store.pending_claims(peer.uid)) == 3
@@ -424,3 +433,24 @@ async def test_routing_follows_selected_uid(peer, store, custom, known):
         else:
             assert dev.security.sec2_session_open and peer.written[0] == b"\0T"
             assert not peer.events and not store.pending_claims(uid)
+
+
+@pytest.mark.parametrize("action", ["next", "restart"])
+async def test_custom_store_recovery_action(peer, store, action):
+    from unittest.mock import Mock
+
+    from opendisplay.sec2.keystore import ClaimStore, PendingClaim
+
+    peer.k_dev = b"k" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
+    if action == "next":
+        store.stage_claim(PendingClaim(peer.uid, b"b" * 28, b"w" * 16))
+        store.pause_recovery(store.recovery_step(peer.uid))
+    else:
+        store.advance_recovery(store.recovery_step(peer.uid))
+    custom = Mock(spec=ClaimStore, wraps=JsonFileKeyStore(store.path))
+    connection = opendisplay.connect(transport=peer, key_store=custom)
+    connection.select_claim(peer.now, peer.uid, recovery=action)
+    async with connection as dev:
+        assert dev.security.sec2_session_open
+    assert peer.handshake_starts == 1 and store.confirmed(owner_slot(peer.uid)) == peer.k_dev

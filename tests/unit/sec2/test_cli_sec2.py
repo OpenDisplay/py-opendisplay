@@ -295,6 +295,7 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, op
         if peer.handshake_starts and not entered.is_set():
             peer.advance(10)
             entered.set()
+            os.write(terminal.master, b"\x1b")
             assert release.wait(3)
         return original(*args, **kwargs)
 
@@ -306,7 +307,7 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, op
 
     monkeypatch.setattr(module, operation, stalled)
     monkeypatch.setattr(JsonFileKeyStore, "promote_claim", tracked)
-    terminal.extend([b"004729\n\x1b"])
+    terminal.append(b"004729\n")
     try:
         with pytest.raises(SystemExit):
             _run(tmp_path, *argv)
@@ -326,8 +327,20 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, op
 def _exit_stalled(directory, operation, *argv):
     patch = pytest.MonkeyPatch()
     device = _claim_peer(patch)
-    keys = iter("004729\n\x1b")
-    patch.setattr(cli_claim, "_terminal", lambda: nullcontext(lambda flush: "" if flush else next(keys)))
+    keys = iter("004729\n")
+    entered = threading.Event()
+    ready = False
+
+    def read(flush):
+        nonlocal ready
+        if flush:
+            ready = True
+            return ""
+        if entered.is_set():
+            raise cli_claim.OpenDisplayError("Claim cancelled")
+        return next(keys, "") if ready else ""
+
+    patch.setattr(cli_claim, "_terminal", lambda: nullcontext(read))
     module = tempfile if operation == "mkstemp" else os
     original = getattr(module, operation)
 
@@ -351,6 +364,7 @@ def _exit_stalled(directory, operation, *argv):
             stall = device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode))
         if stall:
             device.advance(10)
+            entered.set()
             threading.Event().wait()
         return original(*args, **kwargs)
 
@@ -449,9 +463,18 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
         assert peer.handshake_starts == 0
     else:
         store.stage_claim(PendingClaim(peer.uid, b"b" * 28, b"y" * 16))
-        store.recovery_step(peer.uid)
+        original = peer.read_response
+
+        async def ambiguous(timeout):
+            data = await original(timeout)
+            return b"\xffV\0\7" if data == b"\xffV\2\7" else data
+
+        peer.read_response = ambiguous
+        with pytest.raises(SystemExit):
+            _run(tmp_path, "claim")
+        peer.read_response = original
     _run(tmp_path, "claim", action, peer.uid.hex())
-    assert peer.handshake_starts == 1 and "start" not in peer.events
+    assert peer.handshake_starts == (2 if action == "--try-next" else 1) and "start" not in peer.events
     assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
 
 
@@ -479,3 +502,69 @@ async def test_overflow_survives_backspace():
     keys = iter("004 729xx\x7f\n")
     flow = SimpleNamespace(remaining=60, attempts=0, check_active=lambda: None)
     assert not await cli_claim._input(lambda flush: "" if flush else next(keys), flow)
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+@pytest.mark.parametrize("phase", ["preparing", "input", "finish"])
+def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, capsys, argv, phase):
+    import time
+
+    read = peer.read_response
+    disconnect = peer.disconnect
+    deadline = None
+    stalls = []
+
+    async def hang():
+        if deadline is None:
+            await disconnect()
+            return
+        stalls.append(True)
+        await asyncio.sleep(2)
+
+    async def delayed(timeout):
+        nonlocal deadline
+        header = peer.written[-1][:3]
+        if (phase == "preparing" and header == b"\0Z\x10") or (phase == "finish" and header == b"\0V\2"):
+            deadline = time.monotonic() + 0.25
+            os.write(terminal.master, b"\x1b")
+            await asyncio.sleep(2)
+        return await read(timeout)
+
+    def cancel(master):
+        nonlocal deadline
+        deadline = time.monotonic() + 0.25
+        os.write(master, b"\x1b")
+
+    monkeypatch.setattr(peer, "read_response", delayed)
+    monkeypatch.setattr(peer, "disconnect", hang)
+    monkeypatch.setattr(
+        claim, "claim_time", lambda: peer.now if deadline is None else peer.now + 180 + time.monotonic() - deadline
+    )
+    if phase == "finish":
+        terminal.append(b"004729\n")
+    elif phase == "input":
+        terminal.append(cancel)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    assert stalls and time.monotonic() < deadline + 0.5
+    assert ("Ownership unconfirmed" in capsys.readouterr().err) == (phase == "finish")
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    assert bool(store.pending_claims(peer.uid)) == (phase == "finish")
+
+
+@pytest.mark.parametrize("state", ["new", "untried", "unqualified"])
+def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
+    from opendisplay.sec2.keystore import PendingClaim
+
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    peer.k_dev = b"x" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
+    if state != "new":
+        step = store.recovery_step(peer.uid)
+        if state == "unqualified":
+            store.pause_recovery(step)
+            peer.limits = None
+    before = store.path.read_bytes()
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim", "--try-next", peer.uid.hex())
+    assert store.path.read_bytes() == before and peer.handshake_starts == 0

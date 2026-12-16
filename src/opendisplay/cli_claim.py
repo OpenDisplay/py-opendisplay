@@ -13,7 +13,7 @@ from typing import Any
 
 from .cli_common import _console
 from .exceptions import OpenDisplayError
-from .sec2.claim import ClaimFlow, InvalidClaimCode
+from .sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, Phase
 
 
 @contextmanager
@@ -96,8 +96,13 @@ async def _wait[T](operation: Coroutine[Any, Any, T], read: Callable[[bool], str
         print(file=sys.stderr)
         if not task.done():
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            if not task.cancelled():
+            await asyncio.wait((task,), timeout=flow.remaining)
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+                if flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
+                    raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
+            elif not task.cancelled():
                 task.result()
 
 
