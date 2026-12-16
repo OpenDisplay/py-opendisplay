@@ -12,7 +12,16 @@ from contextlib import contextmanager
 
 from .cli_common import _console
 from .exceptions import OpenDisplayError, OpenDisplayTimeoutError
-from .sec2.claim import Availability, ClaimEnded, ClaimFlow, Eligibility, InvalidClaimCode, Phase, claim_time
+from .sec2.claim import (
+    Availability,
+    ClaimEnded,
+    ClaimFlow,
+    Eligibility,
+    InvalidClaimCode,
+    OwnershipUnconfirmed,
+    Phase,
+    claim_time,
+)
 
 _STATUS = {
     Eligibility.LOCKED: "Locked. Factory reset required",
@@ -114,9 +123,13 @@ async def _available(flow: ClaimFlow, status: Availability) -> None:
 
 
 async def _progress(flow: ClaimFlow) -> None:
+    recovery = False
     previous = Phase.READY
     while True:
         phase = flow.phase
+        if flow.recovery_wait and not recovery:
+            _console.print("Still waiting for ownership confirmation...")
+        recovery = flow.recovery_wait
         if phase != previous:
             if phase == Phase.COMMITTING:
                 _console.print("Waiting for ownership to be saved...")
@@ -133,6 +146,18 @@ async def _enter(flow: ClaimFlow, read: Callable[[bool], str]) -> None:
         try:
             if await flow.submit(code):
                 return
+        except OwnershipUnconfirmed as exc:
+            if not flow.reconciling:
+                raise
+            _console.print("Ownership unconfirmed. Checking in the background. Press Esc to exit and keep the key.")
+            while flow.reconciling:
+                try:
+                    read(False)
+                except OpenDisplayError:
+                    raise exc from None
+                await asyncio.sleep(0.05)
+            await flow.wait_for_verification()
+            return
         except InvalidClaimCode as exc:
             _console.print(str(exc))
             continue

@@ -435,6 +435,8 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
         try:
             with pytest.raises(claim.OwnershipUnconfirmed):
                 await asyncio.wait_for(flow.submit("004729"), 1)
+            with pytest.raises(claim.OwnershipUnconfirmed):
+                await asyncio.wait_for(flow.wait_for_verification(), 1)
             assert flow.phase is claim.Phase.UNCONFIRMED and entered.is_set()
         finally:
             release.set()

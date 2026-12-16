@@ -413,3 +413,24 @@ def test_no_private_terminal_never_draws(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     assert device.events == ["discover"]
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_exit_during_slow_commit(terminal, peer, tmp_path, capsys, argv, monkeypatch):
+    write = peer.write_command
+
+    async def slow(data, **kwargs):
+        if data[:4] == b"\0Y\6\0":
+            peer.advance(10)
+            await asyncio.Event().wait()
+        await write(data, **kwargs)
+
+    monkeypatch.setattr(peer, "write_command", slow)
+    terminal.extend([b"1", b"004729\n\x1b"])
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    out = capsys.readouterr().err
+    assert "Ownership unconfirmed" in out and "Press Esc" in out
+    assert "Claim cancelled" not in out and "Display claimed" not in out
+    assert "cancel" not in peer.events and peer.events.count("start") == 1
+    assert len(JsonFileKeyStore(tmp_path / "keys.json").pending_claims(peer.uid)) == 1
