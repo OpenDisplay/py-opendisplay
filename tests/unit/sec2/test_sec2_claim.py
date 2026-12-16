@@ -1,101 +1,26 @@
-"""OpenDisplay 3.0 §15 conformance, pinned at protocol f3072d076f63447d19745107dc6a6cb4b9e912f9."""
+"""Whole-value claims against canonical protocol 6fbe162 and a synthetic device."""
 
-from __future__ import annotations
-
-import asyncio
 import json
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from refdevice import ClaimPeer
 
 import opendisplay
-from opendisplay.exceptions import OpenDisplayTimeoutError
-from opendisplay.sec2 import claim, errors, kdf, primitives, wire
+from opendisplay.sec2 import claim, kdf, primitives, wire
+from opendisplay.sec2.errors import Sec2Error
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
-from opendisplay.sec2.wire import ClaimKind as K
-from opendisplay.transport.connection import _ClaimFrame
+from opendisplay.sec2.session import authenticate
 
 V = json.loads((Path(__file__).parents[2] / "fixtures/ble_claim_vectors.json").read_text())
 h = bytes.fromhex
-
-
-def test_rfc9382():
-    row = {name: h(data) for name, data in V["rfc9382"].items()}
-    assert primitives.claim_share(row["x"], row["w"]) == row["pA"]
-    joint = primitives.claim_joint(row["x"], row["w"], row["pA"], row["pB"])
-    assert joint == row["K"]
-    transcript = kdf.fields(b"server", b"client", row["pA"], row["pB"], joint, row["w"])
-    assert transcript == row["TT"]
-    proof = kdf.confirmations(transcript, b"")
-    assert (proof.ke, proof.host, proof.display) == (row["Ke"], row["cA"], row["cB"])
-
-
-@pytest.mark.parametrize("row", V["success"])
-def test_profile(row):
-    i = row["input"]
-    expected = {name: h(data) for name, data in row["expected"].items()}
-    challenge = kdf.Challenge(
-        h(i["uid"]),
-        i["T"].to_bytes(4, "little"),
-        h(i["H"]),
-        h(i["D"]),
-        i["draw_ms"].to_bytes(2, "little"),
-        i["remaining_ms"].to_bytes(4, "little"),
-    )
-    assert challenge.transaction == expected["transaction"]
-    password = challenge.password(i["digits"].encode())
-    assert password == expected["w"]
-    private = h(i["x"])
-    host = primitives.claim_share(private, password)
-    assert host == expected["pA"]
-    joint = primitives.claim_joint(private, password, host, expected["pB"])
-    assert joint == expected["K"]
-    sub, attempt = i["S"].to_bytes(2, "little"), bytes([i["a"]])
-    proof = challenge.proof(sub, attempt, host, expected["pB"], joint, password)
-    assert (proof.aad, proof.host, proof.display) == (expected["AAD"], expected["cA"], expected["cB"])
-    result = proof.verify(expected["cB"], challenge.serial, sub, attempt)
-    assert (result.owner, result.commit, result.receipt) == (
-        expected["owner"],
-        attempt + b"\x01" + expected["U"],
-        attempt + b"\x01" + expected["V"],
-    )
-    with pytest.raises(errors.Sec2MutualAuthError):
-        proof.verify(bytes(32), challenge.serial, sub, attempt)
-
-
-@pytest.mark.parametrize("case", V["invalid_shares"], ids=lambda case: case["name"])
-def test_invalid_point(case):
-    row = V["success"][0]["expected"]
-    from opendisplay.sec2._p256 import Curve, M
-
-    peer = h(case["bytes"])
-    with pytest.raises(errors.Sec2BadPointError):
-        # P2 negatives are Share A inputs to B. The reflected share is B's own
-        # and the identity input is wM, whereas a host subtracts wN.
-        if case["reject"] == "identity":
-            with Curve() as curve:
-                curve.spake(h(row["y"]), h(row["w"]), M, peer)
-        else:
-            primitives.claim_joint(h(row["y"]), h(row["w"]), h(row["pB"]), peer)
-
-
-@pytest.mark.parametrize("row", V["wire"].values(), ids=V["wire"])
-def test_frames(row):
-    frames = list(map(h, row["frames"]))
-    kind = K(frames[0][2])
-    assert wire.claim_frames(kind, row["T"], row["S"], h(row["payload"])) == frames
-    message = wire.ClaimAssembly()
-    for frame in frames:
-        result = message.feed(kind, frame[3], frame[10:], 0)
-    assert result == h(row["payload"])
 
 
 @pytest.fixture
 def peer(monkeypatch):
     device = ClaimPeer()
     monkeypatch.setattr(claim, "claim_time", lambda: device.now)
+    monkeypatch.setattr(opendisplay.device.api, "claim_time", lambda: device.now)
     return device
 
 
@@ -104,544 +29,339 @@ def store(tmp_path):
     return JsonFileKeyStore(tmp_path / "keys.json")
 
 
-async def test_entry_poll_rejects_unexpected_control_after_duplicate_ready(peer, store):
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        with pytest.raises(errors.Sec2Error, match="Claim input is closed"):
-            await flow.poll_entry()
-        await flow.start()
-        peer.reply(K.READY, peer.challenge.display_nonce + peer.challenge.remaining)
-        await flow.poll_entry()
-        assert flow.phase == claim.Phase.READY
-        peer.reply(K.AUTH, b"\x03")
-        with pytest.raises(errors.Sec2FragmentError, match="Unexpected message"):
-            await flow.poll_entry()
-        assert peer.events[-1] == "cancel" and not peer.attempts
+@pytest.mark.parametrize("i", [1, 2, 3])
+@pytest.mark.parametrize("correct", [True, False])
+async def test_vector(i, correct):
+    row = V["expected"]["success" if correct else "wrong"][i - 1]
+    inputs = V["input"]
+    ready = h(V["expected"]["ready"])[4:]
+    challenge = kdf.Challenge(ready[:8], h(inputs["H"]), ready[8:24], ready[24:28])
+    assert challenge.transaction == h(V["expected"]["transaction"])
+    password = challenge.password(inputs["digits" if correct else "wrong_digits"].encode())
+    private = h(row["x"])
+    a = primitives.claim_share(private, password)
+    b = h(row["B"])
+    joint = primitives.claim_joint(private, password, a, b)
+    proof = challenge.proof(bytes([i]), a, b, joint, password)
+    assert wire.value(0x5A, 0x10 + i, a + proof.host) == h(row["submit"])
+    if not correct:
+        return
+    owner = proof.verify(h(row["proof"])[4:])
+    assert owner == h(row["owner"])
+    for purpose in ("ordinary", "install"):
+        auth = row[purpose]
+
+        class Replay(ClaimPeer):
+            async def write_command(self, data, response=True, drain_stale=True):
+                name = "hello" if data[2] == 1 else "finish"
+                assert response and data == h(auth[name])
+                self._queue.append(h(auth[name + "_reply"]))
+
+        device = Replay()
+        await device.connect()
+        session = await authenticate(
+            device,
+            owner,
+            challenge.uid,
+            install=(lambda: None) if purpose == "install" else None,
+            _key_pair=primitives.key_pair_from_scalar(h(auth["dc"])),
+            _nc=h(auth["Nc"]),
+        )
+        assert (session.k_h2d, session.k_d2h, session.sid) == tuple(h(auth[key]) for key in ("h2d", "d2h", "sid"))
 
 
-async def test_two_late_corrections_same_code(peer, store):
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        assert peer.events == ["discover"]
-        assert await flow.start() is None
-        assert flow.remaining == 118
-        for invalid in ("12345", "1234567", " 123456", "123  456", "１２３４５６", "123\t456"):
-            with pytest.raises(ValueError):
-                await flow.submit(invalid)
-        assert flow.attempts == 0
-        peer.mismatch_delay = 8.75
-        for _ in range(2):
-            peer.advance(flow.remaining - 0.001)
-            assert not await flow.submit("123456")
-            assert flow.remaining == pytest.approx(30)
-            assert peer.shown_code == "004729"
-        peer.advance(flow.remaining - 0.001)
-        assert await flow.submit("004 729")
-        assert flow.phase == claim.Phase.VERIFIED and dev.security.sec2_session_open
-        assert peer.events.count("draw") == peer.events.count("start") == peer.events.count("commit") == 1
-        assert len({frame[10:] for frame in peer.written if frame[:4] == b"\x00Y\x03\0"}) == 3
-        assert store.keys_to_try(owner_slot(peer.uid)) == [peer.k_dev]
-        assert not store.pending_claims(peer.uid)
-        assert all(frame[:2] != b"\0U" for frame in peer.written)
-
-
-async def test_third_mismatch_terminal(peer, store):
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        for _ in range(2):
-            assert not await flow.submit("111111")
-        with pytest.raises(claim.ClaimEnded) as end:
-            await flow.submit("111111")
-        assert end.value.cause == 5
-        with pytest.raises(errors.Sec2Error):
-            await flow.submit("004729")
-        assert peer.attempts == 3 and peer.events.count("cancel") == 1
-
-
-@pytest.mark.parametrize("receipt", ["lost", "partial", "gap", "duplicate", "corrupt"])
-async def test_reserved_auth(peer, store, receipt):
-    peer.receipt = receipt
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        assert await flow.submit("004729")
-        assert peer.handshake_starts == 1 and peer.events.count("commit") == 1
-        assert peer.events.count("readiness") == int(receipt != "duplicate")
-
-
-async def test_recovery_update(peer, store):
-    peer.reason, peer.auth = 2, 4
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        assert not flow.availability.recovery_required
-        peer.reply(K.RECOVERY, b"\2\0\0\4")
-        assert (await flow.refresh()).recovery_required
-        assert (await flow.refresh()).recovery_required
-        assert peer.events == ["discover"]
-
-
-async def test_refusal_does_not_replay_start(peer, store):
-    peer.refuse = 4
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        assert (await flow.start()).reason == claim.Eligibility.BUSY
-        assert (await flow.discover()).reason == claim.Eligibility.ELIGIBLE
-        assert peer.events == ["discover", "start", "discover"]
-
-
-async def test_deadlines(peer, store):
-    peer.draw_ms = 1000
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+@pytest.mark.parametrize("ordinal", [1, 2, 3, 4])
+async def test_round_count(peer, store, ordinal):
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
         flow = await dev.security.claim(selected_at=peer.now)
-        peer.advance(6)
-        with pytest.raises(OpenDisplayTimeoutError):
+        await flow.start()
+        with pytest.raises(claim.InvalidClaimCode):
+            await flow.submit("００４７２９")
+        for _ in range(min(ordinal - 1, 2)):
+            assert not await flow.submit("000000")
+        if ordinal == 4:
+            with pytest.raises(Sec2Error, match="No attempts"):
+                await flow.submit("000000")
+            assert not peer.claimed and len(peer.written) == 4
+        else:
+            assert await flow.submit("004 729")
+            assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
+            assert [len(x) for x in peer.written] == [16] + [101] * ordinal + [86, 20]
+        assert all(x[3] == 0x80 for x in peer.written)
+
+
+@pytest.mark.parametrize("install", [False, True])
+@pytest.mark.parametrize("index", [0, 1, 2, None])
+async def test_capacity(peer, store, install, index):
+    limits = [101, 97, 104] if install else [86, 85, 89]
+    if index is not None:
+        limits[index] -= 1
+    peer.limits = limits
+    await peer.connect()
+    if not install:
+        peer.k_dev = bytes(16)
+
+    async def exchange():
+        if install:
+            async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+                flow = await dev.security.claim(selected_at=peer.now)
+                await flow.start()
+                assert await flow.submit("004729")
+        else:
+            await authenticate(peer, peer.k_dev, peer.uid)
+
+    if index is None:
+        await exchange()
+    else:
+        with pytest.raises(Sec2Error, match="capacity"):
+            await exchange()
+        assert not peer.written
+
+
+@pytest.mark.parametrize("sample", [0, 1, 180000, 180001])
+async def test_ready_sample(peer, store, sample):
+    peer.remaining_ms = sample
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        if sample in (0, 180001):
+            with pytest.raises(Sec2Error):
+                await flow.start()
+        else:
             await flow.start()
-        assert peer.events[-1] == "cancel"
-        flow = await dev.security.claim()
-        await flow.start()
-        peer.advance(flow.remaining)
-        with pytest.raises(OpenDisplayTimeoutError):
-            await flow.submit("004729")
-        assert peer.attempts == 0
+            assert flow.remaining == 180
 
 
-async def test_replaced_link(peer, store):
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        peer.link_identity = object()
-        with pytest.raises(opendisplay.OpenDisplayError):
-            await flow.submit("004729")
-        assert "share_a" not in peer.events and "cancel" not in peer.events
+@pytest.mark.parametrize("row", V["status"])
+def test_status(row):
+    assert wire.parse_sec_status(h(row["status"])).eligibility == row["reason"]
 
 
-async def test_unavailable_native_backend(peer, store, monkeypatch):
-    from opendisplay.sec2 import _p256
+@pytest.mark.parametrize("elapsed", [179.999, 180, 180.001])
+async def test_deadline_includes_connection_and_corrections(peer, store, elapsed, monkeypatch):
+    from opendisplay.exceptions import OpenDisplayTimeoutError
 
-    monkeypatch.setattr(_p256, "backend", Mock(side_effect=errors.Sec2Error("missing provider")))
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        with pytest.raises(errors.Sec2Error, match="missing provider"):
-            await flow.start()
-        assert peer.events == ["discover"]
-
-
-async def test_proxy_rejected(peer, store):
-    peer.direct_ble = False
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        with pytest.raises(errors.Sec2Error, match="direct"):
-            await dev.security.claim()
-        assert not peer.events
-
-
-async def test_double_submit(peer, store):
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        results = await asyncio.gather(flow.submit("004729"), flow.submit("004729"), return_exceptions=True)
-        assert results[0] is True and isinstance(results[1], errors.Sec2Error)
-        assert peer.attempts == 1
-
-
-def test_context_mutations():
-    import hashlib
-
-    row = V["success"][0]["expected"]
-    transcript = h(row["TT"])
-    offset = 0
-    for _ in V["altered_context"]:
-        context = bytearray(h(row["C"]))
-        length = int.from_bytes(context[offset : offset + 8], "little")
-        context[offset + 8] ^= 1
-        offset += 8 + length
-        changed = kdf.confirmations(transcript, hashlib.sha256(context).digest())
-        assert changed.host != h(row["cA"])
-        assert changed.display != h(row["cB"])
-    assert offset == len(context)
-
-
-@pytest.mark.parametrize("case", V["replay"], ids=lambda row: row["name"])
-def test_fragment_sequences(case):
-    message = wire.ClaimAssembly()
-    serial = V["success"][0]["input"]["T"]
-    submission = V["success"][0]["input"]["S"]
-    outcome = "partial"
-    progress = 0
-    for raw in case["frames"]:
-        frame = h(raw)
-        _, kind, fragment, t, s = wire.CLAIM_HEADER.unpack_from(frame)
-        if t != serial or s != submission:
-            continue
-        deadline = message.deadline
-        try:
-            payload = message.feed(K(kind), fragment, frame[10:], progress / 10)
-        except errors.Sec2FragmentError:
-            outcome = "End 03"
-            break
-        if message.deadline != deadline:
-            progress += 1
-        if payload is not None:
-            outcome = "complete"
-    assert [outcome, progress] == case["expect"]
-
-
-@pytest.mark.parametrize("kind", [K.SHARE_B, K.CONFIRM_B, K.MISMATCH])
-async def test_bad_attempt_never_stages(peer, store, kind, monkeypatch):
-    original = peer.reply
-
-    def corrupt(response, body):
-        if response == kind:
-            body = b"\x02" + body[1:]
-        original(response, body)
-
-    monkeypatch.setattr(peer, "reply", corrupt)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        with pytest.raises(errors.Sec2FragmentError):
-            await flow.submit("111111" if kind == K.MISMATCH else "004729")
-    assert not store.pending_claims(peer.uid) and peer.events[-1] == "cancel"
-
-
-@pytest.mark.parametrize("auth", [1, 4])
-async def test_no_positive_readiness_never_promotes(peer, store, auth):
-    peer.receipt = "lost"
-    peer.readiness = auth
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        with pytest.raises(claim.OwnershipUnconfirmed):
-            await flow.submit("004729")
-    assert peer.now == (30 if auth == 1 else 1)
-    assert not peer.handshake_starts and not store.confirmed(owner_slot(peer.uid))
-    assert len(store.pending_claims(peer.uid)) == 1
-
-
-def test_system_provider_selection(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from opendisplay.sec2 import _p256
-
-    platform = SimpleNamespace(
-        platform="win32", base_prefix=str(tmp_path), implementation=SimpleNamespace(name="cpython")
-    )
-    monkeypatch.setattr(_p256, "sys", platform)
-    loader = Mock()
-    loader.return_value.OPENSSL_version_major.return_value = 3
-    monkeypatch.setattr(_p256._ffi, "dlopen", loader)
-    with pytest.raises(errors.Sec2Error):
-        _p256.backend.__wrapped__()
-    loader.assert_not_called()
-    dll = tmp_path / "DLLs" / "libcrypto-3.dll"
-    dll.parent.mkdir()
-    dll.touch()
-    assert _p256.backend.__wrapped__() is loader.return_value
-    loader.assert_called_once_with(str(dll))
-    platform.platform = "darwin"
-    with pytest.raises(errors.Sec2Error):
-        _p256.backend.__wrapped__()
-
-
-async def test_cancel_at_context_exit(peer, store):
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        with pytest.raises(errors.Sec2Error):
-            await flow.discover()
-        with pytest.raises(errors.Sec2Error):
-            await dev.security.claim()
-    await flow.abort()
-    assert peer.events == ["discover", "start", "draw", "ready", "cancel"]
-
-
-async def test_interleaved_pending_and_late_replies(peer, store, monkeypatch):
-    original = peer.reply
-
-    def reordered(kind, body):
-        if kind == K.RECEIPT:
-            original(K.AUTH, b"\3")
-        original(kind, body)
-
-    monkeypatch.setattr(peer, "reply", reordered)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+    selected = peer.now
+    peer.advance(3)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=selected) as dev:
+        with pytest.raises(Sec2Error):
+            await dev.security.claim(selected_at=peer.now)
+        flow = await dev.security.claim(selected_at=selected)
         await flow.start()
         assert not await flow.submit("123456")
-        peer._queue.extend(wire.claim_frames(K.MISMATCH, 2, 1, b"\1\2"))
-        peer._queue.extend(wire.claim_frames(K.END, 1, 0, b"\3\0\0"))
-        assert await flow.submit("004729")
-    assert peer.handshake_starts == 1 and "readiness" not in peer.events
+        if elapsed < 180:
+            read = peer.read_response
+
+            async def finish(timeout):
+                frame = await read(timeout)
+                if frame[:3] == bytes([0, 0x56, 2]):
+                    peer.now = selected + elapsed
+                return frame
+
+            monkeypatch.setattr(peer, "read_response", finish)
+            assert await flow.submit("004729")
+        else:
+            peer.now = selected + elapsed
+            with pytest.raises(OpenDisplayTimeoutError):
+                await flow.submit("004729")
+            assert len(peer.written) == 2 and not peer.is_connected
 
 
-async def test_changed_discovery_identity_stops_before_start(peer, store, monkeypatch):
-    original = peer.reply
+@pytest.mark.parametrize("kind", ["uid", "share", "ordinal", "retry", "proof", "install", "legacy", "finish", "late"])
+async def test_malformed_or_late_notifications(peer, store, monkeypatch, kind):
+    read = peer.read_response
 
-    def changed(kind, body):
-        if kind == K.STATUS:
-            body = body[:9] + bytes([body[9] ^ 1]) + body[10:]
-        original(kind, body)
+    async def corrupt(timeout):
+        data = bytearray(await read(timeout))
+        if data[:3] == b"\0Z\x90":
+            if kind == "uid":
+                data[4] ^= 1
+            if kind == "share":
+                data[32] = 0
+        if data[:3] == b"\0Z\xa1":
+            if kind == "ordinal":
+                data[2] += 1
+            if kind == "proof":
+                data[4] ^= 1
+        if data[:3] == b"\0Z\xb1" and kind == "retry":
+            data[7] = 0
+        if data[:3] == b"\0V\1":
+            if kind == "install":
+                data[4] &= ~wire.DFLAG_INSTALL
+            if kind == "legacy":
+                data[4] |= wire.DFLAG_KEY_LEGACY
+        if data[:3] == b"\0V\2":
+            if kind == "finish":
+                data[4] ^= 1
+            if kind == "late":
+                peer.advance(180)
+        return bytes(data)
 
-    monkeypatch.setattr(peer, "reply", changed)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        with pytest.raises(errors.Sec2Error, match="UID"):
-            await dev.security.claim()
-    assert peer.events == ["discover"]
+    monkeypatch.setattr(peer, "read_response", corrupt)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now, expected_uid=peer.uid)
+        invoked = kind in ("finish", "late")
+        with pytest.raises(claim.OwnershipUnconfirmed if invoked else Sec2Error):
+            await flow.start()
+            await flow.submit("000000" if kind == "retry" else "004729")
+        assert not dev.security.sec2_session_open and not peer.is_connected
+        assert len(store.pending_claims(peer.uid)) == int(invoked)
+        assert peer.events.count("finish") == int(invoked)
+        if kind in ("install", "legacy"):
+            assert peer.handshake_starts == 1
 
 
-async def test_late_stage_never_hands_off_commit(peer, store, monkeypatch):
-    stage = store.stage_claim
+@pytest.mark.parametrize("reason", [1, 2, 4, 5, 6, 7, 8])
+async def test_known_ineligible(peer, store, monkeypatch, reason):
+    from opendisplay.sec2.errors import DeviceLockedError
+    from opendisplay.sec2.keystore import PendingClaim
 
-    def late(record):
-        stage(record)
-        peer.advance(14)
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, b"a" * 16))
+    step = store.recovery_step(peer.uid)
+    status = bytearray(h(V["status"][reason]["status"]))
+    status[7:15] = peer.uid
+    monkeypatch.setattr(peer, "status_frame", lambda: bytes(status))
+    with pytest.raises(DeviceLockedError if reason == 2 else Sec2Error) as caught:
+        async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+            await dev.security.claim(selected_at=peer.now)
+    if reason == 1:
+        assert "Checking storage" in str(caught.value)
+    assert peer.written == [b"\0T"] and store.recovery_step(peer.uid) == step
 
-    monkeypatch.setattr(store, "stage_claim", late)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+
+@pytest.mark.parametrize("failure", ["hello", "uncorrelated", "busy", "tag", "install", "exhausted"])
+async def test_recovery_pauses_on_ambiguity(peer, store, monkeypatch, failure):
+    from opendisplay.sec2.keystore import PendingClaim
+
+    peer.k_dev = b"x" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev if failure != "exhausted" else b"w" * 16))
+    step = store.recovery_step(peer.uid)
+    read = peer.read_response
+
+    async def corrupt(timeout):
+        data = await read(timeout)
+        if data[:3] == b"\0V\1":
+            if failure == "hello":
+                return b"\xffV\1\7"
+            if failure == "busy":
+                return b"\xffV\1\x0c"
+            if failure == "install":
+                return data[:4] + bytes([data[4] | wire.DFLAG_INSTALL]) + data[5:]
+        if data[:3] == b"\0V\2":
+            if failure == "uncorrelated":
+                return b"\xffV\1\7"
+            if failure == "tag":
+                return data[:4] + bytes([data[4] ^ 1]) + data[5:]
+        return data
+
+    monkeypatch.setattr(peer, "read_response", corrupt)
+    with pytest.raises(Sec2Error):
+        async with opendisplay.connect(transport=peer, key_store=store):
+            pytest.fail("ambiguous authentication")
+    if failure == "exhausted":
+        assert store.recovery_step(peer.uid) is None
+        assert store.recovery_step(peer.uid, restart=True)
+    else:
+        assert store.recovery_step(peer.uid) == step
+    assert peer.handshake_starts == 1 and len(store.pending_claims(peer.uid)) == 1
+    if failure == "install":
+        assert not any(frame[:3] == b"\0V\2" for frame in peer.written)
+
+
+async def test_recovery_resumes_oldest_after_limit(peer, store):
+    from opendisplay.sec2.keystore import PendingClaim
+
+    peer.k_dev = bytes(16)
+    for i in range(4):
+        store.stage_claim(PendingClaim(peer.uid, bytes([i + 1]) * 28, bytes([i]) * 16))
+    with pytest.raises(claim.OwnershipUnconfirmed):
+        async with opendisplay.connect(transport=peer, key_store=store):
+            pytest.fail("passed ordinary limit")
+    assert peer.handshake_starts == 3
+    async with opendisplay.connect(transport=peer, key_store=JsonFileKeyStore(store.path)) as dev:
+        assert dev.security.sec2_session_open
+    assert peer.handshake_starts == 4
+    assert len(store.pending_claims(peer.uid)) == 3
+
+
+async def test_same_name_requires_address(monkeypatch):
+    from opendisplay import discovery
+    from opendisplay.exceptions import BLEConnectionError
+
+    async def discover(timeout):
+        assert timeout <= 30
+        return {"OD123456": "00:11:22:33:44:55", "OD123456_4456": "00:11:22:33:44:56"}
+
+    monkeypatch.setattr(discovery, "discover_devices", discover)
+    with pytest.raises(BLEConnectionError, match="Select an address"):
+        async with opendisplay.connect(name="OD123456"):
+            pytest.fail("ambiguous selection")
+
+
+@pytest.mark.parametrize("unknown", [None, (101, 96, 200), (100, 97, 200)])
+async def test_capacity_rechecked_before_finish(peer, store, monkeypatch, unknown):
+    read = peer.read_response
+
+    async def drop_limit(timeout):
+        data = await read(timeout)
+        if data[:3] == b"\0V\1":
+            peer.limits = unknown
+        return data
+
+    monkeypatch.setattr(peer, "read_response", drop_limit)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
         await flow.start()
-        with pytest.raises(OpenDisplayTimeoutError):
+        with pytest.raises(Sec2Error, match="capacity"):
             await flow.submit("004729")
-    assert peer.events[-1] == "cancel" and "commit" not in peer.events
+        assert peer.handshake_starts == 1 and not peer.claimed
+        assert not store.pending_claims(peer.uid)
 
 
-async def test_ready_timestamp_is_first_fragment(peer, store, monkeypatch):
-    original = peer.read_response
+async def test_finish_invocation_failure_keeps_candidate(peer, store, monkeypatch):
+    write = peer.write_command
+    calls = []
 
-    async def delayed(timeout):
-        frame = await original(timeout)
-        if frame[:4] == b"\x00\x59\x84\x81":
-            peer.advance(0.5)
-        return frame
-
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        monkeypatch.setattr(peer, "read_response", delayed)
-        await flow.start()
-        assert flow.remaining == 117.5
-
-
-async def test_direct_route_and_notification_time(monkeypatch):
-    from types import SimpleNamespace
-
-    from opendisplay.transport.connection import BLEConnection
-
-    connection = BLEConnection("AA:BB:CC:DD:EE:FF")
-    assert not connection.direct_ble
-    connection._client = SimpleNamespace(_backend=object())
-    assert not connection.direct_ble
-    backend = type("BleakClientBlueZDBus", (), {"__module__": "bleak.backends.bluezdbus.client"})
-    connection._client = SimpleNamespace(_backend=backend())
-    assert connection.direct_ble
-    monkeypatch.setattr(claim, "claim_time", lambda: 7.25)
-    connection._notification_callback(None, bytearray.fromhex(V["wire"]["Ready"]["frames"][0]))
-    assert (await connection.read_response(timeout=0)).arrived == 7.25
-    with pytest.raises(OpenDisplayTimeoutError):
-        await connection.read_response(timeout=0)
-
-
-async def test_claimed_refusal_polls_until_status_confirms_auth_ready(peer, store, monkeypatch):
-    peer.refuse = claim.Eligibility.CLAIMED
-
-    async def advance(seconds):
-        peer.advance(seconds)
-
-    monkeypatch.setattr(claim.asyncio, "sleep", advance)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        refused = await flow.start()
-        assert refused.reason == claim.Eligibility.CLAIMED and refused.auth != 2
-        peer.reason, peer.auth = 3, 1
-        assert (await flow.refresh()).auth == 1
-        peer.auth = 2
-        assert (await flow.refresh()).auth == 2
-        assert (await flow.refresh()).auth == 2
-        assert peer.now == 1
-        assert peer.events == ["discover", "start", "discover", "discover"]
-
-
-@pytest.mark.parametrize("queued", [True, False])
-async def test_receipt_queued_before_or_during_failed_readiness_write(peer, store, monkeypatch, queued):
-    original = peer.write_command
-    peer.receipt = "valid" if queued else "lost"
-    polls = []
-
-    async def write(data, **kwargs):
-        if data[:3] == b"\x00\x59\x07":
-            polls.append(peer.now)
-            if not queued:
-                peer.receipt = "valid"
-                peer.reply(K.RECEIPT, peer.installation.receipt)
-            raise OpenDisplayTimeoutError("Readiness write timed out")
-        await original(data, **kwargs)
-        if queued and data[:4] == b"\x00\x59\x06\x83":
-            peer.advance(1.1)
-
-    monkeypatch.setattr(peer, "write_command", write)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        assert await flow.submit("004729")
-        assert dev.security.sec2_session_open and peer.handshake_starts == 1
-        assert polls == ([] if queued else [1.0])
-        assert peer.events.count("commit") == 1 and "cancel" not in peer.events
-
-
-async def test_lost_readiness_write_retries_on_original_link(peer, store, monkeypatch):
-    original = peer.write_command
-    peer.receipt = "lost"
-    polls = []
-
-    async def write(data, **kwargs):
-        if data[:3] == b"\x00\x59\x07":
-            polls.append(peer.now)
-            if len(polls) == 1:
-                raise OpenDisplayTimeoutError("Readiness write timed out")
-        await original(data, **kwargs)
-
-    monkeypatch.setattr(peer, "write_command", write)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        assert await flow.submit("004729")
-        assert polls == [1.0, 2.0]
-        assert peer.handshake_starts == 1 and peer.events.count("commit") == 1
-
-
-@pytest.mark.parametrize("outcome", ["pending", "ready", "timeout"])
-async def test_slow_commit_foreground_wait(peer, store, monkeypatch, outcome):
-    vector = V["host_wait_ms"]
-    peer.now = vector["click"] / 1000
-    peer.receipt = "lost"
-    peer.readiness = 1 if outcome == "pending" else 3
-    stage, write, wait = store.stage_claim, peer.write_command, asyncio.wait
-    release = asyncio.Event()
-    waits, polls = [], []
-
-    def staged(record):
-        stage(record)
-        peer.advance((vector["Tsend"] - vector["click"]) / 1000)
-
-    async def slow(data, **kwargs):
-        if data[:4] == b"\0Y\6\0":
-            await release.wait()
-            if outcome == "timeout":
-                raise OpenDisplayTimeoutError("send timeout")
-        if data[:3] == b"\0Y\7":
-            polls.append(peer.now * 1000)
+    async def fail(data, **kwargs):
+        if data[:3] == b"\0V\2":
+            calls.append(data)
+            raise OSError("delivery unknown")
         await write(data, **kwargs)
 
-    async def elapsed(tasks, *, timeout=None, **kwargs):
-        if timeout is None:
-            return await wait(tasks, **kwargs)
-        assert timeout <= 0.25
-        if not waits or waits[-1][1] != flow.recovery_wait:
-            waits.append((peer.now, flow.recovery_wait))
-        peer.advance(3 if peer.now == 4 else timeout)  # suspend while the first timer is armed
-        return set(), set(tasks)
-
-    monkeypatch.setattr(store, "stage_claim", staged)
-    monkeypatch.setattr(peer, "write_command", slow)
-    monkeypatch.setattr(asyncio, "wait", elapsed)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+    monkeypatch.setattr(peer, "write_command", fail)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
         await flow.start()
         with pytest.raises(claim.OwnershipUnconfirmed):
             await flow.submit("004729")
-        assert waits == [(4, False), (9, True)]
-        assert peer.now * 1000 == vector["wait"][3][0]
-        assert flow.reconciling and not polls and len(store.pending_claims(peer.uid)) == 1
-        with pytest.raises(errors.Sec2Error):
-            await dev.security.claim()
-        peer.advance(vector["send_complete"] / 1000 - peer.now)
-        release.set()
-        if outcome == "ready":
-            assert await flow.wait_for_verification()
-            assert polls == [vector["send_complete"]] and peer.handshake_starts == 1
-            assert dev.security.sec2_session_open and not store.pending_claims(peer.uid)
-        else:
-            with pytest.raises(claim.OwnershipUnconfirmed):
-                await flow.wait_for_verification()
-            assert polls == (vector["pending_polls"] if outcome == "pending" else [])
-            if outcome == "pending":
-                peer.advance(1)
-                assert peer.now == vector["click"] / 1000 + 31
-                for raw in wire.claim_frames(K.RECEIPT, peer._serial, peer.attempts, peer.installation.receipt):
-                    frame = _ClaimFrame(raw)
-                    frame.arrived = peer.now
-                    peer._queue.append(frame)
-                assert peer._queue[0].arrived == 32
-                await asyncio.sleep(0)
-                with pytest.raises(claim.OwnershipUnconfirmed):
-                    await flow.wait_for_verification()
-            assert len(store.pending_claims(peer.uid)) == 1 and not peer.handshake_starts
-        assert not flow.reconciling
-        assert flow.missed_poll_target
-    assert peer.events.count("commit") == int(outcome != "timeout")
-    assert "cancel" not in peer.events and peer.events.count("start") == 1
+        assert len(calls) == 1 and len(store.pending_claims(peer.uid)) == 1
+        assert not peer.is_connected
 
 
-@pytest.mark.parametrize("refused", [False, True])
-async def test_advisory_expiry_retires_correlation(peer, store, refused):
-    if refused:
-        peer.refuse = 2
-    else:
-        peer.reason, peer.auth = 2, 4
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        if refused:
-            assert (await flow.start()).reason is claim.Eligibility.CHECKING
-        peer.advance(363)
-        with pytest.raises(OpenDisplayTimeoutError):
-            await flow.refresh()
-        assert peer.now == 364
-        peer.reply(K.RECOVERY, bytes(4))
-        with pytest.raises(errors.Sec2Error):
-            await flow.refresh()
-        assert peer.events == (["discover", "start"] if refused else ["discover"])
-        peer.reason, peer.auth = 3, 2
-        assert (await flow.discover()).reason is claim.Eligibility.CLAIMED
+@pytest.mark.parametrize("frame", [V["unsupported"], V["error"]["draw"], "ff5a1011", "005a9080", "005a9100090000"])
+async def test_terminal_start_reply(peer, store, monkeypatch, frame):
+    async def respond(timeout):
+        return h(frame)
+
+    monkeypatch.setattr(peer, "read_response", respond)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        with pytest.raises(Sec2Error):
+            await flow.start()
+        with pytest.raises(Sec2Error):
+            await flow.start()
+        assert not peer.is_connected and len(peer.written) == 1
 
 
-@pytest.mark.parametrize("ready_at", [9, 29])
-async def test_foreground_timeout_does_not_interrupt_reserved_handshake(peer, store, monkeypatch, ready_at):
-    authenticate, read = claim.authenticate, peer.read_response
-    release = asyncio.Event()
+async def test_duplicate_suffixes_remain_addressable(monkeypatch):
+    from types import SimpleNamespace
 
-    async def delayed(timeout):
-        frame = await read(timeout)
-        if frame[:4] == b"\0Y\x88\0":
-            peer.advance(ready_at)
-        return frame
+    from opendisplay import discovery
 
-    async def verifying(*args, **kwargs):
-        session = await authenticate(*args, **kwargs)
-        peer.advance(1)
-        await release.wait()
-        peer.advance(1)
-        return session
+    addresses = ["00:11:22:33:44:55", "00:11:22:66:44:55", "00:11:22:77:44:55"]
 
-    monkeypatch.setattr(claim, "authenticate", verifying)
-    monkeypatch.setattr(peer, "read_response", delayed)
-    async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
-        await flow.start()
-        with pytest.raises(claim.OwnershipUnconfirmed):
-            await flow.submit("004729")
-        assert flow.phase is claim.Phase.VERIFYING and peer.handshake_starts == 1
-        await dev.security.abort_claim()
-        observer = asyncio.create_task(flow.wait_for_verification())
-        await asyncio.sleep(0)
-        observer.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await observer
-        release.set()
-        if ready_at == 9:
-            assert await flow.wait_for_verification()
-            assert dev.security.sec2_session_open
-        else:
-            with pytest.raises(claim.OwnershipUnconfirmed):
-                await flow.wait_for_verification()
-            assert len(store.pending_claims(peer.uid)) == 1
-        assert peer.now == ready_at + 2
-    assert "readiness" not in peer.events and "cancel" not in peer.events
+    async def scan(**kwargs):
+        adv = SimpleNamespace(manufacturer_data={discovery.MANUFACTURER_ID: b""})
+        return {addr: (SimpleNamespace(name="OD", address=addr), adv) for addr in addresses}
+
+    monkeypatch.setattr(discovery.BleakScanner, "discover", scan)
+    assert list((await discovery.discover_devices()).values()) == addresses

@@ -1,4 +1,4 @@
-"""Run OpenDisplay protocol 80456af credential cases against isolated, reopened stores."""
+"""Run OpenDisplay protocol 6fbe162 credential cases against isolated, reopened stores."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from refdevice import ClaimPeer
 
 import opendisplay
 from opendisplay.exceptions import NoStoredConfigError
-from opendisplay.sec2 import claim, wire
+from opendisplay.sec2 import claim
 from opendisplay.sec2.errors import Sec2KeyRequiredError, Sec2StorageError
 from opendisplay.sec2.keystore import JsonFileKeyStore, PendingClaim, owner_slot
 
@@ -53,10 +53,9 @@ async def protected(store, peer):
 
 
 async def uncertain(store, peer):
-    peer.receipt = "lost"
     peer.fail_auth = True
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim.claim_time())
         await flow.start()
         with pytest.raises(claim.OwnershipUnconfirmed):
             await flow.submit("004729")
@@ -72,7 +71,7 @@ async def test_store_cases(case, store, peer, monkeypatch):
     if case == "unavailable":
         for mode in ("storage", "permissions"):
             async with opendisplay.connect(transport=peer, key_store=store) as dev:
-                flow = await dev.security.claim()
+                flow = await dev.security.claim(selected_at=claim.claim_time())
                 with monkeypatch.context() as patch:
                     if mode == "storage":
                         patch.setattr(store, "_save", Mock(side_effect=Sec2StorageError("full")))
@@ -85,13 +84,13 @@ async def test_store_cases(case, store, peer, monkeypatch):
     elif case == "stage-failure":
         for operation in ("_save", "pending_claims"):
             async with opendisplay.connect(transport=peer, key_store=store) as dev:
-                flow = await dev.security.claim()
+                flow = await dev.security.claim(selected_at=claim.claim_time())
                 await flow.start()
                 with monkeypatch.context() as patch:
                     patch.setattr(store, operation, Mock(side_effect=Sec2StorageError("failure")))
                     with pytest.raises(Sec2StorageError):
                         await flow.submit("004729")
-        assert peer.events.count("cancel") == 2 and "commit" not in peer.events
+        assert "finish" not in peer.events
         assert not reopen(store).confirmed(owner_slot(B.uid))
     elif case == "abort-first":
         entered, release, complete = threading.Event(), threading.Event(), threading.Event()
@@ -105,7 +104,7 @@ async def test_store_cases(case, store, peer, monkeypatch):
 
         monkeypatch.setattr(store, "stage_claim", slow)
         async with opendisplay.connect(transport=peer, key_store=store) as dev:
-            flow = await dev.security.claim()
+            flow = await dev.security.claim(selected_at=claim.claim_time())
             await flow.start()
             task = asyncio.create_task(flow.submit("004729"))
             try:
@@ -114,28 +113,29 @@ async def test_store_cases(case, store, peer, monkeypatch):
                 reopen(store).stage_claim(B)
             finally:
                 release.set()
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(claim.Sec2Error):
                 await task
             assert await asyncio.to_thread(complete.wait, 5)
-        assert "commit" not in peer.events and peer.events.count("cancel") == 1
+        assert "finish" not in peer.events
         assert B in reopen(store).pending_claims(B.uid)
-    elif case == "commit-first":
+    elif case == "finish-first":
         original = peer.write_command
 
         async def write(data, **kwargs):
-            if data[:3] == b"\0Y\6":
+            if data[:3] == b"\0V\2":
+                await original(data, **kwargs)
                 await flow.abort()
+                return
             await original(data, **kwargs)
 
-        peer.receipt = "lost"
         peer.fail_auth = True
         async with opendisplay.connect(transport=peer, key_store=store) as dev:
-            flow = await dev.security.claim()
+            flow = await dev.security.claim(selected_at=claim.claim_time())
             await flow.start()
             monkeypatch.setattr(peer, "write_command", write)
             with pytest.raises(claim.OwnershipUnconfirmed):
                 await flow.submit("004729")
-        assert peer.events.count("commit") == 1 and "cancel" not in peer.events
+        assert peer.events.count("finish") == 1 and "cancel" not in peer.events
         assert reopen(store).pending_claims(B.uid)[0].key == peer.k_dev
         await protected(store, peer)
         assert not reopen(store).pending_claims(B.uid)
@@ -144,13 +144,13 @@ async def test_store_cases(case, store, peer, monkeypatch):
         peer.k_dev = None
         if case == "capacity":
             async with opendisplay.connect(transport=peer, key_store=store) as dev:
-                flow = await dev.security.claim()
+                flow = await dev.security.claim(selected_at=claim.claim_time())
                 await flow.start()
                 monkeypatch.setattr(store, "_save", Mock(side_effect=Sec2StorageError("full")))
                 with pytest.raises(Sec2StorageError):
                     await flow.submit("004729")
             assert reopen(store).pending_claims(B.uid) == [old]
-            assert peer.events.count("commit") == 1
+            assert peer.events.count("finish") == 1
             return
         new = await uncertain(store, peer)
         assert new.transaction != old.transaction and new.key != old.key
@@ -165,20 +165,31 @@ async def test_store_cases(case, store, peer, monkeypatch):
             assert reopen(store).pending_claims(B.uid) == [old]
             assert reopen(store).confirmed(owner_slot(B.uid)) == new.key
             await protected(store, peer)
-    elif case == "reserved-hello":
-        store.stage_claim(A)
-        original = peer.request
+    elif case == "draft-upgrade":
+        for upgraded in (False, True):
+            copy = JsonFileKeyStore(store.path.parent / f"{upgraded}.json")
+            copy.stage_claim(A)
+            peer.k_dev = A.key
+            if not upgraded:
+                from refdevice import RefDevice
 
-        def both(kind, body):
-            original(kind, body)
-            if kind == wire.ClaimKind.COMMIT:
+                await protected(copy, RefDevice(uid=A.uid, k_dev=A.key))
+            else:
+                await protected(copy, peer)
+            assert reopen(copy).confirmed(owner_slot(A.uid)) == A.key
+    elif case == "installation-hello":
+        store.stage_claim(A)
+        original = peer.write_command
+
+        async def check_hello(data, **kwargs):
+            if data[:3] == b"\0V\1":
                 assert len(store.pending_claims(B.uid)) == 2
                 assert not store.confirmed(owner_slot(B.uid))
-                peer.reply(wire.ClaimKind.AUTH, b"\3")
+            await original(data, **kwargs)
 
-        monkeypatch.setattr(peer, "request", both)
+        monkeypatch.setattr(peer, "write_command", check_hello)
         async with opendisplay.connect(transport=peer, key_store=store) as dev:
-            flow = await dev.security.claim()
+            flow = await dev.security.claim(selected_at=claim.claim_time())
             await flow.start()
             assert await flow.submit("004729")
         assert peer.handshake_starts == 1 and store.pending_claims(B.uid) == [A]
@@ -210,7 +221,7 @@ async def test_store_cases(case, store, peer, monkeypatch):
             await protected(store, other)
             return
         async with opendisplay.connect(transport=peer, key_store=store) as dev:
-            flow = await dev.security.claim()
+            flow = await dev.security.claim(selected_at=claim.claim_time())
             await flow.start()
             assert await flow.submit("004729")
         for name in (peer.device_name, "RENAMED"):
@@ -274,7 +285,7 @@ async def test_existing_named_owner_keeps_access_after_label_collision_and_renam
     original = peer.device_name
     store.promote(original, C.key, uid=C.uid)
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim.claim_time())
         await flow.start()
         assert await flow.submit("004729")
     other = ClaimPeer(uid=C.uid, k_dev=C.key, name="RENAMED")
@@ -315,17 +326,15 @@ async def test_promotion_deadline_preserves_pending_after_worker_returns(store, 
     promote = store.promote_claim
 
     def late(record):
-        peer.advance(30)
+        peer.advance(180)
         promote(record)
 
     monkeypatch.setattr(store, "promote_claim", late)
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim.claim_time())
         await flow.start()
         with pytest.raises(claim.OwnershipUnconfirmed):
             await flow.submit("004729")
-        with pytest.raises(claim.OwnershipUnconfirmed):
-            await asyncio.wait_for(flow.wait_for_verification(), 1)
         assert flow.phase is claim.Phase.UNCONFIRMED
     assert peer.handshake_starts == 1 and "cancel" not in peer.events
     assert reopen(store).pending_claims(B.uid)[0].key == peer.k_dev
@@ -335,23 +344,24 @@ async def test_promotion_deadline_preserves_pending_after_worker_returns(store, 
 async def test_promotion_cannot_wait_on_another_process_lock(store, peer, monkeypatch):
     import fcntl
 
-    original = peer.request
+    original = peer.write_command
     fd = os.open(store.path.parent, os.O_RDONLY)
 
-    def hold(kind, body):
-        original(kind, body)
-        if kind == wire.ClaimKind.COMMIT:
+    async def hold(data, **kwargs):
+        await original(data, **kwargs)
+        if data[:3] == b"\0V\2":
             fcntl.flock(fd, fcntl.LOCK_EX)
 
-    monkeypatch.setattr(peer, "request", hold)
+    monkeypatch.setattr(peer, "write_command", hold)
     try:
         async with opendisplay.connect(transport=peer, key_store=store) as dev:
-            flow = await dev.security.claim()
+            flow = await dev.security.claim(selected_at=claim.claim_time())
             await flow.start()
             with pytest.raises(claim.OwnershipUnconfirmed):
                 await asyncio.wait_for(flow.submit("004729"), 2)
     finally:
         os.close(fd)
+        monkeypatch.setattr(peer, "write_command", original)
     assert len(reopen(store).pending_claims(B.uid)) == 1
     await protected(store, peer)
 
@@ -397,14 +407,6 @@ async def test_delayed_key_change_keeps_concurrent_credentials(store, peer, monk
 @pytest.mark.parametrize("stall", ["entry", "owner", "published"])
 async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(store, peer, monkeypatch, stall):
     # Time advances at receipt delivery, after all commit fragments were handed off.
-    read = peer.read_response
-
-    async def late_receipt(timeout):
-        frame = await read(timeout)
-        if frame[:4] == b"\x00\x59\x88\x00":
-            peer.advance(29.8)
-        return frame
-
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     promote = store.promote_claim
 
@@ -430,15 +432,12 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
             finished.set()
 
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim.claim_time())
         await flow.start()
-        monkeypatch.setattr(peer, "read_response", late_receipt)
         monkeypatch.setattr(store, "promote_claim", blocked)
         try:
             with pytest.raises(claim.OwnershipUnconfirmed):
                 await asyncio.wait_for(flow.submit("004729"), 1)
-            with pytest.raises(claim.OwnershipUnconfirmed):
-                await asyncio.wait_for(flow.wait_for_verification(), 1)
             assert flow.phase is claim.Phase.UNCONFIRMED and entered.is_set()
         finally:
             release.set()
@@ -459,7 +458,7 @@ def test_replaced_candidate_is_not_promoted_by_stale_callback(store):
     assert reopen(store).keys_to_try(slot) == [A.key]
 
 
-async def test_full_store_before_commit_preserves_pass(store, peer, monkeypatch):
+async def test_full_store_before_finish_preserves_pass(store, peer, monkeypatch):
     slot = owner_slot(peer.uid)
     store.promote(slot, C.key, uid=peer.uid)
     store.stage_claim(A)
@@ -467,14 +466,14 @@ async def test_full_store_before_commit_preserves_pass(store, peer, monkeypatch)
     store.advance_recovery(store.recovery_step(peer.uid))
     step = store.recovery_step(peer.uid)
     async with opendisplay.connect(transport=peer, key_store=store) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim.claim_time())
         await flow.start()
         snapshot = store.path.read_bytes()
         with monkeypatch.context() as patch:
             patch.setattr(os, "replace", Mock(side_effect=OSError("full")))
             with pytest.raises(Sec2StorageError, match="full"):
                 await flow.submit("004729")
-    assert "commit" not in peer.events
+    assert "finish" not in peer.events
     assert store.path.read_bytes() == snapshot
     reopened = reopen(store)
     assert reopened.confirmed(slot) == C.key

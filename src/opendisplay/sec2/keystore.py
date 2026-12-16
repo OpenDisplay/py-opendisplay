@@ -498,6 +498,11 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self._save(document)
             self._private()
 
+    def has_credentials(self) -> bool:
+        """Before UID discovery an existing owner or candidate may match the selection."""
+        document = self._document()
+        return bool(document["devices"] or any(document.get("pending_claims", {}).values()))
+
     def owner_index(self, uid: bytes) -> str | None:
         """Find a verified UID even if its original named record predates UID indexing."""
         return self._owner_index(self._document(), uid, include_imports=True)

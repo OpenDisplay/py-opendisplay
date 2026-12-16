@@ -24,6 +24,7 @@ from .cli_common import (
 from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
+from .sec2.claim import claim_time
 from .sec2.keystore import JsonFileKeyStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
 
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
@@ -164,12 +165,15 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
 
 
 async def _claim(kwargs: dict[str, Any]) -> None:
+    selected = claim_time()
     try:
-        async with connect(**kwargs) as dev:
+        async with connect(**kwargs, claim_selected_at=selected) as dev:
             if dev.security.sec2_session_open:
                 _console.print("Ownership verified. This display is already claimed.")
                 return
-            await claim_display(await dev.security.claim())
+            await claim_display(await dev.security.claim(selected_at=selected))
+    except TimeoutError:
+        _error("Claim timed out")
     except OpenDisplayError as exc:
         _handle_ble_error(exc)
     _console.print(f"Display claimed; its key is in [bold]{kwargs['key_store'].path}[/bold]. Keep that file safe.")

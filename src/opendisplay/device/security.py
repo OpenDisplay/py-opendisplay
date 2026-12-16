@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Final
 from .. import redraw
 from ..credentials import DeviceKey, LegacyKey
 from ..sec2 import wire
-from ..sec2.claim import ClaimFlow, Phase, exit_claim_mode
+from ..sec2.claim import ClaimFlow, OwnershipUnconfirmed
 from ..sec2.errors import DeviceLockedError, Sec2AuthFailedError, Sec2Error, Sec2KeyRequiredError, SecErr
 from ..sec2.keys import rotate_key, unclaim
 from ..sec2.keystore import (
@@ -74,9 +74,9 @@ class SecurityView:
         self._key: bytes | None = None
         self._uid: bytes | None = None
         self._legacy_session_open = False
-        self._claim_serial = 0
         self._claim_flow: ClaimFlow | None = None
         self._claim_opening = False
+        self._selected_at: float | None = None
         self._slot: str | None = None
         #: The device's ``ConfigView`` (set by ``Device``): whether the panel shows the key.
         self.config_view: ConfigView | None = None
@@ -96,6 +96,8 @@ class SecurityView:
     async def refresh_status(self) -> SecStatus:
         """Read SEC_STATUS again."""
         self._status = await self._legacy.read_sec_status()
+        if self._status.eligibility == wire.Eligibility.CHECKING_STORAGE:
+            raise Sec2Error("Checking storage. Reconnect later to resume recovery")
         return self._status
 
     # Device wraps OpenDisplayDevice until piece 7 inverts the two; these are its internals.
@@ -111,9 +113,7 @@ class SecurityView:
     async def _authenticate(self, key: bytes, uid: bytes) -> Sec2Session:
         """HELLO/FINISH, retried after a display pass that answers BUSY."""
         keys = self._legacy._redraw_keys()  # pylint: disable=protected-access
-        return await redraw.retry_busy(
-            lambda: authenticate(self._transport(), key, uid, frag_max=self._frag_max()), *keys
-        )
+        return await redraw.retry_busy(lambda: authenticate(self._transport(), key, uid), *keys)
 
     def _note_redraw(self) -> None:
         redraw.mark_redrawing(*self._legacy._redraw_keys())  # pylint: disable=protected-access
@@ -122,9 +122,6 @@ class SecurityView:
         config = self.config_view.cached if self.config_view is not None else None
         security = getattr(config, "security_config", None)
         return bool(security is not None and security.show_key_on_screen)
-
-    def _frag_max(self) -> int:
-        return max(wire.FRAG_MAX_MIN, min(wire.FRAG_MAX_MAX, self._transport().max_frame))
 
     # ── connect ──────────────────────────────────────────────────────────────
 
@@ -155,6 +152,8 @@ class SecurityView:
         (``fw_target`` 0x80) is never given the 2.x handshake: its 0x0043 version is its own.
         """
         self._claim_flow = None
+        self._selected_at = None
+        self._status = None
         self._slot = None
         if self._pending_claim:
             await self._recover(self._pending_claim)
@@ -223,6 +222,9 @@ class SecurityView:
 
     async def _open_session(self, status: SecStatus) -> None:
         uid, store = status.uid, self._store
+        if isinstance(store, JsonFileKeyStore) and self._credential is None and store.pending_claims(uid):
+            await self._resume(store, uid)
+            return
         name = self._name()
         slot = owner_slot(uid)
         update = prepare_owner_update(store, name, uid) if store is not None else None
@@ -262,6 +264,34 @@ class SecurityView:
             return
         raise Sec2KeyRequiredError(len(keys))
 
+    async def _resume(self, store: JsonFileKeyStore, uid: bytes) -> None:
+        channel = self._channel()
+        identity = channel.link_identity
+        tried = 0
+        while tried < MAX_TRY:
+            step = await asyncio.to_thread(store.recovery_step, uid)
+            if step is None:
+                break
+            channel.require_link(identity)
+            tried += 1
+            try:
+                session = await authenticate(
+                    self._transport(), step.key, uid, require_link=lambda: channel.require_link(identity)
+                )
+            except Sec2AuthFailedError:
+                channel.require_link(identity)
+                await asyncio.to_thread(store.advance_recovery, step)
+                continue
+            channel.require_link(identity)
+            await asyncio.to_thread(store.confirm_recovery, step)
+            channel.require_link(identity)
+            self._slot = store.owner_index(uid)
+            self._install(session, step.key, uid)
+            return
+        if tried == MAX_TRY and await asyncio.to_thread(store.recovery_step, uid) is not None:
+            raise OwnershipUnconfirmed("Ownership unconfirmed. Reconnect to continue recovery")
+        raise OwnershipUnconfirmed("Ownership unconfirmed. Explicit recovery required for another pass")
+
     def _install(self, session: Sec2Session, key: bytes, uid: bytes) -> None:
         channel = self._channel()
         channel.session = session
@@ -274,25 +304,28 @@ class SecurityView:
 
     # ── operations ───────────────────────────────────────────────────────────
 
-    def _next_claim_serial(self) -> int:
-        if self._claim_serial >= 0xFFFFFFFF:
-            raise Sec2Error("Claim serial exhausted. Reconnect the display")
-        self._claim_serial += 1
-        return self._claim_serial
+    async def prepare_selection(self, selected_at: float) -> None:
+        """Fresh selections can begin directly. Check known credentials first."""
+        self._claim_flow = None
+        self._selected_at = selected_at
+        self._status = None
+        if getattr(self._transport(), "direct_ble", False) is not True:
+            raise Sec2Error("Claiming requires direct local BLE")
+        store = self._store
+        if self._credential is not None or isinstance(store, JsonFileKeyStore) and store.has_credentials():
+            status = await self.refresh_status()
+            if status.state == SecState.LOCKED:
+                raise DeviceLockedError(0x54, 0, int(SecErr.LOCKED), "Display locked")
+            if status.state == SecState.CLAIMED:
+                await self._open_session(status)
 
-    async def claim(self, *, selected_at: float | None = None) -> ClaimFlow:
-        """Discover the claim profile. Only an explicit flow.start() may draw a code.
-
-        Pass the claim_time() of selection if the user already selected the display
-        before connecting. Call submit() again on False, without reconnecting.
-        """
+    async def claim(self, *, selected_at: float, expected_uid: bytes | None = None) -> ClaimFlow:
+        """Select once. Supply claim_time() captured before opening the link."""
         if not isinstance(self._store, ClaimStore):
             raise ValueError("Claiming needs a durable key store")
-        if (
-            self._claim_opening
-            or self._claim_flow
-            and self._claim_flow.phase not in (Phase.ENDED, Phase.UNCONFIRMED, Phase.VERIFIED)
-        ):
+        if self._selected_at is not None and selected_at != self._selected_at:
+            raise Sec2Error("The original selection time cannot change")
+        if self._claim_opening or self._claim_flow is not None:
             raise Sec2Error("A claim flow already owns this link")
         transport = self._transport()
         channel = self._channel()
@@ -310,27 +343,39 @@ class SecurityView:
         check()
         self._claim_opening = True
         try:
-            status = await self.refresh_status()
+            status = self._status
+            if (
+                status is None
+                and expected_uid is not None
+                and (self._store.keys_to_try(owner_slot(expected_uid)) or self._store.pending_claims(expected_uid))
+            ):
+                status = await self.refresh_status()
             check()
-            if status.sec_ver != wire.VERSION or status.state != SecState.UNCLAIMED or status.session_active:
-                raise Sec2Error("Claiming needs an unclaimed SEC2 display")
+            if status is not None:
+                if expected_uid is not None and status.uid != expected_uid:
+                    raise Sec2Error("Selected display changed")
+                if (
+                    status.sec_ver != wire.VERSION
+                    or status.eligibility != wire.Eligibility.ELIGIBLE
+                    or status.session_active
+                ):
+                    raise Sec2Error("Claiming needs an eligible unclaimed R13 display")
+                expected_uid = status.uid
 
-            def install(session: Sec2Session, key: bytes) -> None:
+            def install(session: Sec2Session, key: bytes, uid: bytes) -> None:
                 check()
-                self._slot = owner_slot(status.uid)
-                self._install(session, key, status.uid)
+                self._slot = owner_slot(uid)
+                self._install(session, key, uid)
 
             flow = ClaimFlow(
                 transport,
                 self._store,
-                status.uid,
-                next_serial=self._next_claim_serial,
+                expected_uid,
                 require_link=check,
                 transaction=self._legacy._transaction,  # pylint: disable=protected-access
                 on_session=install,
                 selected_at=selected_at,
             )
-            await flow.discover()
             self._claim_flow = flow
             return flow
         finally:
@@ -344,7 +389,7 @@ class SecurityView:
     async def close_claim(self) -> None:
         """Retire the claim exchange when the connection closes."""
         if self._claim_flow is not None:
-            await self._claim_flow.close()
+            await self._claim_flow.abort()
 
     async def rotate_key(self) -> bytes:
         """Replace the device key with a new device-generated one (needs a SEC2 session and a store)."""
@@ -374,5 +419,7 @@ class SecurityView:
 
     async def use_without_key(self) -> None:
         """End claim mode and use the display without a key (it reboots into normal mode)."""
-        await exit_claim_mode(self._transport(), frag_max=self._frag_max())
+        transport = self._transport()
+        await transport.write_command(wire.value(0x55, 5, b""), response=True)
+        wire.reply(await transport.read_response(), 0x55, {5: 0})
         self._note_redraw()  # claim mode ends: the device reboots into normal mode

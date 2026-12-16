@@ -10,6 +10,7 @@ from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
 from opendisplay import redraw
+from opendisplay.sec2.claim import claim_time
 from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore
 
 NAME = "OD4064C9"
@@ -26,7 +27,7 @@ async def test_claim_keeps_verified_link_without_reboot_or_delayed_retry(tmp_pat
     device = ClaimPeer()
     device.mac_address = ADDRESS
     async with opendisplay.connect(transport=device, key_store=JsonFileKeyStore(tmp_path / "keys.json")) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim_time())
         await flow.start()
         assert not await flow.submit("000000")
         assert redraw.remaining(ADDRESS) == 0

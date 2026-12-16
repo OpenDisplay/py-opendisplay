@@ -30,12 +30,6 @@ MAX_CACHE_RETRIES = 2
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
 
 
-class _ClaimFrame(bytes):
-    """Stamp claim frames at notification delivery, including time queued behind the Start write."""
-
-    arrived: float
-
-
 class BLEConnection:
     """Manages BLE connection to OpenDisplay device.
 
@@ -417,15 +411,15 @@ class BLEConnection:
             sender: Characteristic that sent notification
             data: Notification data
         """
-        # Put notification in queue for processing
-        if data[:2] == b"\x00\x59" and self.direct_ble:
-            from ..sec2.claim import claim_time
+        self._notification_queue.put_nowait(bytes(data))
 
-            frame = _ClaimFrame(data)
-            frame.arrived = claim_time()
-            self._notification_queue.put_nowait(frame)
-        else:
-            self._notification_queue.put_nowait(bytes(data))
+    async def whole_value_limits(self) -> tuple[int, int, int] | None:
+        """Return qualified Write Request, notification and ATT limits.
+
+        Bleak reports the MTU but does not guarantee both effective value
+        limits or single-request delivery. Unknown capacity fails closed.
+        """
+        return None
 
     @property
     def direct_ble(self) -> bool:

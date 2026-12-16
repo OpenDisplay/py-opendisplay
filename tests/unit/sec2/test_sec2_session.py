@@ -118,9 +118,14 @@ def test_session_keys_are_not_in_the_repr() -> None:
 
 
 class _ScriptedTransport:
-    """Answers each LAST fragment with the next scripted reply frames."""
+    """Answers each complete request with its scripted reply."""
 
     max_frame = 244
+    is_connected = True
+
+    async def whole_value_limits(self):
+        return 244, 244, 247
+
     supports_write_without_response = True
 
     def __init__(self, replies: list[list[bytes]]) -> None:
@@ -131,8 +136,8 @@ class _ScriptedTransport:
 
     async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
         self.written.append(data)
-        if data[3] & wire.FRAG_LAST:
-            self._queue.extend(self._replies.popleft())
+        assert data[3] == 0x80
+        self._queue.extend(self._replies.popleft())
 
     async def read_response(self, timeout: float = 5.0) -> bytes:
         return self._queue.popleft()
@@ -146,19 +151,24 @@ class _ScriptedTransport:
 async def test_authenticate_matches_the_vectors(row: dict[str, Any]) -> None:
     i, messages = row["inputs"], row["messages"]
     transport = _ScriptedTransport(
-        [[_h(f) for f in messages["HELLO"]["d2h"]], [_h(f) for f in messages["FINISH"]["d2h"]]]
+        [
+            [wire.value(0x56, 1, _h(messages["HELLO"]["d2h_body"]))],
+            [wire.value(0x56, 2, _h(messages["FINISH"]["d2h_body"]))],
+        ]
     )
 
     session = await authenticate(
         transport,  # type: ignore[arg-type]
         _h(i["k_dev"]),
         _h(i["uid"]),
-        frag_max=row["frag_max"],
         _key_pair=key_pair_from_scalar(_h(i["dc"])),
         _nc=_h(i["Nc"]),
     )
 
-    assert transport.written == [_h(f) for f in messages["HELLO"]["h2d"] + messages["FINISH"]["h2d"]]
+    assert transport.written == [
+        wire.value(0x56, 1, bytes([2, 86]) + _h(messages["HELLO"]["h2d_body"])[2:]),
+        wire.value(0x56, 2, _h(messages["FINISH"]["h2d_body"])),
+    ]
     assert (session.k_h2d, session.k_d2h, session.sid) == (_h(row["k_h2d"]), _h(row["k_d2h"]), _h(row["sid"]))
     assert (session.send_counter, session.recv_counter, session.timeout_s) == (0, 0, i["session_timeout_s"])
     assert transport.drained == 1  # pending notifications drained before HELLO (§ 9.7 rule 3)
@@ -168,10 +178,12 @@ async def test_a_wrong_key_opens_no_session() -> None:  # Review Focus 1
     row = VECTORS["V4_auth"][0]
     i, messages = row["inputs"], row["messages"]
     # The device rejects our proof: FINISH is answered with AUTH_FAILED.
-    transport = _ScriptedTransport([[_h(f) for f in messages["HELLO"]["d2h"]], [bytes([0xFF, 0x56, 0x02, 0x07])]])
+    transport = _ScriptedTransport(
+        [[wire.value(0x56, 1, _h(messages["HELLO"]["d2h_body"]))], [bytes([0xFF, 0x56, 0x02, 0x07])]]
+    )
 
     with pytest.raises(Sec2AuthFailedError):
-        await authenticate(transport, bytes(16), _h(i["uid"]), frag_max=row["frag_max"])  # type: ignore[arg-type]
+        await authenticate(transport, bytes(16), _h(i["uid"]))  # type: ignore[arg-type]
 
 
 async def test_a_device_that_cannot_prove_itself_is_refused() -> None:
@@ -179,15 +191,14 @@ async def test_a_device_that_cannot_prove_itself_is_refused() -> None:
     i, messages = row["inputs"], row["messages"]
     finish = bytearray(_h(messages["FINISH"]["d2h_body"]))
     finish[0] ^= 0x01  # a wrong tag_d
-    reply = wire.fragment(0x56, 2, bytes(finish), row["frag_max"])
-    transport = _ScriptedTransport([[_h(f) for f in messages["HELLO"]["d2h"]], reply])
+    reply = [wire.value(0x56, 2, bytes(finish))]
+    transport = _ScriptedTransport([[wire.value(0x56, 1, _h(messages["HELLO"]["d2h_body"]))], reply])
 
     with pytest.raises(Sec2MutualAuthError):
         await authenticate(
             transport,  # type: ignore[arg-type]
             _h(i["k_dev"]),
             _h(i["uid"]),
-            frag_max=row["frag_max"],
             _key_pair=key_pair_from_scalar(_h(i["dc"])),
             _nc=_h(i["Nc"]),
         )
@@ -201,11 +212,15 @@ class _RefDevice:
     website's tests/helpers/sec2-refdevice.js, the parts this test needs)."""
 
     max_frame = 244
+    is_connected = True
+
+    async def whole_value_limits(self):
+        return 244, 244, 247
+
     supports_write_without_response = True
 
     def __init__(self, k_dev: bytes, uid: bytes, dflags: int = 0x01) -> None:
         self.k_dev, self.uid, self.dflags = k_dev, uid, dflags
-        self._parts: list[bytes] = []
         self._queue: deque[bytes] = deque()
         self.session: Sec2Session | None = None
         self._pending: dict[str, Any] = {}
@@ -217,10 +232,8 @@ class _RefDevice:
             self.tx_ctr += 1
             self._queue.append(seal_d2h(self.session.k_d2h, self.tx_ctr, b"\x00" + data[1:2] + b"OK" + plaintext))
             return
-        self._parts.append(data[4:])
-        if not data[3] & wire.FRAG_LAST:
-            return
-        body, self._parts = b"".join(self._parts), []
+        assert data[3] == 0x80
+        body = data[4:]
         if data[2] == wire.AuthSub.HELLO:
             qc, nc = body[2:66], body[66:82]
             dd, qd = generate_key_pair()
@@ -228,7 +241,7 @@ class _RefDevice:
             ta = kdf.auth_transcript(self.dflags, self.uid, qc, qd, nc, nd)
             prk = kdf.extract(kdf.key_hierarchy(self.k_dev, self.uid).k_ext, ecdh(dd, qc))
             self._pending = {"ta": ta, "prk": prk}
-            self._queue.extend(wire.fragment(0x56, 1, bytes([self.dflags]) + qd + nd, body[1]))
+            self._queue.append(wire.value(0x56, 1, bytes([self.dflags]) + qd + nd))
         else:
             ta, prk = self._pending["ta"], self._pending["prk"]
             if body != kdf.kdf(prk, "OD2/auth-c", ta):
@@ -237,7 +250,7 @@ class _RefDevice:
             keys = kdf.session_keys(prk, ta)
             self.session = Sec2Session(k_h2d=keys.k_h2d, k_d2h=keys.k_d2h)
             tag_d = kdf.kdf(prk, "OD2/auth-d", ta)
-            self._queue.extend(wire.fragment(0x56, 2, tag_d + (3600).to_bytes(2, "little"), 20))
+            self._queue.append(wire.value(0x56, 2, tag_d + (3600).to_bytes(2, "little")))
 
     async def read_response(self, timeout: float = 5.0) -> bytes:
         return self._queue.popleft()
@@ -250,7 +263,7 @@ async def test_full_handshake_and_sealed_traffic_with_a_reference_device() -> No
     k_dev, uid = secrets.token_bytes(16), secrets.token_bytes(8)
     device = _RefDevice(k_dev, uid)
 
-    session = await authenticate(device, k_dev, uid, frag_max=20)  # type: ignore[arg-type]
+    session = await authenticate(device, k_dev, uid)  # type: ignore[arg-type]
     channel = SecureChannel(device)  # type: ignore[arg-type]
     channel.session = session
     await channel.write(b"\x00\x40")
@@ -264,7 +277,7 @@ async def test_a_wrong_key_against_the_reference_device() -> None:
     device = _RefDevice(secrets.token_bytes(16), bytes(8))
 
     with pytest.raises(Sec2AuthFailedError):
-        await authenticate(device, secrets.token_bytes(16), bytes(8), frag_max=20)  # type: ignore[arg-type]
+        await authenticate(device, secrets.token_bytes(16), bytes(8))  # type: ignore[arg-type]
     assert device.session is None
 
 
