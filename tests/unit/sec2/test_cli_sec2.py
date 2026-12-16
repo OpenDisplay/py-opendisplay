@@ -530,13 +530,31 @@ def _exit_stalled(directory, operation, stall, *argv):
     module = tempfile if operation == "mkstemp" else os
     original = getattr(module, operation)
 
+    worker = None
+    if operation == "unlink":
+        replace = os.replace
+
+        def fail_save(*args, **kwargs):
+            nonlocal stall, worker
+            if device.handshake_starts:
+                stall -= 1
+                if not stall:
+                    worker = threading.current_thread()
+                    raise OSError("promotion save failed")
+            return replace(*args, **kwargs)
+
+        patch.setattr(os, "replace", fail_save)
+
     def pause(*args, **kwargs):
         nonlocal stall
-        if device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode)):
+        if operation == "unlink":
+            if threading.current_thread() is not worker:
+                return original(*args, **kwargs)
+        elif device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode)):
             stall -= 1
-            if not stall:
-                device.advance(10)
-                threading.Event().wait()
+        if not stall:
+            device.advance(10)
+            threading.Event().wait()
         return original(*args, **kwargs)
 
     patch.setattr(module, operation, pause)
@@ -545,7 +563,7 @@ def _exit_stalled(directory, operation, stall, *argv):
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 @pytest.mark.parametrize("stall", [1, 2])
-@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace"])
+@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace", "unlink"])
 def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation, stall):
     result = subprocess.run(
         [

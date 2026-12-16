@@ -169,10 +169,14 @@ class PromotionSnapshot:
     def cleanup(self) -> None:
         """On POSIX unlink even while the worker still has the file open."""
         with self._lock:
-            path, self._path = self._path, None
+            path = self._path
         if path is not None:
+            # Keep the name available to the retiring CLI if the worker pauses here.
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
+            with self._lock:
+                if self._path == path:
+                    self._path = None
 
 
 promotion_snapshot: ContextVar[PromotionSnapshot | None] = ContextVar("promotion_snapshot", default=None)
