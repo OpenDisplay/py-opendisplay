@@ -87,11 +87,18 @@ class PendingClaim:
 
     def bind(self, path: Path, revision: int) -> None:
         """Associate this input with the revision observed at successful staging."""
-        self._staged[path.absolute()] = revision
+        # Restaging produces a fresh readback token. A delayed callback holding
+        # this object must retain its first selection for this file.
+        self._staged.setdefault(path, revision)
 
     def selected_revision(self, path: Path) -> int:
         """Return the revision captured at staging or on readback."""
-        return self._staged.get(path.absolute(), self.revision)
+        if not self._staged:
+            return self.revision
+        try:
+            return self._staged[path.resolve()]
+        except KeyError as exc:
+            raise Sec2StorageError("Claim selected in a different store") from exc
 
     def __post_init__(self) -> None:
         owner_slot(self.uid)
@@ -499,15 +506,16 @@ class JsonFileKeyStore(_DocumentKeyStore):
     def _owner_index(document: dict[str, Any], uid: bytes, *, include_imports: bool = False) -> str | None:
         slot = owner_slot(uid)
         devices = document["devices"]
-        fallback = slot if devices.get(slot, {}).get("uid") == uid.hex() else None
-        if fallback and devices[slot].get("confirmed"):
+
+        def matches(record: dict[str, Any]) -> bool:
+            return record.get("uid") == uid.hex() and (include_imports or bool(record.get("confirmed")))
+
+        if matches(devices.get(slot, {})):
             return slot
         for name, record in devices.items():
-            if not name.startswith("uid:") and record.get("uid") == uid.hex():
-                if record.get("confirmed"):
-                    return str(name)
-                fallback = fallback or str(name)
-        return fallback if include_imports else None
+            if not name.startswith("uid:") and matches(record):
+                return str(name)
+        return None
 
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """Return all pending transactions for one full UID, including after a restart."""
@@ -515,10 +523,14 @@ class JsonFileKeyStore(_DocumentKeyStore):
         slot = owner_slot(uid)
         rows = document.get("pending_claims", {}).get(slot, [])
         revision = _revision(document, slot)
-        return [
+        pending = [
             PendingClaim(uid, bytes.fromhex(row["transaction"]), bytes.fromhex(row["key"]), revision)
             for row in reversed(rows)
         ]
+        path = self.path.resolve()
+        for claim in pending:
+            claim.bind(path, revision)
+        return pending
 
     def stage_claim(self, claim: PendingClaim) -> PendingClaim:
         """Append without evicting another possibly committed key and bind the live selection."""
@@ -533,7 +545,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             pending = self.pending_claims(claim.uid)
             if not pending or pending[0] != claim:
                 raise Sec2StorageError("Staged claim did not read back")
-            claim.bind(self.path, pending[0].revision)
+            claim.bind(self.path.resolve(), pending[0].revision)
             return pending[0]
 
     def _active(self, document: dict[str, Any], uid: bytes) -> str | None:

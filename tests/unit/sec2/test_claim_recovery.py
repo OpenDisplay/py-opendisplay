@@ -230,7 +230,7 @@ def test_bound_imports_do_not_hide_named_owner(store, imports):
     }
     store.path.write_text(json.dumps(document))
     store.path.chmod(0o600)
-    assert store.owner_index(UID) == "B"
+    assert store.owner_index(UID) == imports
     active = store.recovery_step(UID)
     assert active.key == ACTIVE
     store.confirm_recovery(active)
@@ -271,3 +271,51 @@ def test_original_staging_object(store, discard, stale):
         finish()
         assert not store.pending_claims(UID)
         assert store.confirmed(SLOT) == (ACTIVE if discard else claim.key)
+
+
+@pytest.mark.parametrize("discard", [True, False])
+@pytest.mark.parametrize("source", ["input", "readback", "reopened"])
+def test_delayed_callback_cannot_mutate_restaged_claim(store, discard, source):
+    original = candidate(1)
+    readback = store.stage_claim(original)
+    selected = {"input": original, "readback": readback, "reopened": store.pending_claims(UID)[0]}[source]
+
+    def delayed():
+        if discard:
+            store.discard_claim(selected, accept_loss_of_access=True)
+        else:
+            store.promote_claim(selected)
+
+    store.discard_claim(readback, accept_loss_of_access=True)
+    fresh = JsonFileKeyStore(store.path).stage_claim(selected)
+    with pytest.raises(Sec2StorageError, match="Stale"):
+        delayed()
+    assert store.pending_claims(UID) == [fresh]
+    assert store.confirmed(SLOT) is None
+    store.promote_claim(fresh)
+    assert store.confirmed(SLOT) == original.key
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_equivalent_paths_share_selection_only_for_same_store(store, discard):
+    subdir = store.path.parent / "subdir"
+    subdir.mkdir(mode=0o700)
+    alias = JsonFileKeyStore(subdir / ".." / store.path.name)
+    other = JsonFileKeyStore(subdir / store.path.name)
+    claim = candidate(1)
+    alias.promote(SLOT, ACTIVE, uid=UID)
+    alias.stage_claim(claim)
+    other.stage_claim(candidate(1))
+
+    def finish(target):
+        if discard:
+            target.discard_claim(claim, accept_loss_of_access=True)
+        else:
+            target.promote_claim(claim)
+
+    with pytest.raises(Sec2StorageError):
+        finish(other)
+    finish(store)
+    assert not alias.pending_claims(UID)
+    assert alias.confirmed(SLOT) == (ACTIVE if discard else claim.key)
+    assert other.pending_claims(UID) == [claim]

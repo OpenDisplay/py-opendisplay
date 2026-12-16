@@ -480,3 +480,16 @@ async def test_full_store_before_commit_preserves_pass(store, peer, monkeypatch)
     assert reopened.confirmed(slot) == C.key
     assert reopened.pending_claims(peer.uid) == [B, A]
     assert reopened.recovery_step(peer.uid) == step
+
+
+@pytest.mark.parametrize("imports", ["A", owner_slot(A.uid)])
+async def test_legacy_login_still_uses_bound_import(store, peer, imports):
+    store.promote(imports, C.key, uid=peer.uid)
+    release = store.owner_update(imports, peer.uid)
+    store.add_candidate(imports, A.key, "import")
+    release(imports, None)
+    store.promote("B", B.key, uid=peer.uid)
+    peer.k_dev = A.key
+    await protected(store, peer)
+    assert peer.handshake_starts == 1
+    assert store.confirmed(imports) == A.key
