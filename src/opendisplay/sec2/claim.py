@@ -465,7 +465,9 @@ class ClaimFlow:
                 self.phase = Phase.READY
                 return False
             pending = PendingClaim(self.uid, challenge.transaction, result.owner)
-            await asyncio.to_thread(self._store.stage_claim, pending)
+            staged = await asyncio.to_thread(self._store.stage_claim, pending)
+            if staged is not None:
+                pending = staged
         # No suspension between the final cancellation/link check and handoff.
         self._check()
         _remaining(click + 14)

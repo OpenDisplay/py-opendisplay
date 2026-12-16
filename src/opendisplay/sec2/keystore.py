@@ -78,14 +78,36 @@ class PendingClaim:
     """A recoverable credential. Never store the code or PAKE state."""
 
     uid: bytes
-    transaction: bytes
+    transaction: bytes = field(repr=False)
     key: bytes = field(repr=False)
+    revision: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         owner_slot(self.uid)
         _check_key(self.key)
         if len(self.transaction) != 28 or self.transaction[:4] == bytes(4):
             raise ValueError("Invalid claim transaction")
+
+
+@dataclass(frozen=True)
+class RecoveryStep:
+    """One selection from the durable pass. A missing transaction denotes the active owner."""
+
+    uid: bytes
+    revision: int
+    key: bytes = field(repr=False)
+    transaction: bytes | None = field(repr=False)
+
+
+def _revision(document: dict[str, Any], slot: str) -> int:
+    return int(document.get("revisions", {}).get(slot, 0))
+
+
+def _invalidate_pass(document: dict[str, Any], slot: str) -> None:
+    # Appends leave existing selections intact. Replacing an owner also invalidates
+    # the active entry of any frozen pass, even if the same key is later restored.
+    document.setdefault("revisions", {})[slot] = _revision(document, slot) + 1
+    document.get("recovery", {}).pop(slot, None)
 
 
 @runtime_checkable
@@ -101,11 +123,11 @@ class ClaimStore(KeyStore, Protocol):
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """All pending transactions for this UID, newest first."""
 
-    def stage_claim(self, claim: PendingClaim) -> None:
+    def stage_claim(self, claim: PendingClaim) -> PendingClaim | None:
         """Atomically retain and read back the exact credential before commit."""
 
     def promote_claim(self, claim: PendingClaim) -> None:
-        """After mutual authentication only, confirm and retire this and older transactions."""
+        """After mutual authentication only, confirm and retire only this transaction."""
 
     def discard_claim(self, claim: PendingClaim, *, accept_loss_of_access: bool) -> None:
         """Discard exactly one transaction after an explicit warning."""
@@ -154,7 +176,7 @@ class PromotionSnapshot:
         return fd
 
     def publish(self, destination: Path) -> None:
-        """Retirement can occur while syncing either temporary file."""
+        """Retirement can occur while syncing the temporary file."""
         with self._lock:
             path = self._path
         if path is None:
@@ -208,12 +230,16 @@ class _DocumentKeyStore:
         with self._locked():
             self._update_locked(name, change)
 
-    def _update_locked(self, name: str, change: Any) -> None:
+    def _update_locked(self, name: str, change: Any, *, owner_change: bool = False) -> None:
         if not name:
             raise ValueError("device name required")
         document = self._document()
         record = document["devices"].get(name) or {"name": name, "uid": None, "confirmed": None, "candidates": []}
+        previous = record.get("uid")
         change(record)
+        if owner_change:
+            for binding in {previous, record.get("uid")} - {None}:
+                _invalidate_pass(document, f"uid:{binding}")
         document["devices"][name] = record
         self._save(document)
 
@@ -274,7 +300,8 @@ class _DocumentKeyStore:
                 and (record.get("uid") or record.get("confirmed"))
             }
 
-        selected = self._document()["devices"]
+        snapshot = self._document()
+        selected = snapshot["devices"]
         verified = owners(selected)
 
         def update(index: str, key: bytes | None) -> None:
@@ -285,7 +312,7 @@ class _DocumentKeyStore:
             with self._locked():
                 document = self._document()
                 devices = document["devices"]
-                if verified != owners(devices):
+                if verified != owners(devices) or (slot and _revision(snapshot, slot) != _revision(document, slot)):
                     return
                 record = devices.get(index, {"name": index, "uid": None, "candidates": []})
                 current = record["candidates"]
@@ -300,6 +327,8 @@ class _DocumentKeyStore:
                     if binding:
                         record["uid"] = binding
                     devices[index] = record
+                if slot:
+                    _invalidate_pass(document, slot)
                 self._save(document)
 
         return update
@@ -318,7 +347,7 @@ class _DocumentKeyStore:
             if uid is not None:
                 record["uid"] = uid.hex()
 
-        self._update_locked(name, change)
+        self._update_locked(name, change, owner_change=True)
 
     def forget(self, name: str) -> None:
         """See :class:`KeyStore`."""
@@ -327,7 +356,10 @@ class _DocumentKeyStore:
 
     def _forget_locked(self, name: str) -> None:
         document = self._document()
-        if document["devices"].pop(name, None) is not None:
+        record = document["devices"].pop(name, None)
+        if record is not None:
+            if record.get("uid"):
+                _invalidate_pass(document, "uid:" + record["uid"])
             self._save(document)
 
     def __repr__(self) -> str:
@@ -441,8 +473,12 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def owner_index(self, uid: bytes) -> str | None:
         """Find a verified UID even if its original named record predates UID indexing."""
+        return self._owner_index(self._document(), uid)
+
+    @staticmethod
+    def _owner_index(document: dict[str, Any], uid: bytes) -> str | None:
         slot = owner_slot(uid)
-        devices = self._document()["devices"]
+        devices = document["devices"]
         if devices.get(slot, {}).get("uid") == uid.hex():
             return slot
         for name, record in devices.items():
@@ -452,13 +488,17 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """Return all pending transactions for one full UID, including after a restart."""
-        rows = self._document().get("pending_claims", {}).get(owner_slot(uid), [])
+        document = self._document()
+        slot = owner_slot(uid)
+        rows = document.get("pending_claims", {}).get(slot, [])
+        revision = _revision(document, slot)
         return [
-            PendingClaim(uid, bytes.fromhex(row["transaction"]), bytes.fromhex(row["key"])) for row in reversed(rows)
+            PendingClaim(uid, bytes.fromhex(row["transaction"]), bytes.fromhex(row["key"]), revision)
+            for row in reversed(rows)
         ]
 
-    def stage_claim(self, claim: PendingClaim) -> None:
-        """Append without evicting another possibly committed key."""
+    def stage_claim(self, claim: PendingClaim) -> PendingClaim:
+        """Append without evicting another possibly committed key and bind the live selection."""
         with self._locked(wait=False):
             self._private()
             document = self._document()
@@ -467,32 +507,108 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 raise Sec2StorageError("Duplicate claim transaction")
             rows.append({"transaction": claim.transaction.hex(), "key": claim.key.hex()})
             self._save(document)
-            if claim not in self.pending_claims(claim.uid):
+            pending = self.pending_claims(claim.uid)
+            if not pending or pending[0] != claim:
                 raise Sec2StorageError("Staged claim did not read back")
+            return pending[0]
 
-    def promote_claim(self, claim: PendingClaim) -> None:
-        """Keep pending through durable owner readback. A later transaction stays pending."""
+    def _active(self, document: dict[str, Any], uid: bytes) -> str | None:
+        index = self._owner_index(document, uid)
+        return document["devices"][index].get("confirmed") if index else None
+
+    def _step(self, document: dict[str, Any], uid: bytes) -> RecoveryStep | None:
+        slot = owner_slot(uid)
+        frozen = document.get("recovery", {}).get(slot)
+        if frozen is None:
+            raise Sec2StorageError("Missing recovery pass")
+        ids, cursor = frozen["ids"], frozen["cursor"]
+        if not isinstance(cursor, int) or not 0 <= cursor <= len(ids):
+            raise Sec2StorageError("Invalid recovery cursor")
+        if cursor == len(ids):
+            return None
+        transaction = ids[cursor]
+        if transaction is None:
+            key = self._active(document, uid)
+        else:
+            rows = document.get("pending_claims", {}).get(slot, [])
+            key = next((row["key"] for row in rows if row["transaction"] == transaction), None)
+        if not key:
+            raise Sec2StorageError("Missing recovery credential")
+        return RecoveryStep(
+            uid, _revision(document, slot), bytes.fromhex(key), bytes.fromhex(transaction) if transaction else None
+        )
+
+    def recovery_step(self, uid: bytes, *, restart: bool = False) -> RecoveryStep | None:
+        """Resume at the saved cursor. Only explicit recovery can restart an exhausted pass."""
         with self._locked(wait=False):
             self._private()
-            slot = owner_slot(claim.uid)
-            pending = self.pending_claims(claim.uid)
-            if claim not in pending:
-                raise Sec2StorageError("Stale claim promotion")
+            slot = owner_slot(uid)
+            document = self._document()
+            passes = document.setdefault("recovery", {})
+            if slot in passes:
+                current = self._step(document, uid)
+                if current is not None or not restart:
+                    return current
+            rows = document.get("pending_claims", {}).get(slot, [])
+            ids = [row["transaction"] for row in reversed(rows)]
+            if self._active(document, uid):
+                ids.insert(0, None)
+            if not ids:
+                return None
+            _invalidate_pass(document, slot)
+            passes[slot] = {"ids": ids, "cursor": 0}
+            step = self._step(document, uid)
+            self._save(document)
+            return step
+
+    def advance_recovery(self, step: RecoveryStep) -> None:
+        """Advance once on a correlated FINISH refusal or explicit user choice."""
+        with self._locked(wait=False):
+            self._private()
+            slot = owner_slot(step.uid)
+            document = self._document()
+            if self._step(document, step.uid) != step:
+                raise Sec2StorageError("Stale recovery step")
+            promotion_check.get()()
+            document["recovery"][slot]["cursor"] += 1
+            document["revisions"][slot] += 1
+            self._save(document)
+
+    def promote_claim(self, claim: PendingClaim) -> None:
+        """Confirm the staged transaction and retire only its matching copy."""
+        self._confirm(RecoveryStep(claim.uid, claim.revision, claim.key, claim.transaction), recovery=False)
+
+    def confirm_recovery(self, step: RecoveryStep) -> None:
+        """Confirm the selected active or pending credential after ordinary authentication."""
+        self._confirm(step, recovery=True)
+
+    def _confirm(self, step: RecoveryStep, *, recovery: bool) -> None:
+        with self._locked(wait=False):
+            self._private()
+            slot = owner_slot(step.uid)
             document = self._document()
             check = promotion_check.get()
             check()
-            document["devices"][slot] = {
-                "name": slot,
-                "uid": claim.uid.hex(),
-                "confirmed": claim.key.hex(),
-                "candidates": [],
-            }
+            if step.revision != _revision(document, slot) or (recovery and self._step(document, step.uid) != step):
+                raise Sec2StorageError("Stale claim promotion")
+            index = self._owner_index(document, step.uid)
+            if step.transaction is not None:
+                rows = document.get("pending_claims", {}).get(slot, [])
+                row = {"transaction": step.transaction.hex(), "key": step.key.hex()}
+                if row not in rows:
+                    raise Sec2StorageError("Stale claim promotion")
+                rows.remove(row)
+                devices = document["devices"]
+                if index and index != slot:
+                    devices[index]["confirmed"] = None
+                record = devices.setdefault(slot, {"name": slot, "candidates": []})
+                record.update(uid=step.uid.hex(), confirmed=step.key.hex())
+                index = slot
+            _invalidate_pass(document, slot)
             self._save(document)
-            if self.uid(slot) != claim.uid or self.confirmed(slot) != claim.key:
+            if not index or self.uid(index) != step.uid or self.confirmed(index) != step.key:
                 raise Sec2StorageError("Verified owner did not read back")
             check()
-            document["pending_claims"][slot] = document["pending_claims"][slot][len(pending) - pending.index(claim) :]
-            self._save(document)
 
     def discard_claim(self, claim: PendingClaim, *, accept_loss_of_access: bool) -> None:
         """Explicit removal may permanently lose access to this display."""
@@ -501,8 +617,18 @@ class JsonFileKeyStore(_DocumentKeyStore):
         with self._locked(wait=False):
             self._private()
             document = self._document()
-            rows = document.get("pending_claims", {}).get(owner_slot(claim.uid), [])
+            slot = owner_slot(claim.uid)
+            rows = document.get("pending_claims", {}).get(slot, [])
             row = {"transaction": claim.transaction.hex(), "key": claim.key.hex()}
             if row in rows:
+                if claim.revision != _revision(document, slot):
+                    raise Sec2StorageError("Stale claim removal")
                 rows.remove(row)
+                frozen = document.get("recovery", {}).get(slot)
+                if frozen and row["transaction"] in frozen["ids"]:
+                    position = frozen["ids"].index(row["transaction"])
+                    frozen["ids"].pop(position)
+                    if position < frozen["cursor"]:
+                        frozen["cursor"] -= 1
+                document.setdefault("revisions", {})[slot] = claim.revision + 1
                 self._save(document)

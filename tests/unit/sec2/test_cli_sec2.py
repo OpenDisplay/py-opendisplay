@@ -522,7 +522,7 @@ def test_cli_waits_for_late_receipt(terminal, peer, tmp_path, capsys, argv, monk
     assert "Ownership unconfirmed" in capsys.readouterr().err
 
 
-def _exit_stalled(directory, operation, stall, *argv):
+def _exit_stalled(directory, operation, *argv):
     patch = pytest.MonkeyPatch()
     device = _claim_peer(patch)
     keys = iter("1004729\n\x1b")
@@ -535,24 +535,20 @@ def _exit_stalled(directory, operation, stall, *argv):
         replace = os.replace
 
         def fail_save(*args, **kwargs):
-            nonlocal stall, worker
+            nonlocal worker
             if device.handshake_starts:
-                stall -= 1
-                if not stall:
-                    worker = threading.current_thread()
-                    raise OSError("promotion save failed")
+                worker = threading.current_thread()
+                raise OSError("promotion save failed")
             return replace(*args, **kwargs)
 
         patch.setattr(os, "replace", fail_save)
 
     def pause(*args, **kwargs):
-        nonlocal stall
         if operation == "unlink":
-            if threading.current_thread() is not worker:
-                return original(*args, **kwargs)
-        elif device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode)):
-            stall -= 1
-        if not stall:
+            stall = threading.current_thread() is worker
+        else:
+            stall = device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode))
+        if stall:
             device.advance(10)
             threading.Event().wait()
         return original(*args, **kwargs)
@@ -562,18 +558,16 @@ def _exit_stalled(directory, operation, stall, *argv):
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-@pytest.mark.parametrize("stall", [1, 2])
 @pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace", "unlink"])
-def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation, stall):
+def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation):
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import sys\nfrom test_cli_sec2 import _exit_stalled\n"
-            "_exit_stalled(sys.argv[1], sys.argv[2], int(sys.argv[3]), *sys.argv[4:])",
+            "_exit_stalled(sys.argv[1], sys.argv[2], *sys.argv[3:])",
             str(tmp_path),
             operation,
-            str(stall),
             *argv,
         ],
         cwd=Path(__file__).parent,
@@ -585,5 +579,5 @@ def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation, stall)
     store = JsonFileKeyStore(tmp_path / "keys.json")
     assert list(tmp_path.iterdir()) == [store.path]
     uid = ClaimPeer().uid
-    (pending,) = store.pending_claims(uid)
-    assert store.confirmed(owner_slot(uid)) == (pending.key if stall == 2 else None)
+    assert len(store.pending_claims(uid)) == 1
+    assert store.confirmed(owner_slot(uid)) is None

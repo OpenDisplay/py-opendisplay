@@ -162,7 +162,7 @@ async def test_store_cases(case, store, peer, monkeypatch):
             assert reopen(store).pending_claims(B.uid) == [new]
         else:
             await protected(store, peer)
-            assert not reopen(store).pending_claims(B.uid)
+            assert reopen(store).pending_claims(B.uid) == [old]
             assert reopen(store).confirmed(owner_slot(B.uid)) == new.key
             await protected(store, peer)
     elif case == "reserved-hello":
@@ -181,17 +181,18 @@ async def test_store_cases(case, store, peer, monkeypatch):
             flow = await dev.security.claim()
             await flow.start()
             assert await flow.submit("004729")
-        assert peer.handshake_starts == 1 and not store.pending_claims(B.uid)
+        assert peer.handshake_starts == 1 and store.pending_claims(B.uid) == [A]
         assert reopen(store).confirmed(owner_slot(B.uid)) == peer.k_dev
     elif case == "promotion-interrupted":
-        store.stage_claim(B)
         peer.k_dev = B.key
         for field in ("uid", "confirmed"):
+            selected = store.stage_claim(B)
             with monkeypatch.context() as patch:
                 patch.setattr(store, field, Mock(return_value=bytes(8)))
                 with pytest.raises(Sec2StorageError):
-                    store.promote_claim(B)
-            assert reopen(store).pending_claims(B.uid) == [B]
+                    store.promote_claim(selected)
+            assert not reopen(store).pending_claims(B.uid)
+            assert reopen(store).confirmed(owner_slot(B.uid)) == B.key
         await protected(store, peer)
         assert not reopen(store).pending_claims(B.uid)
     elif case in ("same-name", "same-mac"):
@@ -299,8 +300,7 @@ async def test_delayed_session_does_not_replace_new_owner(store, peer, monkeypat
     async def delayed(*args, **kw):
         session = await authenticate(*args, **kw)
         newer = reopen(store)
-        newer.stage_claim(B)
-        newer.promote_claim(B)
+        newer.promote_claim(newer.stage_claim(B))
         return session
 
     monkeypatch.setattr(security, "authenticate", delayed)
@@ -370,8 +370,7 @@ async def test_delayed_key_change_keeps_concurrent_credentials(store, peer, monk
             if (operation == "rotate" and data[:3] == b"\x00\x56\x02") or (operation == "unclaim" and not peer.claimed):
                 newer = reopen(store)
                 if concurrent == "replacement":
-                    newer.stage_claim(B)
-                    newer.promote_claim(B)
+                    newer.promote_claim(newer.stage_claim(B))
                 else:
                     newer.add_candidate(slot, C.key, "import")
             return data
@@ -393,7 +392,7 @@ async def test_delayed_key_change_keeps_concurrent_credentials(store, peer, monk
         assert reopen(store).keys_to_try(slot) == [C.key]
 
 
-@pytest.mark.parametrize("stall", ["entry", "owner", "retirement"])
+@pytest.mark.parametrize("stall", ["entry", "owner", "published"])
 async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(store, peer, monkeypatch, stall):
     # Time advances at receipt delivery, after all commit fragments were handed off.
     read = peer.read_response
@@ -408,7 +407,6 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
     promote = store.promote_claim
 
     fsync = os.fsync
-    writes = iter(("owner", "retirement"))
 
     def pause():
         entered.set()
@@ -416,7 +414,7 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
 
     def sync(fd):
         fsync(fd)
-        if stat.S_ISREG(os.fstat(fd).st_mode) and next(writes, None) == stall:
+        if ("owner" if stat.S_ISREG(os.fstat(fd).st_mode) else "published") == stall:
             pause()
 
     def blocked(record):
@@ -443,8 +441,8 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
         finally:
             release.set()
         assert await asyncio.to_thread(finished.wait, 1)
-    assert len(reopen(store).pending_claims(B.uid)) == 1
-    assert reopen(store).confirmed(owner_slot(B.uid)) == (peer.k_dev if stall == "retirement" else None)
+    assert len(reopen(store).pending_claims(B.uid)) == (0 if stall == "published" else 1)
+    assert reopen(store).confirmed(owner_slot(B.uid)) == (peer.k_dev if stall == "published" else None)
     assert list(store.path.parent.iterdir()) == [store.path]
     await protected(store, peer)
 
