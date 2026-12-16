@@ -266,7 +266,7 @@ class BLEConnection:
         # retried attempt reuses this object's queue: an attempt that got as far
         # as starting notifications before failing can have queued a frame that
         # would otherwise be read as the *next* attempt's first response.
-        self._flush_notification_queue("connect retry")
+        self._retire_notifications("connect retry")
 
     async def disconnect(self) -> None:
         """Disconnect from device, releasing notifications first."""
@@ -304,7 +304,7 @@ class BLEConnection:
         # bleak backends invoke disconnected_callback for a caller-initiated
         # disconnect either, so this path must flush on its own rather than rely
         # on _on_disconnect having run.
-        self._flush_notification_queue("disconnect")
+        self._retire_notifications("disconnect")
 
     async def clear_cache(self) -> bool:
         """Clear the GATT services cache for this device.
@@ -392,12 +392,14 @@ class BLEConnection:
         Notifies the owner (e.g. so it can drop stale encryption session state)
         via the registered ``disconnected_callback``.
         """
+        if _client is not self._client:
+            return
         _LOGGER.debug("BLE link to %s dropped", self.mac_address)
         # Flush before notifying the owner: this is the only path guaranteed to
         # run on an *unexpected* drop (device reboot, out of range, proxy reset),
         # where disconnect() is never called and leftovers would otherwise ride
         # into the next connect() on this object.
-        self._flush_notification_queue("link drop")
+        self._retire_notifications("link drop")
         if self._disconnected_callback is not None:
             try:
                 self._disconnected_callback()
@@ -481,6 +483,12 @@ class BLEConnection:
                 return dropped
             dropped.append(self._describe_dropped_frame(frame))
 
+    def _retire_notifications(self, reason: str) -> None:
+        """Wake readers of this client without handing them the next client's frames."""
+        self._flush_notification_queue(reason)
+        self._notification_queue.shutdown(immediate=True)
+        self._notification_queue = asyncio.Queue()
+
     def _flush_notification_queue(self, reason: str) -> int:
         """Discard notifications left over from a link that is gone.
 
@@ -558,26 +566,36 @@ class BLEConnection:
         Raises:
             BLETimeoutError: If no response received within timeout
         """
+        queue = self._notification_queue
+        try:
+            response = await self._read_queue(queue, timeout)
+        except asyncio.QueueShutDown as exc:
+            raise BLEConnectionError("BLE link disconnected") from exc
+        if queue is not self._notification_queue:
+            raise BLEConnectionError("BLE link changed")
+        return response
+
+    async def _read_queue(self, queue: asyncio.Queue[bytes], timeout: float) -> bytes:
         if timeout == 0:
             try:
-                return self._notification_queue.get_nowait()
+                return queue.get_nowait()
             except asyncio.QueueEmpty as exc:
                 raise BLETimeoutError("No queued notification") from exc
         try:
             try:
-                return await asyncio.wait_for(self._notification_queue.get(), timeout=timeout)
+                return await asyncio.wait_for(queue.get(), timeout=timeout)
             except asyncio.TimeoutError:
                 pending = redraw.remaining(*self.redraw_keys)
                 if not pending:
                     raise
                 redraw.notify_waiting()  # the display is noted redrawing: its reply comes after the pass
-                return await asyncio.wait_for(self._notification_queue.get(), timeout=pending)
+                return await asyncio.wait_for(queue.get(), timeout=pending)
         except asyncio.TimeoutError as e:
             # asyncio.wait_for can cancel queue.get() *after* an item was handed
             # to it, silently dropping that item. Re-check synchronously before
             # giving up so a response delivered during cancellation is not lost.
             try:
-                return self._notification_queue.get_nowait()
+                return queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
             raise BLETimeoutError(f"No response received within {timeout}s") from e

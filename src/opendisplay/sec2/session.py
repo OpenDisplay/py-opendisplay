@@ -7,6 +7,7 @@ od-sec2-session.js ``authenticate``.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import secrets
@@ -164,6 +165,7 @@ async def _round(
     *,
     check: Callable[[], None] | None,
     installing: bool,
+    remaining: Callable[[], float] | None,
     invoke: Callable[[], None] | None = None,
 ) -> bytes:
     frame = wire.value(wire.CMD_SEC_AUTH, sub, body)
@@ -175,7 +177,10 @@ async def _round(
     await transport.write_command(frame, response=True)
     if check:
         check()
-    response = await transport.read_response(timeout=TIMEOUT_HANDSHAKE)
+    timeout = min(TIMEOUT_HANDSHAKE, remaining()) if remaining else TIMEOUT_HANDSHAKE
+    # A transport may extend ordinary reads while a redraw is in progress.
+    async with asyncio.timeout(timeout if remaining else None):
+        response = await transport.read_response(timeout=timeout)
     if check:
         check()
     error = wire.parse_sec_error(response)
@@ -192,6 +197,7 @@ async def authenticate(  # pylint: disable=too-many-arguments
     uid: bytes,
     *,
     install: Callable[[], None] | None = None,
+    remaining: Callable[[], float] | None = None,
     _key_pair: tuple[PrivateKey, bytes] | None = None,
     _nc: bytes | None = None,
     require_link: Callable[[], None] | None = None,
@@ -212,7 +218,12 @@ async def authenticate(  # pylint: disable=too-many-arguments
     try:
         hello_body = bytes([wire.VERSION, 86]) + qc + nc
         hello = await _round(
-            transport, wire.AuthSub.HELLO, hello_body, check=require_link, installing=install is not None
+            transport,
+            wire.AuthSub.HELLO,
+            hello_body,
+            check=require_link,
+            remaining=remaining,
+            installing=install is not None,
         )
         dflags, qd, nd = hello[0], hello[1:65], hello[65:81]
         if bool(dflags & wire.DFLAG_INSTALL) != (install is not None) or (install and dflags & wire.DFLAG_KEY_LEGACY):
@@ -224,6 +235,7 @@ async def authenticate(  # pylint: disable=too-many-arguments
             wire.AuthSub.FINISH,
             kdf.kdf(prk, "OD2/auth-c", ta),
             check=require_link,
+            remaining=remaining,
             installing=install is not None,
             invoke=install,
         )

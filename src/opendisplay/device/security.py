@@ -19,10 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Final
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import Event
+from typing import TYPE_CHECKING, Final, Literal
 
 from .. import redraw
 from ..credentials import DeviceKey, LegacyKey
+from ..sec2 import claim as claim_protocol
 from ..sec2 import wire
 from ..sec2.claim import ClaimFlow, OwnershipUnconfirmed
 from ..sec2.errors import DeviceLockedError, Sec2AuthFailedError, Sec2Error, Sec2KeyRequiredError, SecErr
@@ -33,8 +37,11 @@ from ..sec2.keystore import (
     JsonFileKeyStore,
     KeyStore,
     PendingClaim,
+    PromotionSnapshot,
     owner_slot,
     prepare_owner_update,
+    promotion_check,
+    promotion_snapshot,
 )
 from ..sec2.session import Sec2Session, authenticate
 from ..sec2.wire import SecState, SecStatus
@@ -77,6 +84,7 @@ class SecurityView:
         self._claim_flow: ClaimFlow | None = None
         self._claim_opening = False
         self._selected_at: float | None = None
+        self._expected_uid: bytes | None = None
         self._slot: str | None = None
         #: The device's ``ConfigView`` (set by ``Device``): whether the panel shows the key.
         self.config_view: ConfigView | None = None
@@ -113,7 +121,8 @@ class SecurityView:
     async def _authenticate(self, key: bytes, uid: bytes) -> Sec2Session:
         """HELLO/FINISH, retried after a display pass that answers BUSY."""
         keys = self._legacy._redraw_keys()  # pylint: disable=protected-access
-        return await redraw.retry_busy(lambda: authenticate(self._transport(), key, uid), *keys)
+        check = promotion_check.get()
+        return await redraw.retry_busy(lambda: authenticate(self._transport(), key, uid, require_link=check), *keys)
 
     def _note_redraw(self) -> None:
         redraw.mark_redrawing(*self._legacy._redraw_keys())  # pylint: disable=protected-access
@@ -153,10 +162,12 @@ class SecurityView:
         """
         self._claim_flow = None
         self._selected_at = None
+        self._expected_uid = None
         self._status = None
         self._slot = None
         if self._pending_claim:
-            await self._recover(self._pending_claim)
+            with self._live_operation():
+                await self._recover(self._pending_claim)
             return
         third_party = ident is not None and ident.third_party
         if firmware_major < _SEC2_MIN_MAJOR and not third_party:
@@ -197,6 +208,36 @@ class SecurityView:
             else:
                 await self.rotate_key()
 
+    @contextmanager
+    def _live_operation(self) -> Iterator[None]:
+        """Retire to_thread work even when cancellation leaves its worker running."""
+        retired = Event()
+        channel = self._channel()
+        identity = channel.link_identity
+        selected = self._selected_at
+
+        def check() -> None:
+            if (
+                retired.is_set()
+                or channel is not self._channel()
+                or (selected is not None and claim_protocol.claim_time() >= selected + 180)
+            ):
+                raise Sec2Error("Recovery operation ended")
+            channel.require_link(identity)
+
+        snapshot = PromotionSnapshot()
+        publication = promotion_snapshot.set(snapshot)
+        token = promotion_check.set(check)
+        try:
+            check()
+            yield
+            check()
+        finally:
+            retired.set()
+            promotion_check.reset(token)
+            promotion_snapshot.reset(publication)
+            snapshot.cleanup()
+
     async def _recover(self, record: PendingClaim) -> None:
         """Explicitly verify even a transaction outside the ordinary three-key budget."""
         store = self._store
@@ -216,11 +257,15 @@ class SecurityView:
         session = await self._authenticate(record.key, record.uid)
         channel.require_link(identity)
         await asyncio.to_thread(store.promote_claim, selected)
-        channel.require_link(identity)
+        promotion_check.get()()
         self._slot = owner_slot(record.uid)
         self._install(session, record.key, record.uid)
 
     async def _open_session(self, status: SecStatus) -> None:
+        with self._live_operation():
+            await self._login(status)
+
+    async def _login(self, status: SecStatus) -> None:
         uid, store = status.uid, self._store
         if isinstance(store, JsonFileKeyStore) and self._credential is None and store.pending_claims(uid):
             await self._resume(store, uid)
@@ -260,6 +305,7 @@ class SecurityView:
                 elif update is not None:
                     update(name, key)
                 self._slot = name
+            promotion_check.get()()
             self._install(session, key, uid)
             return
         raise Sec2KeyRequiredError(len(keys))
@@ -275,16 +321,14 @@ class SecurityView:
             channel.require_link(identity)
             tried += 1
             try:
-                session = await authenticate(
-                    self._transport(), step.key, uid, require_link=lambda: channel.require_link(identity)
-                )
+                session = await authenticate(self._transport(), step.key, uid, require_link=promotion_check.get())
             except Sec2AuthFailedError:
                 channel.require_link(identity)
                 await asyncio.to_thread(store.advance_recovery, step)
                 continue
             channel.require_link(identity)
             await asyncio.to_thread(store.confirm_recovery, step)
-            channel.require_link(identity)
+            promotion_check.get()()
             self._slot = store.owner_index(uid)
             self._install(session, step.key, uid)
             return
@@ -304,20 +348,58 @@ class SecurityView:
 
     # ── operations ───────────────────────────────────────────────────────────
 
-    async def prepare_selection(self, selected_at: float) -> None:
-        """Fresh selections can begin directly. Check known credentials first."""
+    def _known(self, uid: bytes | None) -> bool:
+        store = self._store
+        if self._credential is not None:
+            return True
+        if not isinstance(store, ClaimStore):
+            return False
+        if uid is None:
+            return (
+                store.has_credentials()
+                if isinstance(store, JsonFileKeyStore)
+                else bool(store.keys_to_try(self._name()))
+            )
+        slot = owner_slot(uid)
+        if store.pending_claims(uid) or store.keys_to_try(slot):
+            return True
+        if isinstance(store, JsonFileKeyStore) and store.owner_index(uid):
+            return True
+        return store.uid(self._name()) == uid and bool(store.keys_to_try(self._name()))
+
+    async def prepare_selection(
+        self, selected_at: float, uid: bytes | None = None, recovery: Literal["restart", "next"] | None = None
+    ) -> None:
+        """Check only the selected UID when the caller already knows it."""
         self._claim_flow = None
         self._selected_at = selected_at
+        self._expected_uid = uid
         self._status = None
         if getattr(self._transport(), "direct_ble", False) is not True:
             raise Sec2Error("Claiming requires direct local BLE")
-        store = self._store
-        if self._credential is not None or isinstance(store, JsonFileKeyStore) and store.has_credentials():
-            status = await self.refresh_status()
-            if status.state == SecState.LOCKED:
-                raise DeviceLockedError(0x54, 0, int(SecErr.LOCKED), "Display locked")
-            if status.state == SecState.CLAIMED:
-                await self._open_session(status)
+        if not recovery and not self._known(uid):
+            return
+        status = await self.refresh_status()
+        if uid is not None and uid != status.uid:
+            raise Sec2Error("Selected display changed")
+        if status.state == SecState.LOCKED:
+            raise DeviceLockedError(0x54, 0, int(SecErr.LOCKED), "Display locked")
+        if recovery:
+            store = self._store
+            if (
+                status.state != SecState.CLAIMED
+                or not isinstance(store, JsonFileKeyStore)
+                or self._credential is not None
+                or not store.pending_claims(status.uid)
+            ):
+                raise Sec2Error("Recovery needs a claimed display and saved candidates")
+            with self._live_operation():
+                step = await asyncio.to_thread(store.recovery_step, status.uid, restart=recovery == "restart")
+                if recovery == "next" and step:
+                    await asyncio.to_thread(store.advance_recovery, step)
+                await self._resume(store, status.uid)
+        elif status.state == SecState.CLAIMED:
+            await self._open_session(status)
 
     async def claim(self, *, selected_at: float, expected_uid: bytes | None = None) -> ClaimFlow:
         """Select once. Supply claim_time() captured before opening the link."""
@@ -343,13 +425,15 @@ class SecurityView:
         check()
         self._claim_opening = True
         try:
+            if self._expected_uid is not None:
+                if expected_uid is not None and self._expected_uid != expected_uid:
+                    raise Sec2Error("Selected display changed")
+                expected_uid = self._expected_uid
+            if self._status is None and expected_uid is not None and self._known(expected_uid):
+                await self.prepare_selection(selected_at, expected_uid)
+                if self.sec2_session_open:
+                    raise Sec2Error("Ownership verified. This display is already claimed")
             status = self._status
-            if (
-                status is None
-                and expected_uid is not None
-                and (self._store.keys_to_try(owner_slot(expected_uid)) or self._store.pending_claims(expected_uid))
-            ):
-                status = await self.refresh_status()
             check()
             if status is not None:
                 if expected_uid is not None and status.uid != expected_uid:
@@ -399,6 +483,7 @@ class SecurityView:
 
         async def reauthenticate(key: bytes) -> Sec2Session:
             session = await self._authenticate(key, uid)
+            promotion_check.get()()
             self._install(session, key, uid)
             return session
 

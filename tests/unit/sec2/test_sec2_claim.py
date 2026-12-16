@@ -365,3 +365,62 @@ async def test_duplicate_suffixes_remain_addressable(monkeypatch):
 
     monkeypatch.setattr(discovery.BleakScanner, "discover", scan)
     assert list((await discovery.discover_devices()).values()) == addresses
+
+
+@pytest.mark.parametrize("seconds", [2, 30])
+@pytest.mark.parametrize("silent", [True, False])
+async def test_install_wait_bound(peer, store, monkeypatch, seconds, silent):
+    from opendisplay.exceptions import OpenDisplayTimeoutError
+
+    read = peer.read_response
+    limits = []
+
+    async def wait(timeout):
+        if peer.written[-1][:2] == b"\0V":
+            limits.append(timeout)
+            if peer.written[-1][2] == 2:
+                if silent:
+                    peer.advance(timeout)
+                    raise OpenDisplayTimeoutError("No notification")
+                peer.advance(timeout - 0.001)
+        return await read(timeout)
+
+    monkeypatch.setattr(peer, "read_response", wait)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        await flow.start()
+        peer.advance(180 - seconds)
+        if silent:
+            with pytest.raises(claim.OwnershipUnconfirmed):
+                await flow.submit("004729")
+            assert store.pending_claims(peer.uid) and not peer.is_connected
+        else:
+            assert await flow.submit("004729")
+        assert limits == [min(5, seconds)] * 2
+
+
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("known", ["other", "pending", "active"])
+async def test_routing_follows_selected_uid(peer, store, custom, known):
+    from unittest.mock import Mock
+
+    from opendisplay.sec2.keystore import ClaimStore, PendingClaim
+
+    uid = bytes(8) if known == "other" else peer.uid
+    record = PendingClaim(uid, b"a" * 28, b"b" * 16)
+    store.stage_claim(record)
+    if known == "active":
+        store.promote_claim(record)
+    if known != "other":
+        peer.k_dev = record.key
+    adapter = Mock(spec=ClaimStore, wraps=store) if custom else store
+    connection = opendisplay.connect(transport=peer, key_store=adapter)
+    connection.select_claim(peer.now, peer.uid)
+    async with connection as dev:
+        if known == "other":
+            flow = await dev.security.claim(selected_at=peer.now)
+            await flow.start()
+            assert peer.written[0][:3] == b"\0Z\x10"
+        else:
+            assert dev.security.sec2_session_open and peer.written[0] == b"\0T"
+            assert not peer.events and not store.pending_claims(uid)

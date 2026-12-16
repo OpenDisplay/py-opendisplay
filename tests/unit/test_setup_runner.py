@@ -129,7 +129,8 @@ class _Dev:
             w.quarantined = w.hold
             w.claim_mode = w.fresh = False
 
-        async def claim(*, selected_at: float) -> _Flow:
+        async def claim(*, selected_at: float, expected_uid: bytes) -> _Flow:
+            assert expected_uid == w.status().uid
             return _Flow(w)
 
         async def rotate_key() -> bytes:

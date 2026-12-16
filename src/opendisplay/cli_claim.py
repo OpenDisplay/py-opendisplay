@@ -7,8 +7,9 @@ import math
 import os
 import select
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 from .cli_common import _console
 from .exceptions import OpenDisplayError
@@ -51,6 +52,7 @@ async def _input(read: Callable[[bool], str], flow: ClaimFlow) -> str:
     read(True)
     _console.print("Ready. Ignore stale images. Type the new six-digit code and press Enter. Esc cancels.")
     typed = ""
+    overflow = 0
     previous = 0
     while True:
         flow.check_active()
@@ -63,11 +65,40 @@ async def _input(read: Callable[[bool], str], flow: ClaimFlow) -> str:
             await asyncio.sleep(0.02)
         elif key in ("\n", "\r"):
             print(file=sys.stderr)
-            return typed
+            return "" if overflow else typed
         elif key in ("\x7f", "\b"):
-            typed = typed[:-1]
-        elif len(typed) < 8:
+            if overflow:
+                overflow -= 1
+            else:
+                typed = typed[:-1]
+        elif len(typed) < 7:
             typed += key
+        else:
+            overflow += 1
+
+
+async def _wait[T](operation: Coroutine[Any, Any, T], read: Callable[[bool], str], flow: ClaimFlow, label: str) -> T:
+    """Keep the original countdown and Escape live through every BLE wait."""
+    task = asyncio.create_task(operation)
+    previous = None
+    try:
+        while not task.done():
+            seconds = math.ceil(flow.remaining)
+            if previous != seconds:
+                print(f"\r{seconds:3}s left   {label}", file=sys.stderr, end="", flush=True)
+                previous = seconds
+            await asyncio.wait((task,), timeout=0.05)
+            if not task.done():
+                read(False)
+                flow.check_active()
+        return task.result()
+    finally:
+        print(file=sys.stderr)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if not task.cancelled():
+                task.result()
 
 
 async def claim_display(flow: ClaimFlow) -> None:
@@ -75,27 +106,17 @@ async def claim_display(flow: ClaimFlow) -> None:
     try:
         with _terminal() as read:
             _console.print("Waiting for the display to draw the code...")
-            await flow.start()
+            await _wait(flow.start(), read, flow, "Preparing")
             while True:
                 code = await _input(read, flow)
                 try:
-                    submission = asyncio.create_task(flow.submit(code))
-                    while not submission.done():
-                        await asyncio.wait((submission,), timeout=0.05)
-                        if not submission.done():
-                            read(False)
-                    if submission.result():
+                    if await _wait(flow.submit(code), read, flow, "Confirming"):
                         return
                 except InvalidClaimCode as exc:
                     _console.print(str(exc))
                     continue
                 finally:
                     del code
-                    if not submission.done():
-                        submission.cancel()
-                        await asyncio.gather(submission, return_exceptions=True)
-                        if not submission.cancelled():
-                            submission.result()
                 _console.print("Code did not match. Try the same display again.")
     except TimeoutError as exc:
         raise OpenDisplayError("Claim timed out") from exc

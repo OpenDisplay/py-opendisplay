@@ -91,7 +91,10 @@ def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     """Register ``claim``, ``unclaim`` and ``rotate-key``."""
     claim = subparsers.add_parser("claim", help="Claim a compatible display over direct BLE and keep its new key")
     _add_device_options(claim)
-    claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args))))
+    recovery = claim.add_mutually_exclusive_group()
+    recovery.add_argument("--recover", metavar="UID", help="Resume recovery or restart an exhausted pass for this UID")
+    recovery.add_argument("--try-next", metavar="UID", help="Try the next saved credential for this UID")
+    claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args), args.recover, args.try_next)))
 
     unclaim_parser = subparsers.add_parser("unclaim", help="Remove a firmware 3.0 display's key (it becomes open)")
     _add_device_options(unclaim_parser)
@@ -164,10 +167,18 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
-async def _claim(kwargs: dict[str, Any]) -> None:
+async def _claim(kwargs: dict[str, Any], recover: str | None = None, try_next: str | None = None) -> None:
     selected = claim_time()
     try:
-        async with connect(**kwargs, claim_selected_at=selected) as dev:
+        uid = recover if recover is not None else try_next
+        if uid is None:
+            connection = connect(**kwargs, claim_selected_at=selected)
+        else:
+            if not re.fullmatch("[0-9a-fA-F]{16}", uid):
+                _error("Recovery requires the 16 hexadecimal digits of the display UID")
+            connection = connect(**kwargs)
+            connection.select_claim(selected, bytes.fromhex(uid), recovery="next" if try_next else "restart")
+        async with connection as dev:
             if dev.security.sec2_session_open:
                 _console.print("Ownership verified. This display is already claimed.")
                 return

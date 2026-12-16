@@ -231,7 +231,12 @@ class ClaimFlow:
         self._staged = staged or pending
         self.check_active()
         session = await authenticate(
-            self._transport, pending.key, pending.uid, require_link=self.check_active, install=self._invoke
+            self._transport,
+            pending.key,
+            pending.uid,
+            require_link=self.check_active,
+            install=self._invoke,
+            remaining=lambda: self.remaining,
         )
         self.check_active()
         token = promotion_check.set(self.check_active)

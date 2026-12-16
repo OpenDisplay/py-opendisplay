@@ -21,6 +21,7 @@ claim, including the CLI, therefore stop locally on that backend. No reset or
 reclaim is needed to update an existing owner.
 
 On a qualified host configure the panel first. Select by address if names collide.
+Setup asks you to select the full UID before connecting to draw a code, including after a restart.
 The selection starts a single 180-second countdown before connection. When Ready
 appears, use only the newly drawn code. Type the six digits into the hidden prompt
 and press Enter. An optional space between triples is allowed. Esc cancels.
@@ -63,6 +64,9 @@ progress).
 
 Capture the selection once. Pass the same timestamp to both calls. This connection
 skips normal profile reads. Known credentials trigger a status check first.
+If you know the UID, create the connection without `claim_selected_at` and call
+`connection.select_claim(selected, uid)` before entering it. This pins the target
+and limits the credential lookup to that UID.
 
 ```python
 from opendisplay import connect
@@ -86,7 +90,10 @@ After **Ownership unconfirmed**, reconnect with the same store. Never repeat
 installation FINISH. While storage is being checked, wait for a later connection.
 On a claimed display the file store resumes its saved pass through the active
 owner and newest pending credentials. Only a matching FINISH refusal advances
-the cursor automatically. After exhaustion, explicitly request
+the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
+to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
+to skip one ambiguous credential without deleting it. UID is the full 16 hex digits.
+In Python, after exhaustion explicitly request
 `store.recovery_step(uid, restart=True)` before reconnecting. To try one
 specific pending record pass `pending_claim=record` to ordinary `connect()`.
 A verified installation retires just its matching pending copy.

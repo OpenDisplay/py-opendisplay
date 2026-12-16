@@ -568,6 +568,8 @@ class Device:
         claim_selected_at: float | None = None,
     ) -> None:
         self._claim_selected_at = claim_selected_at
+        self._claim_uid: bytes | None = None
+        self._recovery: Literal["restart", "next"] | None = None
         self.legacy = legacy
         self._known_config = known_config
         self.security = security if security is not None else SecurityView(legacy)
@@ -652,6 +654,16 @@ class Device:
                 raise
             raise type(err)(f"{err} {redraw.REDRAW_HINT}") from err
 
+    def select_claim(
+        self, selected_at: float, uid: bytes, *, recovery: Literal["restart", "next"] | None = None
+    ) -> None:
+        """Pin a known target before entering this direct BLE connection."""
+        if len(uid) != 8 or self._claim_selected_at is not None:
+            raise ValueError("Select one full eight-byte UID before connecting")
+        self._claim_selected_at = selected_at
+        self._claim_uid = uid
+        self._recovery = recovery
+
     async def __aenter__(self) -> Device:
         if self._claim_selected_at is not None:
             remaining = self._claim_selected_at + 180 - claim_time()
@@ -660,7 +672,7 @@ class Device:
             async with asyncio.timeout(remaining):
                 await self.legacy.__aenter__()
                 try:
-                    await self.security.prepare_selection(self._claim_selected_at)
+                    await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
                 except BaseException:
                     await self.legacy.__aexit__(None, None, None)
                     raise

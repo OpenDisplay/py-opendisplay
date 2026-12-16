@@ -38,6 +38,7 @@ def _patch(monkeypatch: pytest.MonkeyPatch, device: RefDevice) -> list[dict[str,
             encryption_key=kwargs.get("encryption_key"),
         )
 
+    monkeypatch.setattr(cli_setup, "_input", lambda _: "yes")
     monkeypatch.setattr(cli_sec2, "connect", connect)
     monkeypatch.setattr(cli_setup, "connect", connect)
     return calls
@@ -56,7 +57,12 @@ def terminal(monkeypatch):
     termios = pytest.importorskip("termios")
     master, slave = os.openpty()
     saved = termios.tcgetattr(slave)
-    answers = []
+
+    class Answers(list):
+        pass
+
+    answers = Answers()
+    answers.master = master
     show = cli_claim._console.print
 
     def prompt(text, *args, **kwargs):
@@ -376,3 +382,100 @@ def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation):
     uid = ClaimPeer().uid
     assert len(store.pending_claims(uid)) == 1
     assert store.confirmed(owner_slot(uid)) is None
+
+
+def test_setup_requires_fresh_selection_after_resume(monkeypatch, terminal, peer, tmp_path):
+    choices = iter(["yes", "no"])
+    prompts = []
+
+    def select(prompt):
+        prompts.append(prompt)
+        return next(choices)
+
+    monkeypatch.setattr(cli_setup, "_input", select)
+    args = ("setup", "--claim", "--state-file", str(tmp_path / "setup.json"))
+    terminal.append(b"\x1b")
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *args)
+    _run(tmp_path, *args)
+    assert len(prompts) == 2 and all(peer.uid.hex() in prompt for prompt in prompts)
+    assert peer.events.count("draw") == 1
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_overflow_cannot_submit_truncated_input(terminal, peer, tmp_path, argv, capsys):
+    terminal.extend([b"004 729xx\x7f\n", b"004729\n"])
+    _run(tmp_path, *argv)
+    assert peer.attempts == 1 and peer.claimed
+    assert "Enter six digits" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_escape_during_preparing(monkeypatch, terminal, peer, tmp_path, argv, capsys):
+    original = peer.read_response
+
+    async def delay(timeout):
+        if peer.written[-1][:3] == b"\0Z\x10":
+            peer.advance(1)
+            await asyncio.sleep(1)
+        return await original(timeout)
+
+    monkeypatch.setattr(peer, "read_response", delay)
+    show = cli_claim._console.print
+
+    def escape(text, *args, **kwargs):
+        show(text, *args, **kwargs)
+        if "Waiting for the display" in text:
+            os.write(terminal.master, b"\x1b")
+
+    monkeypatch.setattr(cli_claim._console, "print", escape)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    assert "Preparing" in capsys.readouterr().err and not peer.is_connected
+    assert peer.attempts == 0
+
+
+@pytest.mark.parametrize("action", ["--recover", "--try-next"])
+def test_cli_explicit_recovery(peer, tmp_path, action):
+    from opendisplay.sec2.keystore import PendingClaim
+
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    peer.k_dev = b"x" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
+    if action == "--recover":
+        store.advance_recovery(store.recovery_step(peer.uid))
+        with pytest.raises(SystemExit):
+            _run(tmp_path, "claim")
+        assert peer.handshake_starts == 0
+    else:
+        store.stage_claim(PendingClaim(peer.uid, b"b" * 28, b"y" * 16))
+        store.recovery_step(peer.uid)
+    _run(tmp_path, "claim", action, peer.uid.hex())
+    assert peer.handshake_starts == 1 and "start" not in peer.events
+    assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_countdown_during_ready_and_confirming(monkeypatch, terminal, peer, tmp_path, argv, capsys):
+    original = peer.read_response
+
+    async def delay(timeout):
+        if peer.written[-1][:2] == b"\0Z":
+            peer.advance(1)
+            await asyncio.sleep(0.12)
+        return await original(timeout)
+
+    monkeypatch.setattr(peer, "read_response", delay)
+    terminal.append(b"004729\n")
+    _run(tmp_path, *argv)
+    out = capsys.readouterr().err
+    assert "179s left   Preparing" in out and "178s left   Confirming" in out
+    assert peer.claimed
+
+
+async def test_overflow_survives_backspace():
+    from types import SimpleNamespace
+
+    keys = iter("004 729xx\x7f\n")
+    flow = SimpleNamespace(remaining=60, attempts=0, check_active=lambda: None)
+    assert not await cli_claim._input(lambda flush: "" if flush else next(keys), flow)

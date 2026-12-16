@@ -168,7 +168,19 @@ async def test_store_cases(case, store, peer, monkeypatch):
     elif case == "draft-upgrade":
         for upgraded in (False, True):
             copy = JsonFileKeyStore(store.path.parent / f"{upgraded}.json")
-            copy.stage_claim(A)
+            # Format written before the draft Commit, with no receipt or recovery pass.
+            copy.path.write_text(
+                json.dumps(
+                    {
+                        "format": 1,
+                        "devices": {},
+                        "pending_claims": {
+                            owner_slot(A.uid): [{"transaction": A.transaction.hex(), "key": A.key.hex()}]
+                        },
+                    }
+                )
+            )
+            copy.path.chmod(0o600)
             peer.k_dev = A.key
             if not upgraded:
                 from refdevice import RefDevice
@@ -492,3 +504,66 @@ async def test_legacy_login_still_uses_bound_import(store, peer, imports):
     await protected(store, peer)
     assert peer.handshake_starts == 1
     assert store.confirmed(imports) == A.key
+
+
+@pytest.mark.parametrize(
+    ("path", "stop"),
+    [
+        (path, stop)
+        for path in ("advance", "confirm", "explicit", "manual")
+        for stop in ("cancel", "disconnect", "expire")
+        if (path, stop) != ("explicit", "expire")
+    ],
+)
+async def test_retired_recovery_cannot_publish(path, stop, store, peer, monkeypatch):
+    from opendisplay.exceptions import OpenDisplayError
+    from opendisplay.sec2.keystore import PromotionSnapshot
+
+    peer.k_dev = A.key if path == "advance" else B.key
+    store.stage_claim(B)
+    store.recovery_step(B.uid)
+    before = store.path.read_bytes()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    publish = PromotionSnapshot.publish
+
+    def pause(snapshot, destination):
+        entered.set()
+        try:
+            assert release.wait(5)
+            publish(snapshot, destination)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(PromotionSnapshot, "publish", pause)
+
+    kwargs = {}
+    if path == "explicit":
+        kwargs["pending_claim"] = B
+    elif path == "manual":
+        kwargs["encryption_key"] = B.key
+    if stop == "expire":
+        kwargs["claim_selected_at"] = peer.now
+        monkeypatch.setattr(opendisplay.device.api, "claim_time", lambda: peer.now)
+
+    async def connect():
+        async with opendisplay.connect(transport=peer, key_store=store, **kwargs):
+            pytest.fail("retired session installed")
+
+    task = asyncio.create_task(connect())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        if stop == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif stop == "disconnect":
+            await peer.disconnect()
+        else:
+            peer.advance(180)
+    finally:
+        release.set()
+    if stop != "cancel":
+        with pytest.raises(OpenDisplayError):
+            await task
+    assert await asyncio.to_thread(finished.wait, 3)
+    assert store.path.read_bytes() == before

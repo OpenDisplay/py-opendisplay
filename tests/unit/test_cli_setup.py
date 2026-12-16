@@ -48,13 +48,14 @@ def _answers(monkeypatch: pytest.MonkeyPatch, *typed: str) -> list[str]:
     return prompts
 
 
-def test_claim_requests_cannot_use_the_generic_prompt() -> None:
+def test_claim_code_cannot_use_the_generic_prompt(monkeypatch) -> None:
     from opendisplay.setup import requests as rq
 
     args = _args(["setup", "--device", "OD1", "--claim"])
-    for request in (rq.NeedClaimSelection("OD1"), rq.NeedClaimCode()):
-        with pytest.raises(cli_setup.SetupError, match="live terminal session"):
-            cli_setup._answer(request, args)
+    monkeypatch.setattr(cli_setup, "_input", lambda _: "yes")
+    assert cli_setup._answer(rq.NeedClaimSelection("OD1"), args)
+    with pytest.raises(cli_setup.SetupError, match="live terminal session"):
+        cli_setup._answer(rq.NeedClaimCode(), args)
 
 
 def test_the_key_choice_options() -> None:
