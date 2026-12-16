@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
-from concurrent.futures import Future, wait
-from contextvars import copy_context
 from pathlib import Path
-from threading import Thread
 from typing import Any, Final
 
 from .cli_claim import claim_display
@@ -24,7 +21,8 @@ from .cli_common import (
 from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
-from .sec2.keystore import JsonFileKeyStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
+from .sec2.claim import claim_time
+from .sec2.keystore import JsonFileKeyStore
 
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
 _EXPORT_PROMPT: Final = (
@@ -45,44 +43,11 @@ def _input(prompt: str) -> str:
         return ""
 
 
-class _CliKeyStore(JsonFileKeyStore):
-    """Keep a stalled live promotion out of asyncio.run's executor shutdown wait."""
-
-    def promote_claim(self, claim: PendingClaim) -> None:
-        context = copy_context()
-        if promotion_check not in context:
-            super().promote_claim(claim)
-            return
-        check = promotion_check.get()
-        snapshot = PromotionSnapshot()
-        context.run(promotion_snapshot.set, snapshot)
-        result: Future[None] = Future()
-        promote = super().promote_claim
-
-        def worker() -> None:
-            try:
-                context.run(promote, claim)
-            except BaseException as exc:
-                result.set_exception(exc)
-            else:
-                result.set_result(None)
-
-        # The file store rechecks retirement after each temporary file sync,
-        # before atomic replace. Only the wait for its result ends on Esc.
-        Thread(target=worker, daemon=True).start()
-        try:
-            while not wait([result], timeout=0.05).done:
-                check()
-            result.result()
-        finally:
-            snapshot.cleanup()
-
-
 def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     kwargs = _device_kwargs(args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls)
     names = {"mac_address": "address", "device_name": "name"}
     out = {names.get(k, k): v for k, v in kwargs.items()}
-    out["key_store"] = _CliKeyStore(Path(args.key_store))
+    out["key_store"] = JsonFileKeyStore(Path(args.key_store))
     return out
 
 
@@ -90,7 +55,10 @@ def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     """Register ``claim``, ``unclaim`` and ``rotate-key``."""
     claim = subparsers.add_parser("claim", help="Claim a compatible display over direct BLE and keep its new key")
     _add_device_options(claim)
-    claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args))))
+    recovery = claim.add_mutually_exclusive_group()
+    recovery.add_argument("--recover", metavar="UID", help="Resume recovery or restart an exhausted pass for this UID")
+    recovery.add_argument("--try-next", metavar="UID", help="Try the next saved credential for this UID")
+    claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args), args.recover, args.try_next)))
 
     unclaim_parser = subparsers.add_parser("unclaim", help="Remove a firmware 3.0 display's key (it becomes open)")
     _add_device_options(unclaim_parser)
@@ -163,13 +131,24 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
-async def _claim(kwargs: dict[str, Any]) -> None:
+async def _claim(kwargs: dict[str, Any], recover: str | None = None, try_next: str | None = None) -> None:
+    selected = claim_time()
     try:
-        async with connect(**kwargs) as dev:
+        uid = recover if recover is not None else try_next
+        if uid is None:
+            connection = connect(**kwargs, claim_selected_at=selected)
+        else:
+            if not re.fullmatch("[0-9a-fA-F]{16}", uid):
+                _error("Recovery requires the 16 hexadecimal digits of the display UID")
+            connection = connect(**kwargs)
+            connection.select_claim(selected, bytes.fromhex(uid), recovery="next" if try_next else "restart")
+        async with connection as dev:
             if dev.security.sec2_session_open:
                 _console.print("Ownership verified. This display is already claimed.")
                 return
-            await claim_display(await dev.security.claim())
+            await claim_display(await dev.security.claim(selected_at=selected))
+    except TimeoutError:
+        _error("Claim timed out")
     except OpenDisplayError as exc:
         _handle_ble_error(exc)
     _console.print(f"Display claimed; its key is in [bold]{kwargs['key_store'].path}[/bold]. Keep that file safe.")

@@ -10,42 +10,38 @@ Two security schemes exist:
 
 ## Claiming a display over BLE
 
-New claims require compatible firmware that reports the OpenDisplay 3.0 §15 claim
-profile 01/01 on the connected link. Update older firmware first. If your target has
-no compatible build, new claiming is unavailable. Existing owners can continue to
-authenticate with their saved SEC2 keys.
+New claims require profile 02, suite 01 and direct BLE. Before upgrading, verify
+access with your saved owner key on a qualified transport. Login and recovery
+need single Write Requests of 86 bytes, notifications of 85 bytes and ATT MTU 89.
+Claim and installation need 101, 97 and 104 respectively. The transport's async
+`whole_value_limits()` must return the three effective limits for the subscribed
+connection or `None` if unknown. An MTU alone cannot establish those guarantees.
+The bundled Bleak backend cannot currently establish all three. SEC2 login and
+claim, including the CLI, therefore stop locally on that backend. No reset or
+reclaim is needed to update an existing owner.
 
-Configure the panel over BLE first or use a working factory configuration. Run
-`opendisplay claim --device OD4064C9` or `opendisplay setup --device OD4064C9 --claim`.
-Press **1** to select the eligible display. When Ready appears, type the six digits
-on the panel into the hidden prompt and press Enter. Esc cancels at either prompt.
-The display can take a minute to draw.
-The first two mismatches allow another entry on the same link and code. A third
-ends the attempt. The display grants 120 seconds at Ready. The host reserves two
-seconds for delivery and allows at least 30 seconds after each correction prompt.
-
-Both commands wait five seconds from the first possible Commit write for storage
-and five more for recovery. These are local timers. **Ownership unconfirmed**
-means the key is still pending. Leave the command open to continue checking, or
-press Esc to exit and reconnect later with the same key store. Never resend Commit.
-A separate ownership check before selection can take up to 364 seconds. If its
-update is lost or recovery is required, request a fresh check explicitly.
+On a qualified host configure the panel first. Select by address if names collide.
+Setup asks you to select the full UID before connecting to draw a code, including after a restart.
+The selection starts a single 180-second countdown before connection. When Ready
+appears, use only the newly drawn code. Type the six digits into the hidden prompt
+and press Enter. An optional space between triples is allowed. Esc cancels.
+The first two mismatches allow an immediate correction on the same link and draw.
 
 The built-in file store requires Linux, a private account-owned file and a directory
 only its owner can write. The default path is `~/.config/opendisplay/keys.json`.
 Owner keys are plaintext. Protect the file and backups. The code is never stored.
 On exit the CLI removes any unpublished key snapshot. If the local filesystem
 hangs during removal, exit can still block until the filesystem responds.
-Use the host's local BlueZ adapter. Proxy and unknown routes are refused.
-
-SPAKE2 uses CFFI in ABI mode with the public OpenSSL 3 API. Linux needs
-`libcrypto.so.3`. Windows CPython can use its bundled `DLLs/libcrypto-3.dll` with
-local WinRT and a caller-supplied durable, account-private `ClaimStore`. The
-built-in file store cannot verify Windows access controls and disables new claims
-there. Other providers and macOS are unsupported for new claims. Existing SEC2
-sessions do not require this provider. Native timing, host access controls and
-connected BLE behavior still require qualification. Python cannot guarantee
+New claims need a clock that includes sleep and the OpenSSL 3 API through CFFI.
+Linux provides CLOCK_BOOTTIME and needs libcrypto.so.3. Python cannot guarantee
 erasure of immutable temporary values.
+
+Ordinary UID-based owner login and atomic updates via `owner_update` work
+without recovery support. Custom claim stores must persist the recovery pass, cursor and revision through
+`recovery_step`, `pause_recovery`, `advance_recovery` and `confirm_recovery`.
+A paused-only lookup requires an existing pause on the current record. Advance
+clears that pause. Confirmation retires the pass in the same save as the key and
+returns the verified record index, including any historical name still in use.
 
 Custom claim stores must implement `owner_update(name, uid)` by taking a snapshot
 of the relevant owner and candidate records. Its callback receives the selected
@@ -71,68 +67,47 @@ the OpenDisplay standard says: a display that is not open still refuses the comm
 those refusals raise `AuthenticationRequiredError` (needs a session) or `ClaimModeError` (setup in
 progress).
 
-### Migrating the Python claim API
+### Python claim API
 
-Replace `begin()`, `exchange_nonces()` and `confirm()` with `start()` and `submit()`.
-Remove button callbacks and claim-mode checks. Only an explicit selection may call
-`start()`. If selection precedes connection, take the timestamp before connecting.
-Use your trusted UI to collect the code privately.
+Capture the selection once. Pass the same timestamp to both calls. This connection
+skips normal profile reads. Known credentials trigger a status check first.
+If you know the UID, create the connection without `claim_selected_at` and call
+`connection.select_claim(selected, uid)` before entering it. This pins the target
+and limits the credential lookup to that UID.
 
 ```python
-import opendisplay
+from opendisplay import connect
 from opendisplay.sec2.claim import InvalidClaimCode, claim_time
-from opendisplay.sec2.keystore import JsonFileKeyStore
 
-store = JsonFileKeyStore()
 selected = claim_time()
-async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
-    flow = await dev.security.claim(selected_at=selected)
-    try:
-        refusal = await flow.start()
-        if refusal is None:
-            while True:
-                code = await private_code_field(flow.remaining)
-                try:
-                    if await flow.submit(code):
-                        break
-                except InvalidClaimCode:
-                    continue
-            await dev.display.show(image)
-        else:
-            show_availability(refusal.reason, refusal.wait_s)
-    finally:
-        await flow.abort()
+async with connect(transport=adapter, key_store=store, claim_selected_at=selected) as dev:
+    if not dev.security.sec2_session_open:
+        flow = await dev.security.claim(selected_at=selected)
+        await flow.start()
+        while True:
+            code = await hidden_input(flow.remaining)
+            try:
+                if await flow.submit(code):
+                    break
+            except InvalidClaimCode:
+                continue
 ```
 
-`dev.security.claim()` performs discovery only. To display availability before
-selection, omit `selected_at` and read `flow.availability`. While the picker is
-visible, await `flow.refresh()` for busy, checking, temporarily unavailable or
-cooldown results. Stop on `recovery_required` or timeout. A fresh user selection
-can start an eligible display. `flow.phase` tracks drawing, input, verification
-and completion. `submit()` returns `False` only for a retryable mismatch and
-`True` after mutual authentication installs a live SEC2 session. Local input
-errors spend no attempt. A refusal or terminal error never starts another claim.
-
-The host atomically stages a credential before commit. After ten seconds without
-confirmation, `submit()` raises `OwnershipUnconfirmed`. If `flow.reconciling` is
-true, keep the connection open and await `flow.wait_for_verification()` to observe
-the final result, or leave the connection context immediately. The original exchange
-keeps the command lock and polls until 30 seconds from submission. A handshake
-already in progress gets its full window. `flow.recovery_wait` marks the second
-five-second wait. `flow.missed_poll_target` flags a Commit send lasting over a second.
-
-With the default `SetupRun` driver, catch `OwnershipUnconfirmed` and check
-`run.confirming_claim`. If true, call `run_until_input()` again with the same
-device factory to await the live result, or call `await run.abort_claim()` to
-close the link. Do not submit another code.
-
-For later verification, reconnect with the same store. For explicit
-recovery, choose a record from `store.pending_claims(uid)` and pass it as
-`pending_claim=record` to `connect()`. This tries only that transaction for the
-original eight-byte UID. A verified replacement can retire older pending copies
-for that UID. **Discarding a pending key can permanently lose access.** Only
-after an explicit user decision call
-`store.discard_claim(record, accept_loss_of_access=True)`.
+After **Ownership unconfirmed**, reconnect with the same store. Never repeat
+installation FINISH. While storage is being checked, wait for a later connection.
+On a claimed display the file store resumes its saved pass through the active
+owner and newest pending credentials. Only a matching FINISH refusal advances
+the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
+to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
+after an ordinary AUTH_FAILED reply that could not be matched to FINISH. This
+requires a qualified link and skips only the paused credential without deleting
+it. UID is the full 16 hex digits.
+In Python, after exhaustion explicitly request
+`store.recovery_step(uid, restart=True)` before reconnecting. To try one
+specific pending record pass `pending_claim=record` to ordinary `connect()`.
+A verified installation retires just its matching pending copy.
+**Discarding a pending key can permanently lose access.** Only after explicit
+confirmation call `store.discard_claim(record, accept_loss_of_access=True)`.
 
 Verified keys use `uid:` followed by the full UID in hexadecimal as their store
 index, including for `key export --device uid:000102aabbccddff`. Advertised names

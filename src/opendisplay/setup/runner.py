@@ -28,6 +28,7 @@ from epaper_dithering import DitherMode
 from PIL import Image, ImageDraw
 
 from .. import redraw
+from ..device.api import Device
 from ..device.config_write import warn_flash_config_counts
 from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
@@ -43,7 +44,7 @@ from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
-from ..sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, claim_time
+from ..sec2.claim import ClaimFlow, InvalidClaimCode, claim_time
 from ..sec2.errors import ClaimQuarantinedError
 from ..sec2.wire import DFLAG_HOLD, SecState
 from . import requests as rq
@@ -132,7 +133,6 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self._panel: int | None = None
         self._accepted: set[str] = set()
         self._claim_code: str | None = None
-        self._confirming = False
         self._selection: tuple[str, float] | None = None
         self._live: tuple[AsyncExitStack, Any] | None = None  # the claim link and its device
         self._live_flow: Any = None
@@ -313,8 +313,6 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 caller's own; called again for every step.
 
         Raises:
-            OwnershipUnconfirmed: Call again to await live verification when ``confirming_claim``
-                is true, or use ``abort_claim()`` to leave the connection.
             SetupError: The setup cannot go on (see the message); the run can be saved and resumed.
         """
         if self._stop_pending:
@@ -327,13 +325,21 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 self.pending = retry
                 return retry
         last: Step | None = None
+        step: Step | None
         for _ in range(_MAX_STEPS):
             async with AsyncExitStack() as stack:
-                try:
+                if self._selection is not None:
+                    uid, selected = self._selection
+                    self._selection = None
+                    connection = device_factory()
+                    if isinstance(connection, Device):
+                        connection.select_claim(selected, bytes.fromhex(uid))
+                    dev = await stack.enter_async_context(connection)
+                    step = Step.CLAIM
+                    request = await self._claim(dev, uid, selected)
+                else:
                     dev = await self._open_for_step(stack, device_factory)
                     step, request = await self._next(dev, stack.aclose)
-                finally:
-                    self._selection = None
                 if isinstance(request, rq.NeedClaimCode):
                     self._live = (stack.pop_all(), dev)
             if step is None or request is not None:
@@ -417,10 +423,10 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         if step is Step.VERIFY_PANEL:
             return await self._verify(dev)
         if step is Step.CLAIM:
-            if self.on_claim is not None:
-                await self.on_claim(await dev.security.claim())
-                return None
-            return await self._claim(dev)
+            status = dev.security.status
+            if not status:
+                raise SetupError("Compatible SEC2 firmware required")
+            return rq.NeedClaimSelection(status.uid.hex())
         if step is Step.ROTATE_KEY:
             await dev.security.rotate_key()
             return None
@@ -631,28 +637,19 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             detail="The display shows bands, left to right: " + ", ".join(names) + ". Do they look right?",
         )
 
-    async def _claim(self, dev: Any) -> rq.Request:
+    async def _claim(self, dev: Any, uid: str, selected: float) -> rq.Request | None:
         status = dev.security.status
-        if not status:
-            raise SetupError("Compatible SEC2 firmware required")
-        if self._selection is None:
-            return rq.NeedClaimSelection(status.uid.hex())
-        uid, selected = self._selection
-        if uid != status.uid.hex():
+        if status and uid != status.uid.hex():
             raise SetupError("Selected display changed")
-        flow = await dev.security.claim(selected_at=selected)
-        if uid != flow.uid.hex():
-            raise SetupError("Selected display changed")
-        refusal = await flow.start()
-        if refusal:
-            raise SetupError(f"Claim unavailable ({refusal.reason.name}, wait {refusal.wait_s}s)")
+        if dev.security.sec2_session_open:
+            return None
+        flow = await dev.security.claim(selected_at=selected, expected_uid=bytes.fromhex(uid))
+        if self.on_claim is not None:
+            await self.on_claim(flow)
+            return None
+        await flow.start()
         self._live_flow = flow
         return rq.NeedClaimCode(remaining_s=flow.remaining)
-
-    @property
-    def confirming_claim(self) -> bool:
-        """The previous submission is awaiting its final result on the live setup link."""
-        return self._confirming
 
     async def abort_claim(self) -> None:
         """Close the live setup link when the input UI is dismissed."""
@@ -660,7 +657,6 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             stack, _ = self._live
             self._live = None
             self._claim_code = None
-            self._confirming = False
             self.pending = None
             try:
                 await self._live_flow.abort()
@@ -674,25 +670,18 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         stack, _ = self._live
         flow = self._live_flow
         code, self._claim_code = self._claim_code, None
-        if code is None and not self._confirming:
+        if code is None:
             return rq.NeedClaimCode(remaining_s=flow.remaining, retry=bool(flow.attempts))
         try:
             try:
-                verified = await flow.wait_for_verification() if self._confirming else await flow.submit(code)
+                verified = await flow.submit(code)
             except InvalidClaimCode:
                 return rq.NeedClaimCode(remaining_s=flow.remaining, retry=True)
             if not verified:
                 return rq.NeedClaimCode(remaining_s=flow.remaining, retry=True)
-        except OwnershipUnconfirmed:
-            if flow.reconciling:
-                self._confirming = True
-            else:
-                await self.abort_claim()
-            raise
         except BaseException:
             await self.abort_claim()
             raise
-        self._confirming = False
         self._live = self._live_flow = None
         await stack.aclose()
         return None

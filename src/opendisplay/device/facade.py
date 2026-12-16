@@ -345,11 +345,12 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         exc_tb: object,
     ) -> None:
         """Disconnect from device."""
-        if self._connection is not None:
-            await self._conn.disconnect()
-        # Forget the session so a reused device object re-authenticates cleanly.
-        if self._attached_channel is not None:
-            self._attached_channel.reset()
+        try:
+            if self._connection is not None:
+                await self._conn.disconnect()
+        finally:
+            if self._attached_channel is not None:
+                self._attached_channel.reset()
 
     @property
     def _conn(self) -> Transport:
@@ -360,7 +361,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     async def _resolve_name(self) -> None:
         """Resolve ``device_name`` to an address by scanning; keep scanning while it is noted redrawing."""
-        from ..discovery import discover_devices  # pylint: disable=import-outside-toplevel
+        from ..discovery import discover_devices, unique_address  # pylint: disable=import-outside-toplevel
 
         name = self._device_name
         pending = redraw.remaining(name)
@@ -371,7 +372,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
             scan = min(self._discovery_timeout, pending) if pending else self._discovery_timeout
             devices = await discover_devices(timeout=scan)
             if name in devices:
-                self.mac_address = devices[name]
+                self.mac_address = unique_address(devices, name)
                 redraw.link(name, self.mac_address)
                 _LOGGER.info("Resolved device name '%s' to MAC address %s", name, self.mac_address)
                 return

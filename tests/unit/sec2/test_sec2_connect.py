@@ -12,6 +12,7 @@ from opendisplay import DeviceKey, LegacyKey, OpenDisplayDevice
 from opendisplay.exceptions import NoStoredConfigError, Sec2RequiredError
 from opendisplay.models.profile import Generation
 from opendisplay.sec2 import errors
+from opendisplay.sec2.claim import claim_time
 from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore, owner_slot
 from opendisplay.sec2.wire import SecState
 
@@ -135,7 +136,7 @@ async def test_claim_rotate_and_unclaim_through_device_security(tmp_path) -> Non
     store = JsonFileKeyStore(tmp_path / "keys.json")
 
     async with opendisplay.connect(transport=device, key_store=store) as dev:
-        flow = await dev.security.claim()
+        flow = await dev.security.claim(selected_at=claim_time())
         await flow.start()
         assert await flow.submit("004729")
         assert dev.security.sec2_session_open and device.claimed
@@ -168,7 +169,7 @@ async def test_claiming_needs_a_key_store() -> None:
 
     async with opendisplay.connect(transport=device) as dev:
         with pytest.raises(ValueError, match="key store"):
-            await dev.security.claim()
+            await dev.security.claim(selected_at=claim_time())
 
 
 async def test_a_2x_key_on_a_claimed_3_0_device_through_the_old_api_is_typed() -> None:

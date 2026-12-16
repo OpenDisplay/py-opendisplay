@@ -40,8 +40,10 @@ from ..models.profile import DeviceProfile, build_profile, find_drive_mode
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
+from ..sec2.claim import claim_time
 from ..sec2.keystore import KeyStore, PendingClaim
 from ..sec2.wire import SecState
+from ..transport.connection import disconnect_link
 from .drive_write import (
     RectWrite,
     drive_frame_key,
@@ -564,7 +566,11 @@ class Device:
         security: SecurityView | None = None,
         *,
         known_config: GlobalConfig | None = None,
+        claim_selected_at: float | None = None,
     ) -> None:
+        self._claim_selected_at = claim_selected_at
+        self._claim_uid: bytes | None = None
+        self._recovery: Literal["restart", "next"] | None = None
         self.legacy = legacy
         self._known_config = known_config
         self.security = security if security is not None else SecurityView(legacy)
@@ -649,7 +655,36 @@ class Device:
                 raise
             raise type(err)(f"{err} {redraw.REDRAW_HINT}") from err
 
+    def select_claim(
+        self, selected_at: float, uid: bytes, *, recovery: Literal["restart", "next"] | None = None
+    ) -> None:
+        """Pin a known target before entering this direct BLE connection."""
+        if len(uid) != 8 or self._claim_selected_at is not None:
+            raise ValueError("Select one full eight-byte UID before connecting")
+        self._claim_selected_at = selected_at
+        self._claim_uid = uid
+        self._recovery = recovery
+
     async def __aenter__(self) -> Device:
+        if self._claim_selected_at is not None:
+            remaining = self._claim_selected_at + 180 - claim_time()
+            if not 0 < remaining <= 180:
+                raise OpenDisplayTimeoutError("Invalid or expired claim selection")
+            async with asyncio.timeout(remaining):
+                try:
+                    await self.legacy.__aenter__()
+                except asyncio.CancelledError:
+                    # A cancellation during notification setup can leave a live client.
+                    transport = self.legacy._connection  # pylint: disable=protected-access
+                    if transport is not None:
+                        await disconnect_link(transport, 0)
+                    raise
+                try:
+                    await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
+                except BaseException:
+                    await self.__aexit__(None, None, None)
+                    raise
+            return self
         await self.legacy.__aenter__()
         try:
             try:
@@ -670,9 +705,7 @@ class Device:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        try:
-            await self.security.close_claim()
-        finally:
+        if not await self.security.close_claim():
             await self.legacy.__aexit__(None, None, None)
 
 
@@ -690,6 +723,7 @@ def connect(  # pylint: disable=too-many-arguments
     timeout: float = 10.0,
     key_store: KeyStore | None = None,
     pending_claim: PendingClaim | None = None,
+    claim_selected_at: float | None = None,
     rotate_legacy_key: bool = True,
     config: GlobalConfig | None = None,
 ) -> Device:
@@ -712,6 +746,7 @@ def connect(  # pylint: disable=too-many-arguments
         timeout: Link operation timeout in seconds.
         key_store: Where firmware 3.0 device keys live: tried on connect (at most three), and
             where a claim or a rotation keeps its new key. See ``opendisplay.sec2.keystore``.
+        claim_selected_at: Original claim_time() before opening the direct BLE link. Skip normal profile reads.
         pending_claim: Recover only this stored transaction on its original UID over BLE.
         rotate_legacy_key: Rotate a key that a 3.0 device migrated from 2.x to a
             device-generated one after the first session (needs ``key_store``; default True).
@@ -747,4 +782,4 @@ def connect(  # pylint: disable=too-many-arguments
         pending_claim=pending_claim,
         rotate_legacy_key=rotate_legacy_key,
     )
-    return Device(legacy, security, known_config=config)
+    return Device(legacy, security, known_config=config, claim_selected_at=claim_selected_at)

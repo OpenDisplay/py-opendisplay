@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from bleak.backends.characteristic import BleakGATTCharacteristic
     from bleak.backends.device import BLEDevice
 
+    from .base import Transport
+
 _LOGGER = logging.getLogger(__name__)
 
 # Bounded number of clear-cache-and-rediscover retries on a stale-GATT-cache
@@ -26,14 +29,33 @@ _LOGGER = logging.getLogger(__name__)
 # genuinely broken link drops instead of looping.
 MAX_CACHE_RETRIES = 2
 
-# Ceiling on closing a client whose link already dropped (see disconnect()).
+# Bound each teardown step even when the backend never confirms a dropped link.
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
 
 
-class _ClaimFrame(bytes):
-    """Stamp claim frames at notification delivery, including time queued behind the Start write."""
+_disconnects: set[asyncio.Task[None]] = set()
 
-    arrived: float
+
+async def disconnect_link(transport: Transport, remaining: float | None) -> None:
+    """Keep the original disconnect alive after the foreground budget expires."""
+    identity = getattr(transport, "link_identity", transport)
+
+    async def close() -> None:
+        if identity == getattr(transport, "link_identity", transport):
+            with contextlib.suppress(Exception):
+                await transport.disconnect()
+
+    task = asyncio.create_task(close())
+    _disconnects.add(task)
+    task.add_done_callback(_disconnects.discard)
+    await asyncio.wait((task,), timeout=remaining)
+
+
+async def drain_disconnects(timeout: float) -> None:
+    """Give pending disconnects on this loop a chance to finish before CLI shutdown."""
+    pending = [task for task in _disconnects.copy() if task.get_loop() is asyncio.get_running_loop()]
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
 
 
 class BLEConnection:
@@ -77,6 +99,7 @@ class BLEConnection:
         self.max_attempts = max_attempts
         self.use_services_cache = use_services_cache
         self._disconnected_callback = disconnected_callback
+        self._disconnect_notified = False
 
         self._client: BleakClient | None = None
         self._notification_queue: asyncio.Queue[bytes] = asyncio.Queue()
@@ -224,93 +247,54 @@ class BLEConnection:
             disconnected_callback=self._on_disconnect,
         )
 
+        self._disconnect_notified = False
         _LOGGER.debug("Connected to %s", self.mac_address)
 
         # Start notifications
         await self._setup_notifications()
 
-    async def _stop_notifications(self) -> None:
-        """Best-effort release of the notification subscription (and its BlueZ
-        watcher) for the current client.
-
-        Called before every disconnect so the watcher is released even if the
-        subsequent ACL disconnect raises or is flaky. A disconnect that fails
-        while notifications are still registered is the watcher-leak precondition:
-        stopping notifications first makes nulling the client reference afterwards
-        safe. Never raises.
-        """
-        client = self._client
-        char = self._notification_characteristic
-        if client is None or char is None or not client.is_connected:
-            return
-        try:
-            await client.stop_notify(char)
-        except Exception as err:  # noqa: BLE001 - best-effort; link may be tearing down
-            _LOGGER.debug("stop_notify during teardown failed: %s", err)
-
     async def _clear_cache_and_drop(self) -> None:
         """Clear the proxy GATT cache on the current client, then disconnect it."""
-        if self._client is None:
+        client = self._client
+        if client is None:
             return
-        clear = getattr(self._client, "clear_cache", None)
-        if callable(clear):
-            try:
-                await clear()  # pylint: disable=not-callable
-            except Exception as err:  # noqa: BLE001 - best-effort
-                _LOGGER.debug("clear_cache during connect retry failed: %s", err)
-        # Release the notification watcher BEFORE disconnecting so a flaky
-        # disconnect can't strand it (the watcher-leak precondition). The retry
-        # loop relies on _client being None afterwards, so we always null below.
-        await self._stop_notifications()
+        wait = None
         try:
-            await self._client.disconnect()
-        except Exception:  # noqa: BLE001
-            pass
-        self._notification_characteristic = None
-        self._client = None
-        # This path drops the client directly rather than via disconnect(), and a
-        # retried attempt reuses this object's queue: an attempt that got as far
-        # as starting notifications before failing can have queued a frame that
-        # would otherwise be read as the *next* attempt's first response.
-        self._flush_notification_queue("connect retry")
+            clear = getattr(client, "clear_cache", None)
+            if callable(clear):
+                await clear()  # pylint: disable=not-callable
+        except asyncio.CancelledError:
+            wait = 0
+            raise
+        except Exception as err:  # noqa: BLE001 - best-effort
+            _LOGGER.debug("clear_cache during connect retry failed: %s", err)
+        finally:
+            if self._client is client:
+                # Wait before retrying, but never keep a cancelled selection waiting.
+                await disconnect_link(self, wait)
 
     async def disconnect(self) -> None:
-        """Disconnect from device, releasing notifications first."""
-        if self._client and self._client.is_connected:
-            # Stop notifications before disconnecting so a disconnect that raises
-            # can't leave the BlueZ watcher registered (the watcher-leak that
-            # delivers stray/duplicate frames to a later connection).
-            await self._stop_notifications()
+        """Retire this link immediately and close its client even on cancellation."""
+        client, char = self._client, self._notification_characteristic
+        self._client = self._notification_characteristic = None
+        self._retire_notifications("disconnect")
+        if client is None:
+            return
+        self._notify_disconnect()
+        try:
+            # Stop the BlueZ watcher first, in case the ACL disconnect fails.
+            if char is not None and client.is_connected:
+                async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
+                    await client.stop_notify(char)
+        except Exception as err:  # noqa: BLE001 - best-effort
+            _LOGGER.debug("stop_notify during teardown failed: %s", err)
+        finally:
+            # Even a remotely dropped link needs this to close its D-Bus connection.
             try:
-                _LOGGER.debug("Disconnecting from %s", self.mac_address)
-                await self._client.disconnect()
-            except Exception as e:
-                _LOGGER.warning("Error during disconnect: %s", e)
-            finally:
-                self._notification_characteristic = None
-                self._client = None
-        elif self._client is not None:
-            # The link dropped underneath us, but the client must still be closed:
-            # bleak's BlueZ backend opens one D-Bus connection per client and closes
-            # it only in disconnect(), not on a remote drop. BlueZ re-arms a leaked
-            # connection's notify session on the next connect to the same device,
-            # and every notification then arrives once more per leak
-            # (OpenDisplay/Home_Assistant_Integration#187).
-            client = self._client
-            self._notification_characteristic = None
-            self._client = None
-            _LOGGER.debug("Closing client for %s after a link drop", self.mac_address)
-            try:
-                # Bounded: a proxy may wait for a disconnect the dead link never confirms.
-                await asyncio.wait_for(client.disconnect(), DROPPED_CLIENT_CLOSE_TIMEOUT)
-            except Exception as e:  # noqa: BLE001 - best-effort; the link is gone
-                _LOGGER.debug("Closing dropped client failed: %r", e)
-        # Outside the branch: the link can already be down (dropped underneath us,
-        # or a second disconnect()) and still have left frames queued. Not all
-        # bleak backends invoke disconnected_callback for a caller-initiated
-        # disconnect either, so this path must flush on its own rather than rely
-        # on _on_disconnect having run.
-        self._flush_notification_queue("disconnect")
+                async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
+                    await client.disconnect()
+            except Exception as err:  # noqa: BLE001 - best-effort
+                _LOGGER.warning("Error during disconnect: %s", err)
 
     async def clear_cache(self) -> bool:
         """Clear the GATT services cache for this device.
@@ -398,12 +382,21 @@ class BLEConnection:
         Notifies the owner (e.g. so it can drop stale encryption session state)
         via the registered ``disconnected_callback``.
         """
+        if _client is not self._client:
+            return
         _LOGGER.debug("BLE link to %s dropped", self.mac_address)
         # Flush before notifying the owner: this is the only path guaranteed to
         # run on an *unexpected* drop (device reboot, out of range, proxy reset),
         # where disconnect() is never called and leftovers would otherwise ride
         # into the next connect() on this object.
-        self._flush_notification_queue("link drop")
+        self._retire_notifications("link drop")
+        self._notify_disconnect()
+
+    def _notify_disconnect(self) -> None:
+        """Report retirement once even if a platform drop preceded local close."""
+        if self._disconnect_notified:
+            return
+        self._disconnect_notified = True
         if self._disconnected_callback is not None:
             try:
                 self._disconnected_callback()
@@ -417,15 +410,15 @@ class BLEConnection:
             sender: Characteristic that sent notification
             data: Notification data
         """
-        # Put notification in queue for processing
-        if data[:2] == b"\x00\x59" and self.direct_ble:
-            from ..sec2.claim import claim_time
+        self._notification_queue.put_nowait(bytes(data))
 
-            frame = _ClaimFrame(data)
-            frame.arrived = claim_time()
-            self._notification_queue.put_nowait(frame)
-        else:
-            self._notification_queue.put_nowait(bytes(data))
+    async def whole_value_limits(self) -> tuple[int, int, int] | None:
+        """Return qualified Write Request, notification and ATT limits.
+
+        Bleak reports the MTU but does not guarantee both effective value
+        limits or single-request delivery. Unknown capacity fails closed.
+        """
+        return None
 
     @property
     def direct_ble(self) -> bool:
@@ -486,6 +479,12 @@ class BLEConnection:
             except asyncio.QueueEmpty:
                 return dropped
             dropped.append(self._describe_dropped_frame(frame))
+
+    def _retire_notifications(self, reason: str) -> None:
+        """Wake readers of this client without handing them the next client's frames."""
+        self._flush_notification_queue(reason)
+        self._notification_queue.shutdown(immediate=True)
+        self._notification_queue = asyncio.Queue()
 
     def _flush_notification_queue(self, reason: str) -> int:
         """Discard notifications left over from a link that is gone.
@@ -564,26 +563,36 @@ class BLEConnection:
         Raises:
             BLETimeoutError: If no response received within timeout
         """
+        queue = self._notification_queue
+        try:
+            response = await self._read_queue(queue, timeout)
+        except asyncio.QueueShutDown as exc:
+            raise BLEConnectionError("BLE link disconnected") from exc
+        if queue is not self._notification_queue:
+            raise BLEConnectionError("BLE link changed")
+        return response
+
+    async def _read_queue(self, queue: asyncio.Queue[bytes], timeout: float) -> bytes:
         if timeout == 0:
             try:
-                return self._notification_queue.get_nowait()
+                return queue.get_nowait()
             except asyncio.QueueEmpty as exc:
                 raise BLETimeoutError("No queued notification") from exc
         try:
             try:
-                return await asyncio.wait_for(self._notification_queue.get(), timeout=timeout)
+                return await asyncio.wait_for(queue.get(), timeout=timeout)
             except asyncio.TimeoutError:
                 pending = redraw.remaining(*self.redraw_keys)
                 if not pending:
                     raise
                 redraw.notify_waiting()  # the display is noted redrawing: its reply comes after the pass
-                return await asyncio.wait_for(self._notification_queue.get(), timeout=pending)
+                return await asyncio.wait_for(queue.get(), timeout=pending)
         except asyncio.TimeoutError as e:
             # asyncio.wait_for can cancel queue.get() *after* an item was handed
             # to it, silently dropping that item. Re-check synchronously before
             # giving up so a response delivered during cancellation is not lost.
             try:
-                return self._notification_queue.get_nowait()
+                return queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
             raise BLETimeoutError(f"No response received within {timeout}s") from e

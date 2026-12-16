@@ -136,17 +136,34 @@ def _invalidate_pass(document: dict[str, Any], slot: str, *, owner_changed: bool
 
 
 @runtime_checkable
-class ClaimStore(KeyStore, Protocol):
-    """Additional durable operations for hosts supporting new claims."""
+class OwnerStore(KeyStore, Protocol):
+    """UID-indexed owners and atomic updates, independent of claim recovery."""
 
     def owner_update(self, name: str, uid: bytes | None) -> OwnerUpdate:
         """Return an atomic update conditional on the current selection still matching."""
+
+
+@runtime_checkable
+class ClaimStore(OwnerStore, Protocol):
+    """Additional durable operations for hosts supporting new claims."""
 
     def check_claim_storage(self) -> None:
         """Fail before Start if durable, account-private storage is unavailable."""
 
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """All pending transactions for this UID, newest first."""
+
+    def recovery_step(self, uid: bytes, *, restart: bool = False, paused_only: bool = False) -> RecoveryStep | None:
+        """Resume a durable pass. A paused-only lookup never creates or restarts it."""
+
+    def pause_recovery(self, step: RecoveryStep) -> None:
+        """Allow one explicit skip after an uncorrelated ordinary FINISH refusal."""
+
+    def advance_recovery(self, step: RecoveryStep) -> None:
+        """Persist one cursor advance after checking the selection and revision."""
+
+    def confirm_recovery(self, step: RecoveryStep) -> str:
+        """Atomically retire the pass and return the verified owner record index."""
 
     def stage_claim(self, claim: PendingClaim) -> PendingClaim | None:
         """Atomically retain and read back the exact credential before commit."""
@@ -169,7 +186,7 @@ type OwnerUpdate = Callable[[str, bytes | None], None]
 
 def prepare_owner_update(store: KeyStore, name: str, uid: bytes | None) -> OwnerUpdate:
     """Bind a successful handshake, rotation or release to the selected credentials."""
-    if isinstance(store, (_DocumentKeyStore, ClaimStore)):
+    if isinstance(store, OwnerStore):
         return store.owner_update(name, uid)
 
     def update(index: str, key: bytes | None) -> None:
@@ -498,6 +515,11 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self._save(document)
             self._private()
 
+    def has_credentials(self) -> bool:
+        """Before UID discovery an existing owner or candidate may match the selection."""
+        document = self._document()
+        return bool(document["devices"] or any(document.get("pending_claims", {}).values()))
+
     def owner_index(self, uid: bytes) -> str | None:
         """Find a verified UID even if its original named record predates UID indexing."""
         return self._owner_index(self._document(), uid, include_imports=True)
@@ -574,13 +596,17 @@ class JsonFileKeyStore(_DocumentKeyStore):
             uid, _revision(document, slot), bytes.fromhex(key), bytes.fromhex(transaction) if transaction else None
         )
 
-    def recovery_step(self, uid: bytes, *, restart: bool = False) -> RecoveryStep | None:
+    def recovery_step(self, uid: bytes, *, restart: bool = False, paused_only: bool = False) -> RecoveryStep | None:
         """Resume at the saved cursor. Only explicit recovery can restart an exhausted pass."""
         with self._locked(wait=False):
             self._private()
             slot = owner_slot(uid)
             document = self._document()
             passes = document.setdefault("recovery", {})
+            if paused_only:
+                if passes.get(slot, {}).get("paused") is not True:
+                    raise Sec2StorageError("No paused FINISH refusal for this display")
+                return self._step(document, uid)
             if slot in passes:
                 current = self._step(document, uid)
                 if current is not None or not restart:
@@ -597,8 +623,15 @@ class JsonFileKeyStore(_DocumentKeyStore):
             self._save(document)
             return step
 
+    def pause_recovery(self, step: RecoveryStep) -> None:
+        """Keep the cursor on the candidate whose FINISH refusal was ambiguous."""
+        self._move_cursor(step, pause=True)
+
     def advance_recovery(self, step: RecoveryStep) -> None:
         """Advance once on a correlated FINISH refusal or explicit user choice."""
+        self._move_cursor(step, pause=False)
+
+    def _move_cursor(self, step: RecoveryStep, *, pause: bool) -> None:
         with self._locked(wait=False):
             self._private()
             slot = owner_slot(step.uid)
@@ -606,7 +639,12 @@ class JsonFileKeyStore(_DocumentKeyStore):
             if self._step(document, step.uid) != step:
                 raise Sec2StorageError("Stale recovery step")
             promotion_check.get()()
-            document["recovery"][slot]["cursor"] += 1
+            frozen = document["recovery"][slot]
+            if pause:
+                frozen["paused"] = True
+            else:
+                frozen.pop("paused", None)
+                frozen["cursor"] += 1
             document["revisions"][slot] += 1
             self._save(document)
 
@@ -616,11 +654,11 @@ class JsonFileKeyStore(_DocumentKeyStore):
             RecoveryStep(claim.uid, claim.selected_revision(self.path), claim.key, claim.transaction), recovery=False
         )
 
-    def confirm_recovery(self, step: RecoveryStep) -> None:
+    def confirm_recovery(self, step: RecoveryStep) -> str:
         """Confirm the selected active or pending credential after ordinary authentication."""
-        self._confirm(step, recovery=True)
+        return self._confirm(step, recovery=True)
 
-    def _confirm(self, step: RecoveryStep, *, recovery: bool) -> None:
+    def _confirm(self, step: RecoveryStep, *, recovery: bool) -> str:
         with self._locked(wait=False):
             self._private()
             slot = owner_slot(step.uid)
@@ -647,6 +685,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             if not index or self.uid(index) != step.uid or self.confirmed(index) != step.key:
                 raise Sec2StorageError("Verified owner did not read back")
             check()
+            return index
 
     def discard_claim(self, claim: PendingClaim, *, accept_loss_of_access: bool) -> None:
         """Explicit removal may permanently lose access to this display."""
@@ -666,6 +705,8 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 if frozen and row["transaction"] in frozen["ids"]:
                     position = frozen["ids"].index(row["transaction"])
                     frozen["ids"].pop(position)
+                    if position == frozen["cursor"]:
+                        frozen.pop("paused", None)
                     if position < frozen["cursor"]:
                         frozen["cursor"] -= 1
                 document.setdefault("revisions", {})[slot] = _revision(document, slot) + 1

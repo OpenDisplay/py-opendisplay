@@ -129,7 +129,8 @@ class _Dev:
             w.quarantined = w.hold
             w.claim_mode = w.fresh = False
 
-        async def claim(*, selected_at: float) -> _Flow:
+        async def claim(*, selected_at: float, expected_uid: bytes) -> _Flow:
+            assert expected_uid == w.status().uid
             return _Flow(w)
 
         async def rotate_key() -> bytes:
@@ -1177,28 +1178,32 @@ async def test_a_release_without_an_area_installs_as_before(monkeypatch: pytest.
     assert "use_without_key" in world.calls  # came up in claim mode, as a plain install does
 
 
-async def test_interim_claim_result_keeps_setup_link_for_verification(monkeypatch) -> None:
+async def test_uncertain_claim_closes_setup_link(monkeypatch) -> None:
     world = _World(claim_mode=True, config=_keyed())
     run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
     factory = _factory(world)
     run.answer(await run.run_until_input(factory), True)
     run.answer(await run.run_until_input(factory), world.code)
-    submit = _Flow.submit
+    from opendisplay.sec2.claim import OwnershipUnconfirmed
 
     async def pending(flow, code):
         assert code == world.code
-        flow.reconciling = True
-        raise runner_mod.OwnershipUnconfirmed()
-
-    async def verified(flow):
-        return await submit(flow, world.code)
+        raise OwnershipUnconfirmed()
 
     monkeypatch.setattr(_Flow, "submit", pending)
-    monkeypatch.setattr(_Flow, "wait_for_verification", verified, raising=False)
-    with pytest.raises(runner_mod.OwnershipUnconfirmed):
+    with pytest.raises(OwnershipUnconfirmed):
         await run.run_until_input(factory)
-    assert run.confirming_claim and world.calls[-1] == "claim_begin"
-    assert await run.run_until_input(factory) is None
-    assert run.finished and not run.confirming_claim
-    assert world.calls.count("claim_begin") == world.calls.count("claim_confirm") == 1
-    assert "claim_abort" not in world.calls
+    assert world.calls.count("claim_begin") == 1
+    assert "claim_abort" in world.calls
+
+
+async def test_owner_verified_after_selection_skips_code() -> None:
+    world = _World(claim_mode=True, config=_keyed())
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+    selection = await run.run_until_input(_factory(world))
+    assert isinstance(selection, rq.NeedClaimSelection)
+    run.answer(selection, True)
+    world.state = SecState.CLAIMED
+    world.claim_mode = False
+    assert await run.run_until_input(_factory(world)) is None
+    assert run.finished and "claim_begin" not in world.calls

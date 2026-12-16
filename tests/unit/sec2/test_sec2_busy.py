@@ -10,6 +10,7 @@ from refdevice import ClaimPeer, RefDevice
 import opendisplay
 from opendisplay import redraw
 from opendisplay.sec2 import wire
+from opendisplay.sec2.claim import claim_time
 from opendisplay.sec2.errors import RateLimitedError, Sec2BusyError
 from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore
 
@@ -75,8 +76,11 @@ async def test_rate_limited_is_never_retried(slept: list[float]) -> None:
 
 async def test_busy_claim_needs_a_fresh_selection(tmp_path, slept: list[float]) -> None:
     device = ClaimPeer()
-    device.refuse = 4
+    device.refuse = 5
     async with opendisplay.connect(transport=device, key_store=JsonFileKeyStore(tmp_path / "keys.json")) as dev:
-        flow = await dev.security.claim()
-        assert (await flow.start()).reason.name == "BUSY"
-    assert device.events == ["discover", "start"] and not slept
+        flow = await dev.security.claim(selected_at=claim_time())
+        from opendisplay.sec2.errors import Sec2Error
+
+        with pytest.raises(Sec2Error, match="BUSY"):
+            await flow.start()
+    assert device.events == ["start"] and not slept

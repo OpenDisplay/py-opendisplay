@@ -167,7 +167,9 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     if isinstance(request, rq.NeedConfig):
         path = args.config or _input("A config JSON to start from (Config Builder export): ").strip()
         return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
-    if isinstance(request, (rq.NeedClaimSelection, rq.NeedClaimCode)):
+    if isinstance(request, rq.NeedClaimSelection):
+        return _ask(f"Select display {request.uid} and draw a new claim code? [y/N] ")
+    if isinstance(request, rq.NeedClaimCode):
         raise SetupError("Claim requires a live terminal session")
     _wired_install(request)
     raise _Paused

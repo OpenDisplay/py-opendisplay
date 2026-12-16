@@ -319,3 +319,19 @@ def test_equivalent_paths_share_selection_only_for_same_store(store, discard):
     assert not alias.pending_claims(UID)
     assert alias.confirmed(SLOT) == (ACTIVE if discard else claim.key)
     assert other.pending_claims(UID) == [claim]
+
+
+def test_pause_only_authorizes_one_cursor_position(store):
+    for i in (1, 2, 3):
+        store.stage_claim(candidate(i))
+    step = store.recovery_step(UID)
+    store.pause_recovery(step)
+    reopened = JsonFileKeyStore(store.path)
+    paused = reopened.recovery_step(UID, paused_only=True)
+    assert paused.transaction == step.transaction
+    with pytest.raises(Sec2StorageError):
+        reopened.advance_recovery(step)
+    reopened.advance_recovery(paused)
+    with pytest.raises(Sec2StorageError):
+        reopened.recovery_step(UID, paused_only=True)
+    assert len(reopened.pending_claims(UID)) == 3

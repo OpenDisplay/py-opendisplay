@@ -47,6 +47,10 @@ class Sec2FragmentError(Sec2Error):
     """A handshake fragment broke the rules of § 3.3 (order, split, length or sub)."""
 
 
+class Sec2UncorrelatedRefusal(Sec2FragmentError):
+    """An AUTH_FAILED response did not identify the pending ordinary FINISH."""
+
+
 class Sec2DeviceError(Sec2Error):
     """The device answered a SEC opcode with ``[FF][cmd_lo][sub][err]`` (§ 3.2)."""
 
