@@ -1,4 +1,4 @@
-"""OpenDisplay 3.0 §15 conformance, pinned at protocol 51ced2fac554b94054e44bed7f8d0d4cbbf7778f."""
+"""OpenDisplay 3.0 §15 conformance, pinned at protocol 4a79d60fc3bbb14afb8a02b9f7ddc7a6ad3ea073."""
 
 from __future__ import annotations
 
