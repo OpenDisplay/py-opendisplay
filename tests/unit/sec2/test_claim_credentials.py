@@ -300,7 +300,8 @@ async def test_delayed_session_does_not_replace_new_owner(store, peer, monkeypat
     async def delayed(*args, **kw):
         session = await authenticate(*args, **kw)
         newer = reopen(store)
-        newer.promote_claim(newer.stage_claim(B))
+        newer.stage_claim(B)
+        newer.promote_claim(B)
         return session
 
     monkeypatch.setattr(security, "authenticate", delayed)
@@ -370,7 +371,8 @@ async def test_delayed_key_change_keeps_concurrent_credentials(store, peer, monk
             if (operation == "rotate" and data[:3] == b"\x00\x56\x02") or (operation == "unclaim" and not peer.claimed):
                 newer = reopen(store)
                 if concurrent == "replacement":
-                    newer.promote_claim(newer.stage_claim(B))
+                    newer.stage_claim(B)
+                    newer.promote_claim(B)
                 else:
                     newer.add_candidate(slot, C.key, "import")
             return data
@@ -455,3 +457,26 @@ def test_replaced_candidate_is_not_promoted_by_stale_callback(store):
     update(slot, A.key)
     assert reopen(store).confirmed(slot) is None
     assert reopen(store).keys_to_try(slot) == [A.key]
+
+
+async def test_full_store_before_commit_preserves_pass(store, peer, monkeypatch):
+    slot = owner_slot(peer.uid)
+    store.promote(slot, C.key, uid=peer.uid)
+    store.stage_claim(A)
+    store.stage_claim(B)
+    store.advance_recovery(store.recovery_step(peer.uid))
+    step = store.recovery_step(peer.uid)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        snapshot = store.path.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", Mock(side_effect=OSError("full")))
+            with pytest.raises(Sec2StorageError, match="full"):
+                await flow.submit("004729")
+    assert "commit" not in peer.events
+    assert store.path.read_bytes() == snapshot
+    reopened = reopen(store)
+    assert reopened.confirmed(slot) == C.key
+    assert reopened.pending_claims(peer.uid) == [B, A]
+    assert reopened.recovery_step(peer.uid) == step

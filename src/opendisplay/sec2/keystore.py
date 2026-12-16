@@ -81,6 +81,17 @@ class PendingClaim:
     transaction: bytes = field(repr=False)
     key: bytes = field(repr=False)
     revision: int = field(default=0, compare=False)
+    # Direct callers can keep the input object instead of the readback copy.
+    # Keep its selection local to the file and out of credential identity.
+    _staged: dict[Path, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def bind(self, path: Path, revision: int) -> None:
+        """Associate this input with the revision observed at successful staging."""
+        self._staged[path.absolute()] = revision
+
+    def selected_revision(self, path: Path) -> int:
+        """Return the revision captured at staging or on readback."""
+        return self._staged.get(path.absolute(), self.revision)
 
     def __post_init__(self) -> None:
         owner_slot(self.uid)
@@ -103,10 +114,17 @@ def _revision(document: dict[str, Any], slot: str) -> int:
     return int(document.get("revisions", {}).get(slot, 0))
 
 
-def _invalidate_pass(document: dict[str, Any], slot: str) -> None:
+def _owner_revision(document: dict[str, Any], slot: str) -> int:
+    return int(document.get("owner_revisions", {}).get(slot, 0))
+
+
+def _invalidate_pass(document: dict[str, Any], slot: str, *, owner_changed: bool = True) -> None:
     # Appends leave existing selections intact. Replacing an owner also invalidates
     # the active entry of any frozen pass, even if the same key is later restored.
     document.setdefault("revisions", {})[slot] = _revision(document, slot) + 1
+    if owner_changed:
+        # A cursor move must not suppress a verified rotation or release.
+        document.setdefault("owner_revisions", {})[slot] = _revision(document, slot)
     document.get("recovery", {}).pop(slot, None)
 
 
@@ -312,7 +330,9 @@ class _DocumentKeyStore:
             with self._locked():
                 document = self._document()
                 devices = document["devices"]
-                if verified != owners(devices) or (slot and _revision(snapshot, slot) != _revision(document, slot)):
+                if verified != owners(devices) or (
+                    slot and _owner_revision(snapshot, slot) != _owner_revision(document, slot)
+                ):
                     return
                 record = devices.get(index, {"name": index, "uid": None, "candidates": []})
                 current = record["candidates"]
@@ -473,18 +493,21 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def owner_index(self, uid: bytes) -> str | None:
         """Find a verified UID even if its original named record predates UID indexing."""
-        return self._owner_index(self._document(), uid)
+        return self._owner_index(self._document(), uid, include_imports=True)
 
     @staticmethod
-    def _owner_index(document: dict[str, Any], uid: bytes) -> str | None:
+    def _owner_index(document: dict[str, Any], uid: bytes, *, include_imports: bool = False) -> str | None:
         slot = owner_slot(uid)
         devices = document["devices"]
-        if devices.get(slot, {}).get("uid") == uid.hex():
+        fallback = slot if devices.get(slot, {}).get("uid") == uid.hex() else None
+        if fallback and devices[slot].get("confirmed"):
             return slot
         for name, record in devices.items():
             if not name.startswith("uid:") and record.get("uid") == uid.hex():
-                return str(name)
-        return None
+                if record.get("confirmed"):
+                    return str(name)
+                fallback = fallback or str(name)
+        return fallback if include_imports else None
 
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """Return all pending transactions for one full UID, including after a restart."""
@@ -510,6 +533,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             pending = self.pending_claims(claim.uid)
             if not pending or pending[0] != claim:
                 raise Sec2StorageError("Staged claim did not read back")
+            claim.bind(self.path, pending[0].revision)
             return pending[0]
 
     def _active(self, document: dict[str, Any], uid: bytes) -> str | None:
@@ -555,7 +579,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 ids.insert(0, None)
             if not ids:
                 return None
-            _invalidate_pass(document, slot)
+            _invalidate_pass(document, slot, owner_changed=False)
             passes[slot] = {"ids": ids, "cursor": 0}
             step = self._step(document, uid)
             self._save(document)
@@ -576,7 +600,9 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def promote_claim(self, claim: PendingClaim) -> None:
         """Confirm the staged transaction and retire only its matching copy."""
-        self._confirm(RecoveryStep(claim.uid, claim.revision, claim.key, claim.transaction), recovery=False)
+        self._confirm(
+            RecoveryStep(claim.uid, claim.selected_revision(self.path), claim.key, claim.transaction), recovery=False
+        )
 
     def confirm_recovery(self, step: RecoveryStep) -> None:
         """Confirm the selected active or pending credential after ordinary authentication."""
@@ -604,7 +630,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 record = devices.setdefault(slot, {"name": slot, "candidates": []})
                 record.update(uid=step.uid.hex(), confirmed=step.key.hex())
                 index = slot
-            _invalidate_pass(document, slot)
+            _invalidate_pass(document, slot, owner_changed=step.transaction is not None)
             self._save(document)
             if not index or self.uid(index) != step.uid or self.confirmed(index) != step.key:
                 raise Sec2StorageError("Verified owner did not read back")
@@ -621,7 +647,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             rows = document.get("pending_claims", {}).get(slot, [])
             row = {"transaction": claim.transaction.hex(), "key": claim.key.hex()}
             if row in rows:
-                if claim.revision != _revision(document, slot):
+                if claim.selected_revision(self.path) != _revision(document, slot):
                     raise Sec2StorageError("Stale claim removal")
                 rows.remove(row)
                 frozen = document.get("recovery", {}).get(slot)
@@ -630,5 +656,5 @@ class JsonFileKeyStore(_DocumentKeyStore):
                     frozen["ids"].pop(position)
                     if position < frozen["cursor"]:
                         frozen["cursor"] -= 1
-                document.setdefault("revisions", {})[slot] = claim.revision + 1
+                document.setdefault("revisions", {})[slot] = _revision(document, slot) + 1
                 self._save(document)

@@ -178,3 +178,96 @@ def test_rotation_invalidates_selection_even_after_restoring_owner(store):
     with pytest.raises(Sec2StorageError):
         store.discard_claim(selected, accept_loss_of_access=True)
     assert store.pending_claims(UID) == [selected]
+
+
+@pytest.mark.parametrize("change", ["start", "advance", "confirm"])
+@pytest.mark.parametrize("replacement", [None, b"r" * 16])
+def test_cursor_does_not_suppress_rotation_or_release(store, change, replacement):
+    store.promote(SLOT, ACTIVE, uid=UID)
+    store.stage_claim(candidate(1))
+    if replacement:
+        store.stage(SLOT, replacement, "rotation")
+    other = JsonFileKeyStore(store.path)
+    if change != "start":
+        active = other.recovery_step(UID)
+    update = store.owner_update(SLOT, UID)
+    if change == "start":
+        other.recovery_step(UID)
+    elif change == "advance":
+        other.advance_recovery(active)
+    else:
+        other.confirm_recovery(active)
+    update(SLOT, replacement)
+    assert other.confirmed(SLOT) == replacement
+    assert other.pending_claims(UID) == [candidate(1)]
+    assert SLOT not in json.loads(store.path.read_text())["recovery"]
+
+
+@pytest.mark.parametrize("replacement", [None, b"r" * 16])
+def test_owner_replaced_then_restored_blocks_update(store, replacement):
+    store.promote(SLOT, ACTIVE, uid=UID)
+    update = store.owner_update(SLOT, UID)
+    store.promote(SLOT, b"x" * 16, uid=UID)
+    store.promote(SLOT, ACTIVE, uid=UID)
+    update(SLOT, replacement)
+    assert store.confirmed(SLOT) == ACTIVE
+
+
+@pytest.mark.parametrize("imports", ["A", SLOT])
+def test_bound_imports_do_not_hide_named_owner(store, imports):
+    imported = b"i" * 16
+    document = {
+        "format": 1,
+        "devices": {
+            imports: {
+                "name": imports,
+                "uid": UID.hex(),
+                "confirmed": None,
+                "candidates": [{"key": imported.hex(), "source": "import", "added": 1}],
+            },
+            "B": {"name": "B", "uid": UID.hex(), "confirmed": ACTIVE.hex(), "candidates": []},
+        },
+    }
+    store.path.write_text(json.dumps(document))
+    store.path.chmod(0o600)
+    assert store.owner_index(UID) == "B"
+    active = store.recovery_step(UID)
+    assert active.key == ACTIVE
+    store.confirm_recovery(active)
+    store.promote_claim(store.stage_claim(candidate(1)))
+    assert store.confirmed("B") is None
+    assert imported in store.keys_to_try(imports)
+    assert store.owner_index(UID) == SLOT
+    update = store.owner_update(SLOT, UID)
+    if imports == SLOT:
+        store.add_candidate(SLOT, b"j" * 16, "import")
+    update(SLOT, None)
+    assert store.owner_index(UID) == imports
+    assert store.recovery_step(UID) is None
+
+
+@pytest.mark.parametrize("discard", [True, False])
+@pytest.mark.parametrize("stale", [True, False])
+def test_original_staging_object(store, discard, stale):
+    store.promote(SLOT, ACTIVE, uid=UID)
+    claim = candidate(1)
+    store.stage_claim(claim)
+    reopened = JsonFileKeyStore(store.path)
+    if stale:
+        reopened.promote(SLOT, b"x" * 16, uid=UID)
+
+    def finish():
+        if discard:
+            reopened.discard_claim(claim, accept_loss_of_access=True)
+        else:
+            reopened.promote_claim(claim)
+
+    if stale:
+        with pytest.raises(Sec2StorageError):
+            finish()
+        assert store.pending_claims(UID) == [claim]
+        assert store.confirmed(SLOT) == b"x" * 16
+    else:
+        finish()
+        assert not store.pending_claims(UID)
+        assert store.confirmed(SLOT) == (ACTIVE if discard else claim.key)
