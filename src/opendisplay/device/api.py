@@ -671,7 +671,7 @@ class Device:
 
     async def __aexit__(self, *exc: object) -> None:
         try:
-            await self.security.abort_claim()
+            await self.security.close_claim()
         finally:
             await self.legacy.__aexit__(None, None, None)
 

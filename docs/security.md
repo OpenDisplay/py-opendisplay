@@ -24,9 +24,18 @@ The first two mismatches allow another entry on the same link and code. A third
 ends the attempt. The display grants 120 seconds at Ready. The host reserves two
 seconds for delivery and allows at least 30 seconds after each correction prompt.
 
+Both commands wait five seconds from the first possible Commit write for storage
+and five more for recovery. These are local timers. **Ownership unconfirmed**
+means the key is still pending. Leave the command open to continue checking, or
+press Esc to exit and reconnect later with the same key store. Never resend Commit.
+A separate ownership check before selection can take up to 364 seconds. If its
+update is lost or recovery is required, request a fresh check explicitly.
+
 The built-in file store requires Linux, a private account-owned file and a directory
 only its owner can write. The default path is `~/.config/opendisplay/keys.json`.
 Owner keys are plaintext. Protect the file and backups. The code is never stored.
+On exit the CLI removes any unpublished key snapshot. If the local filesystem
+hangs during removal, exit can still block until the filesystem responds.
 Use the host's local BlueZ adapter. Proxy and unknown routes are refused.
 
 SPAKE2 uses CFFI in ABI mode with the public OpenSSL 3 API. Linux needs
@@ -102,8 +111,20 @@ and completion. `submit()` returns `False` only for a retryable mismatch and
 `True` after mutual authentication installs a live SEC2 session. Local input
 errors spend no attempt. A refusal or terminal error never starts another claim.
 
-The host atomically stages a credential before commit. If you see
-`OwnershipUnconfirmed`, keep it and reconnect with the same store. For explicit
+The host atomically stages a credential before commit. After ten seconds without
+confirmation, `submit()` raises `OwnershipUnconfirmed`. If `flow.reconciling` is
+true, keep the connection open and await `flow.wait_for_verification()` to observe
+the final result, or leave the connection context immediately. The original exchange
+keeps the command lock and polls until 30 seconds from submission. A handshake
+already in progress gets its full window. `flow.recovery_wait` marks the second
+five-second wait. `flow.missed_poll_target` flags a Commit send lasting over a second.
+
+With the default `SetupRun` driver, catch `OwnershipUnconfirmed` and check
+`run.confirming_claim`. If true, call `run_until_input()` again with the same
+device factory to await the live result, or call `await run.abort_claim()` to
+close the link. Do not submit another code.
+
+For later verification, reconnect with the same store. For explicit
 recovery, choose a record from `store.pending_claims(uid)` and pass it as
 `pending_claim=record` to `connect()`. This tries only that transaction for the
 original eight-byte UID. A verified replacement can retire older pending copies

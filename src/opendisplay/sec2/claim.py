@@ -133,6 +133,9 @@ class ClaimFlow:
         self.cleanup_failed = False
         self._reading = False
         self._refresh_at = 0.0
+        self.recovery_wait = False
+        self.missed_poll_target = False
+        self._submission: asyncio.Task[bool] | None = None
         self._active: asyncio.Task[object] | None = None
 
     @property
@@ -224,20 +227,22 @@ class ClaimFlow:
             deadline = claim_time() + 5
             async with asyncio.timeout(5), self._transaction():
                 await self._send(Kind.DISCOVER, wire.CLAIM_PROFILE)
-                _, body, _ = await self._receive(deadline, Kind.STATUS)
+                _, body, arrival = await self._receive(deadline, Kind.STATUS)
             if body[:10] != wire.CLAIM_PROFILE + self.uid:
                 raise Sec2Error("Incompatible claim profile or changed UID")
-            return self._snapshot(Availability.parse(body[10:]))
+            return self._snapshot(Availability.parse(body[10:]), arrival)
         except (OpenDisplayTimeoutError, TimeoutError) as exc:
             raise Sec2Error("Compatible claim firmware required. No discovery response") from exc
         finally:
             self._active = None
             self._reading = False
 
-    def _snapshot(self, status: Availability) -> Availability:
+    def _snapshot(self, status: Availability, arrival: float) -> Availability:
         self.availability = status
         self.phase = Phase.AVAILABLE
-        self._refresh_at = claim_time() + (364 if status.reason == Eligibility.CHECKING else status.wait_s or 1)
+        self._refresh_at = (
+            arrival + 364 if status.reason == Eligibility.CHECKING else claim_time() + (status.wait_s or 1)
+        )
         return status
 
     async def refresh(self) -> Availability:
@@ -251,8 +256,8 @@ class ClaimFlow:
             self.availability = None
             try:
                 async with self._transaction():
-                    _, data, _ = await self._receive(self._refresh_at, Kind.RECOVERY)
-                return self._snapshot(Availability.parse(data, update=True))
+                    _, data, arrival = await self._receive(self._refresh_at, Kind.RECOVERY)
+                return self._snapshot(Availability.parse(data, update=True), arrival)
             finally:
                 self._active = None
                 self._reading = False
@@ -304,9 +309,9 @@ class ClaimFlow:
         self._serial = self._next_serial()
         self.phase = Phase.DRAWING
         await self._send(Kind.START, wire.CLAIM_PROFILE + host)
-        kind, body, _ = await self._receive(selected + 65, Kind.ACCEPTED, Kind.REFUSED)
+        kind, body, arrival = await self._receive(selected + 65, Kind.ACCEPTED, Kind.REFUSED)
         if kind == Kind.REFUSED:
-            return self._snapshot(Availability.parse(body, refused=True))
+            return self._snapshot(Availability.parse(body, refused=True), arrival)
         draw = int.from_bytes(body, "little")
         if not 1 <= draw <= 60000:
             raise Sec2FragmentError("Invalid draw duration")
@@ -398,18 +403,61 @@ class ClaimFlow:
             raise InvalidClaimCode("Enter six ASCII digits, optionally grouped in threes")
         self.phase = Phase.PROVING
         self.attempts += 1
-        self._active = asyncio.current_task()
+        handoff: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(self._exchange(code, click, self._challenge, handoff))
+        self._submission = self._active = task
+        try:
+            await asyncio.wait((task, handoff), return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                for seconds in (5, 10):
+                    self.recovery_wait = seconds == 10
+                    # The event loop clock can stop during suspend. Recheck boottime on resume.
+                    while not task.done() and (left := handoff.result() + seconds - claim_time()) > 0:
+                        await asyncio.wait((task,), timeout=min(left, 0.25))
+                    if task.done():
+                        break
+            if not task.done():
+                raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
+            return task.result()
+        except asyncio.CancelledError:
+            await self.abort()
+            raise
+        finally:
+            self.recovery_wait = False
+
+    @property
+    def reconciling(self) -> bool:
+        """The original transaction still owns the link after possible handoff."""
+        return self.phase in (Phase.COMMITTING, Phase.VERIFYING)
+
+    async def wait_for_verification(self) -> bool:
+        """Observe a submitted exchange through completion without restarting it."""
+        if self._submission is None:
+            raise Sec2Error("No claim submitted")
+        return await asyncio.shield(self._submission)
+
+    async def close(self) -> None:
+        """Retire local work when leaving the connection. Never undo a handoff."""
+        await self.abort()
+        if self._submission and self._submission is not asyncio.current_task():
+            self._submission.cancel()
+            await asyncio.gather(self._submission, return_exceptions=True)
+
+    async def _exchange(
+        self, code: str, click: float, challenge: kdf.Challenge, handoff: asyncio.Future[float]
+    ) -> bool:
+        # The same task owns the command lock before and after foreground timeout.
         try:
             async with self._transaction():
                 self._check()
-                return await self._submit(code, click, self._challenge)
+                return await self._submit(code, click, challenge, handoff)
         except BaseException:
             await self.abort()
             raise
         finally:
             self._active = None
 
-    async def _submit(self, code: str, click: float, challenge: kdf.Challenge) -> bool:
+    async def _submit(self, code: str, click: float, challenge: kdf.Challenge, handoff: asyncio.Future[float]) -> bool:
         async with asyncio.timeout(_remaining(click + 14)):
             result = await self._prove(code.replace(" ", "").encode("ascii"), challenge, click)
             if result is None:
@@ -424,7 +472,8 @@ class ClaimFlow:
         self._challenge = None
         self.phase = Phase.COMMITTING
         try:
-            await self._commit(result, pending, click)
+            handoff.set_result(claim_time())
+            await self._commit(result, pending, click, handoff.result())
             self.phase = Phase.VERIFIED
             return True
         except asyncio.CancelledError:
@@ -434,10 +483,13 @@ class ClaimFlow:
             self.phase = Phase.UNCONFIRMED
             raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery") from exc
 
-    async def _commit(self, result: kdf.Installation, pending: PendingClaim, click: float) -> None:
-        handoff = claim_time()
-        async with asyncio.timeout(_remaining(click + 15)):
-            await self._send(Kind.COMMIT, result.commit)
+    async def _commit(self, result: kdf.Installation, pending: PendingClaim, click: float, handoff: float) -> None:
+        try:
+            async with asyncio.timeout(_remaining(click + 15)):
+                await self._send(Kind.COMMIT, result.commit)
+        finally:
+            self.missed_poll_target = claim_time() > handoff + 1
+        _remaining(click + 15)
         ready = await self._ready(result.receipt, handoff, click + 30)
         self.phase = Phase.VERIFYING
         # Exclusive, single reserved HELLO. Ordinary key iteration and BUSY retries

@@ -486,16 +486,36 @@
       "870102, 870201, End 05, ignore retired T"
     ],
     [
-      "storage uncertain after 5000 ms, quiescent matching durable read within next 5000 ms",
-      "activate once, reserved authentication on surviving link"
+      "click 20 s after admission, Tsend at click+3 s, ambiguous completion, quiescent matching durable read at click+14 s, valid Receipt at click+14.1 s on original live transaction, 60 s cleanup budget",
+      "unconfirmed at click+13 s, keep polling, activate once, start one reserved HELLO with staged key, arrive by click+16 s and finish by click+22 s"
     ],
     [
-      "storage uncertain after 5000 ms, quiescent fresh reads conclusively exclude the new owner during live recovery",
+      "click 20 s after admission, Tsend at click+3 s, no evidence through click+30 s, matching durable completion and Receipt at click+31 s on still-live device transaction",
+      "retire host polling at click+30 s, ignore late Receipt, keep staged key, use fresh Status and ordinary verification on reconnect or after device transaction retirement"
+    ],
+    [
+      "ambiguous completion, quiescent fresh reads conclusively exclude the new owner during live recovery",
       "End 08, resolve pending L2 once as failure, no receipt or reservation"
     ],
     [
-      "storage uncertain after 10000 ms, delayed write possible",
+      "Tsend+10000 ms, delayed write possible",
+      "host unconfirmed with pending key, continue polling, auth 01, block access, pending L2, no End"
+    ],
+    [
+      "writer drained, completed fresh recovery pass inconclusive",
       "End 09, block access, pending L2 outcome, no receipt or reservation"
+    ],
+    [
+      "pending write, disconnect or retire to fit cleanup and full verification, matching durable completion 360 s after admission",
+      "on retirement drop live output and reservation, start cleanup and attempt restore within 1 s, finish cleanup by admission+358 s, retain writer buffers and block until safe, on late completion resolve L2 once as success without End, receipt, reservation, pin or new redraw, use fresh Status and ordinary verification"
+    ],
+    [
+      "send timeout after possible Commit handoff, late Receipt",
+      "retire exchange, ignore Receipt, keep staged key, no Cancel, resend or automatic Start"
+    ],
+    [
+      "initial Status (02,04), no update for 364 s, late RecoveryUpdate",
+      "one check requested, status unknown, ignore late update, no automatic retry"
     ],
     [
       "unresolved idle Status, failed bounded recheck",
@@ -522,6 +542,19 @@
       "partial expired, ignore receipt, continue polling"
     ]
   ],
+  "host_wait_ms": {
+    "click": 1000,
+    "Tsend": 4000,
+    "send_complete": 14500,
+    "pending_polls": [14500, 15500, 16500, 17500, 18500, 19500, 20500, 21500, 22500, 23500, 24500, 25500, 26500, 27500, 28500, 29500, 30500],
+    "wait": [
+      [8999, "storage"],
+      [9000, "recovery"],
+      [13999, "recovery"],
+      [14000, "unconfirmed"],
+      [14500, "unconfirmed"]
+    ]
+  },
   "deadlines_ms": [
     [
       "device entry from completion",

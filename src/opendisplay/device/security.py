@@ -341,6 +341,11 @@ class SecurityView:
         if self._claim_flow is not None:
             await self._claim_flow.abort()
 
+    async def close_claim(self) -> None:
+        """Retire the claim exchange when the connection closes."""
+        if self._claim_flow is not None:
+            await self._claim_flow.close()
+
     async def rotate_key(self) -> bytes:
         """Replace the device key with a new device-generated one (needs a SEC2 session and a store)."""
         if self._store is None or self._key is None or self._uid is None:

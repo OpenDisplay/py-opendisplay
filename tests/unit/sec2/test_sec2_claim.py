@@ -1,4 +1,4 @@
-"""OpenDisplay 3.0 §15 conformance, pinned at protocol 80456af7617e3cf91cabcbfcdf112c13c438561d."""
+"""OpenDisplay 3.0 §15 conformance, pinned at protocol f3072d076f63447d19745107dc6a6cb4b9e912f9."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from opendisplay.exceptions import OpenDisplayTimeoutError
 from opendisplay.sec2 import claim, errors, kdf, primitives, wire
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
 from opendisplay.sec2.wire import ClaimKind as K
+from opendisplay.transport.connection import _ClaimFrame
 
 V = json.loads((Path(__file__).parents[2] / "fixtures/ble_claim_vectors.json").read_text())
 h = bytes.fromhex
@@ -505,3 +506,142 @@ async def test_lost_readiness_write_retries_on_original_link(peer, store, monkey
         assert await flow.submit("004729")
         assert polls == [1.0, 2.0]
         assert peer.handshake_starts == 1 and peer.events.count("commit") == 1
+
+
+@pytest.mark.parametrize("outcome", ["pending", "ready", "timeout"])
+async def test_slow_commit_foreground_wait(peer, store, monkeypatch, outcome):
+    vector = V["host_wait_ms"]
+    peer.now = vector["click"] / 1000
+    peer.receipt = "lost"
+    peer.readiness = 1 if outcome == "pending" else 3
+    stage, write, wait = store.stage_claim, peer.write_command, asyncio.wait
+    release = asyncio.Event()
+    waits, polls = [], []
+
+    def staged(record):
+        stage(record)
+        peer.advance((vector["Tsend"] - vector["click"]) / 1000)
+
+    async def slow(data, **kwargs):
+        if data[:4] == b"\0Y\6\0":
+            await release.wait()
+            if outcome == "timeout":
+                raise OpenDisplayTimeoutError("send timeout")
+        if data[:3] == b"\0Y\7":
+            polls.append(peer.now * 1000)
+        await write(data, **kwargs)
+
+    async def elapsed(tasks, *, timeout=None, **kwargs):
+        if timeout is None:
+            return await wait(tasks, **kwargs)
+        assert timeout <= 0.25
+        if not waits or waits[-1][1] != flow.recovery_wait:
+            waits.append((peer.now, flow.recovery_wait))
+        peer.advance(3 if peer.now == 4 else timeout)  # suspend while the first timer is armed
+        return set(), set(tasks)
+
+    monkeypatch.setattr(store, "stage_claim", staged)
+    monkeypatch.setattr(peer, "write_command", slow)
+    monkeypatch.setattr(asyncio, "wait", elapsed)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(claim.OwnershipUnconfirmed):
+            await flow.submit("004729")
+        assert waits == [(4, False), (9, True)]
+        assert peer.now * 1000 == vector["wait"][3][0]
+        assert flow.reconciling and not polls and len(store.pending_claims(peer.uid)) == 1
+        with pytest.raises(errors.Sec2Error):
+            await dev.security.claim()
+        peer.advance(vector["send_complete"] / 1000 - peer.now)
+        release.set()
+        if outcome == "ready":
+            assert await flow.wait_for_verification()
+            assert polls == [vector["send_complete"]] and peer.handshake_starts == 1
+            assert dev.security.sec2_session_open and not store.pending_claims(peer.uid)
+        else:
+            with pytest.raises(claim.OwnershipUnconfirmed):
+                await flow.wait_for_verification()
+            assert polls == (vector["pending_polls"] if outcome == "pending" else [])
+            if outcome == "pending":
+                peer.advance(1)
+                assert peer.now == vector["click"] / 1000 + 31
+                for raw in wire.claim_frames(K.RECEIPT, peer._serial, peer.attempts, peer.installation.receipt):
+                    frame = _ClaimFrame(raw)
+                    frame.arrived = peer.now
+                    peer._queue.append(frame)
+                assert peer._queue[0].arrived == 32
+                await asyncio.sleep(0)
+                with pytest.raises(claim.OwnershipUnconfirmed):
+                    await flow.wait_for_verification()
+            assert len(store.pending_claims(peer.uid)) == 1 and not peer.handshake_starts
+        assert not flow.reconciling
+        assert flow.missed_poll_target
+    assert peer.events.count("commit") == int(outcome != "timeout")
+    assert "cancel" not in peer.events and peer.events.count("start") == 1
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_advisory_expiry_retires_correlation(peer, store, refused):
+    if refused:
+        peer.refuse = 2
+    else:
+        peer.reason, peer.auth = 2, 4
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        if refused:
+            assert (await flow.start()).reason is claim.Eligibility.CHECKING
+        peer.advance(363)
+        with pytest.raises(OpenDisplayTimeoutError):
+            await flow.refresh()
+        assert peer.now == 364
+        peer.reply(K.RECOVERY, bytes(4))
+        with pytest.raises(errors.Sec2Error):
+            await flow.refresh()
+        assert peer.events == (["discover", "start"] if refused else ["discover"])
+        peer.reason, peer.auth = 3, 2
+        assert (await flow.discover()).reason is claim.Eligibility.CLAIMED
+
+
+@pytest.mark.parametrize("ready_at", [9, 29])
+async def test_foreground_timeout_does_not_interrupt_reserved_handshake(peer, store, monkeypatch, ready_at):
+    authenticate, read = claim.authenticate, peer.read_response
+    release = asyncio.Event()
+
+    async def delayed(timeout):
+        frame = await read(timeout)
+        if frame[:4] == b"\0Y\x88\0":
+            peer.advance(ready_at)
+        return frame
+
+    async def verifying(*args, **kwargs):
+        session = await authenticate(*args, **kwargs)
+        peer.advance(1)
+        await release.wait()
+        peer.advance(1)
+        return session
+
+    monkeypatch.setattr(claim, "authenticate", verifying)
+    monkeypatch.setattr(peer, "read_response", delayed)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        with pytest.raises(claim.OwnershipUnconfirmed):
+            await flow.submit("004729")
+        assert flow.phase is claim.Phase.VERIFYING and peer.handshake_starts == 1
+        await dev.security.abort_claim()
+        observer = asyncio.create_task(flow.wait_for_verification())
+        await asyncio.sleep(0)
+        observer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await observer
+        release.set()
+        if ready_at == 9:
+            assert await flow.wait_for_verification()
+            assert dev.security.sec2_session_open
+        else:
+            with pytest.raises(claim.OwnershipUnconfirmed):
+                await flow.wait_for_verification()
+            assert len(store.pending_claims(peer.uid)) == 1
+        assert peer.now == ready_at + 2
+    assert "readiness" not in peer.events and "cancel" not in peer.events

@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any, Final, Protocol, runtime_checkable
 
 from .errors import Sec2StorageError
@@ -136,6 +137,49 @@ def prepare_owner_update(store: KeyStore, name: str, uid: bytes | None) -> Owner
 # asyncio.to_thread copies the calling context. A timed-out worker must recheck
 # the live promotion deadline before writing or retiring a recoverable credential.
 promotion_check: ContextVar[Callable[[], None]] = ContextVar("promotion_check", default=lambda: None)
+
+
+class PromotionSnapshot:
+    """Share the unpublished path with CLI retirement. Never hold the lock across filesystem I/O."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._path: str | None = None
+
+    def create(self, directory: Path) -> int:
+        """Register the private file before any credentials are written."""
+        fd, path = tempfile.mkstemp(dir=directory)
+        with self._lock:
+            self._path = path
+        return fd
+
+    def publish(self, destination: Path) -> None:
+        """Retirement can occur while syncing either temporary file."""
+        with self._lock:
+            path = self._path
+        if path is None:
+            raise Sec2StorageError("Claim promotion retired")
+        promotion_check.get()()
+        # Replace and unlink compete for the same name. If retirement wins,
+        # a delayed replace fails without changing the canonical store.
+        os.replace(path, destination)
+        with self._lock:
+            self._path = None
+
+    def cleanup(self) -> None:
+        """On POSIX unlink even while the worker still has the file open."""
+        with self._lock:
+            path = self._path
+        if path is not None:
+            # Keep the name available to the retiring CLI if the worker pauses here.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            with self._lock:
+                if self._path == path:
+                    self._path = None
+
+
+promotion_snapshot: ContextVar[PromotionSnapshot | None] = ContextVar("promotion_snapshot", default=None)
 
 
 class _DocumentKeyStore:
@@ -326,18 +370,17 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def _save(self, document: dict[str, Any]) -> None:
         text = json.dumps(document, indent=2, sort_keys=True)
-        tmp: str | None = None
+        snapshot = promotion_snapshot.get() or PromotionSnapshot()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, tmp = tempfile.mkstemp(dir=self.path.parent)
+            fd = snapshot.create(self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
+                # Retirement may have run before mkstemp returned a path to register.
+                promotion_check.get()()
                 file.write(text)
                 file.flush()
                 os.fsync(file.fileno())
-            # The promotion deadline may expire while syncing either temporary file.
-            promotion_check.get()()
-            os.replace(tmp, self.path)
-            tmp = None
+            snapshot.publish(self.path)
             dir_fd = os.open(self.path.parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
@@ -346,9 +389,8 @@ class JsonFileKeyStore(_DocumentKeyStore):
         except OSError as err:
             raise Sec2StorageError(f"the key store {self.path} could not be written: {err}") from err
         finally:
-            if tmp is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
+            with contextlib.suppress(OSError):
+                snapshot.cleanup()
         if self.path.read_text(encoding="utf-8") != text:
             raise Sec2StorageError(f"the key store {self.path} did not read back")
 

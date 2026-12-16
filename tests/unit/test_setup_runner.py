@@ -1175,3 +1175,30 @@ async def test_a_release_without_an_area_installs_as_before(monkeypatch: pytest.
 
     assert installed[0][-1] == STEP2
     assert "use_without_key" in world.calls  # came up in claim mode, as a plain install does
+
+
+async def test_interim_claim_result_keeps_setup_link_for_verification(monkeypatch) -> None:
+    world = _World(claim_mode=True, config=_keyed())
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+    factory = _factory(world)
+    run.answer(await run.run_until_input(factory), True)
+    run.answer(await run.run_until_input(factory), world.code)
+    submit = _Flow.submit
+
+    async def pending(flow, code):
+        assert code == world.code
+        flow.reconciling = True
+        raise runner_mod.OwnershipUnconfirmed()
+
+    async def verified(flow):
+        return await submit(flow, world.code)
+
+    monkeypatch.setattr(_Flow, "submit", pending)
+    monkeypatch.setattr(_Flow, "wait_for_verification", verified, raising=False)
+    with pytest.raises(runner_mod.OwnershipUnconfirmed):
+        await run.run_until_input(factory)
+    assert run.confirming_claim and world.calls[-1] == "claim_begin"
+    assert await run.run_until_input(factory) is None
+    assert run.finished and not run.confirming_claim
+    assert world.calls.count("claim_begin") == world.calls.count("claim_confirm") == 1
+    assert "claim_abort" not in world.calls

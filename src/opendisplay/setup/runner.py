@@ -43,7 +43,7 @@ from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
-from ..sec2.claim import ClaimFlow, InvalidClaimCode, claim_time
+from ..sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, claim_time
 from ..sec2.errors import ClaimQuarantinedError
 from ..sec2.wire import DFLAG_HOLD, SecState
 from . import requests as rq
@@ -132,6 +132,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self._panel: int | None = None
         self._accepted: set[str] = set()
         self._claim_code: str | None = None
+        self._confirming = False
         self._selection: tuple[str, float] | None = None
         self._live: tuple[AsyncExitStack, Any] | None = None  # the claim link and its device
         self._live_flow: Any = None
@@ -312,6 +313,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 caller's own; called again for every step.
 
         Raises:
+            OwnershipUnconfirmed: Call again to await live verification when ``confirming_claim``
+                is true, or use ``abort_claim()`` to leave the connection.
             SetupError: The setup cannot go on (see the message); the run can be saved and resumed.
         """
         if self._stop_pending:
@@ -646,12 +649,18 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self._live_flow = flow
         return rq.NeedClaimCode(remaining_s=flow.remaining)
 
+    @property
+    def confirming_claim(self) -> bool:
+        """The previous submission is awaiting its final result on the live setup link."""
+        return self._confirming
+
     async def abort_claim(self) -> None:
         """Close the live setup link when the input UI is dismissed."""
         if self._live:
             stack, _ = self._live
             self._live = None
             self._claim_code = None
+            self._confirming = False
             self.pending = None
             try:
                 await self._live_flow.abort()
@@ -665,18 +674,25 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         stack, _ = self._live
         flow = self._live_flow
         code, self._claim_code = self._claim_code, None
-        if code is None:
+        if code is None and not self._confirming:
             return rq.NeedClaimCode(remaining_s=flow.remaining, retry=bool(flow.attempts))
         try:
             try:
-                verified = await flow.submit(code)
+                verified = await flow.wait_for_verification() if self._confirming else await flow.submit(code)
             except InvalidClaimCode:
                 return rq.NeedClaimCode(remaining_s=flow.remaining, retry=True)
             if not verified:
                 return rq.NeedClaimCode(remaining_s=flow.remaining, retry=True)
+        except OwnershipUnconfirmed:
+            if flow.reconciling:
+                self._confirming = True
+            else:
+                await self.abort_claim()
+            raise
         except BaseException:
             await self.abort_claim()
             raise
+        self._confirming = False
         self._live = self._live_flow = None
         await stack.aclose()
         return None

@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -72,6 +76,10 @@ def terminal(monkeypatch):
 
 @pytest.fixture
 def peer(monkeypatch):
+    return _claim_peer(monkeypatch)
+
+
+def _claim_peer(monkeypatch):
     config = parse_config_response(
         (Path(__file__).parents[2] / "fixtures/configs/bg22_alpha_drive_packets.bin").read_bytes()
     )
@@ -413,3 +421,169 @@ def test_no_private_terminal_never_draws(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     assert device.events == ["discover"]
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_exit_during_slow_commit(terminal, peer, tmp_path, capsys, argv, monkeypatch):
+    write = peer.write_command
+
+    async def slow(data, **kwargs):
+        if data[:4] == b"\0Y\6\0":
+            peer.advance(10)
+            await asyncio.Event().wait()
+        await write(data, **kwargs)
+
+    monkeypatch.setattr(peer, "write_command", slow)
+    terminal.extend([b"1", b"004729\n\x1b"])
+    with pytest.raises(SystemExit):
+        _run(tmp_path, *argv)
+    out = capsys.readouterr().err
+    assert "Ownership unconfirmed" in out and "Press Esc" in out
+    assert "Claim cancelled" not in out and "Display claimed" not in out
+    assert "cancel" not in peer.events and peer.events.count("start") == 1
+    assert len(JsonFileKeyStore(tmp_path / "keys.json").pending_claims(peer.uid)) == 1
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace"])
+def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, operation, monkeypatch):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    promote = JsonFileKeyStore.promote_claim
+    module = tempfile if operation == "mkstemp" else os
+    original = getattr(module, operation)
+
+    def stalled(*args, **kwargs):
+        if peer.handshake_starts and not entered.is_set():
+            peer.advance(10)
+            entered.set()
+            assert release.wait(3)
+        return original(*args, **kwargs)
+
+    def tracked(store, record):
+        try:
+            promote(store, record)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(module, operation, stalled)
+    monkeypatch.setattr(JsonFileKeyStore, "promote_claim", tracked)
+    terminal.extend([b"1", b"004729\n\x1b"])
+    try:
+        with pytest.raises(SystemExit):
+            _run(tmp_path, *argv)
+        assert entered.is_set() and not finished.is_set()
+        assert list(tmp_path.iterdir()) == [tmp_path / "keys.json"]
+        assert "Ownership unconfirmed" in capsys.readouterr().err
+    finally:
+        release.set()
+    assert finished.wait(1)
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    assert not store.confirmed(owner_slot(peer.uid))
+    assert store.pending_claims(peer.uid)[0].key == peer.k_dev
+    assert list(tmp_path.iterdir()) == [store.path]
+    assert "cancel" not in peer.events
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_cli_waits_for_late_receipt(terminal, peer, tmp_path, capsys, argv, monkeypatch):
+    stage, write, show = JsonFileKeyStore.stage_claim, peer.write_command, cli_claim._console.print
+    release = asyncio.Event()
+    phases = []
+
+    def staged(store, record):
+        stage(store, record)
+        peer.advance(3)
+
+    async def slow(data, **kwargs):
+        if data[:4] == b"\0Y\6\0":
+            peer.advance(5)
+            await release.wait()
+        await write(data, **kwargs)
+
+    def progress(text, *args, **kwargs):
+        show(text, *args, **kwargs)
+        if "Still waiting" in text:
+            phases.append(peer.now)
+            peer.advance(5)
+        if "Checking in the background" in text:
+            phases.append(peer.now)
+            peer.advance(1.1)
+            release.set()
+
+    monkeypatch.setattr(JsonFileKeyStore, "stage_claim", staged)
+    monkeypatch.setattr(peer, "write_command", slow)
+    monkeypatch.setattr(cli_claim._console, "print", progress)
+    terminal.extend([b"1", b"004729\n"])
+    _run(tmp_path, *argv)
+    assert phases == [8, 13] and peer.now == 14.1
+    assert peer.events.count("commit") == peer.events.count("start") == 1
+    assert peer.handshake_starts >= 1 and "cancel" not in peer.events
+    assert JsonFileKeyStore(tmp_path / "keys.json").confirmed(owner_slot(peer.uid)) == peer.k_dev
+    assert "Ownership unconfirmed" in capsys.readouterr().err
+
+
+def _exit_stalled(directory, operation, stall, *argv):
+    patch = pytest.MonkeyPatch()
+    device = _claim_peer(patch)
+    keys = iter("1004729\n\x1b")
+    patch.setattr(cli_claim, "_terminal", lambda: nullcontext(lambda flush: "" if flush else next(keys)))
+    module = tempfile if operation == "mkstemp" else os
+    original = getattr(module, operation)
+
+    worker = None
+    if operation == "unlink":
+        replace = os.replace
+
+        def fail_save(*args, **kwargs):
+            nonlocal stall, worker
+            if device.handshake_starts:
+                stall -= 1
+                if not stall:
+                    worker = threading.current_thread()
+                    raise OSError("promotion save failed")
+            return replace(*args, **kwargs)
+
+        patch.setattr(os, "replace", fail_save)
+
+    def pause(*args, **kwargs):
+        nonlocal stall
+        if operation == "unlink":
+            if threading.current_thread() is not worker:
+                return original(*args, **kwargs)
+        elif device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode)):
+            stall -= 1
+        if not stall:
+            device.advance(10)
+            threading.Event().wait()
+        return original(*args, **kwargs)
+
+    patch.setattr(module, operation, pause)
+    _run(Path(directory), *argv)
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+@pytest.mark.parametrize("stall", [1, 2])
+@pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace", "unlink"])
+def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation, stall):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\nfrom test_cli_sec2 import _exit_stalled\n"
+            "_exit_stalled(sys.argv[1], sys.argv[2], int(sys.argv[3]), *sys.argv[4:])",
+            str(tmp_path),
+            operation,
+            str(stall),
+            *argv,
+        ],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 1 and b"Ownership unconfirmed" in result.stderr
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    assert list(tmp_path.iterdir()) == [store.path]
+    uid = ClaimPeer().uid
+    (pending,) = store.pending_claims(uid)
+    assert store.confirmed(owner_slot(uid)) == (pending.key if stall == 2 else None)
