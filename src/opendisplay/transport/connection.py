@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from bleak.backends.characteristic import BleakGATTCharacteristic
     from bleak.backends.device import BLEDevice
 
+    from .base import Transport
+
 _LOGGER = logging.getLogger(__name__)
 
 # Bounded number of clear-cache-and-rediscover retries on a stale-GATT-cache
@@ -28,6 +31,31 @@ MAX_CACHE_RETRIES = 2
 
 # Bound each teardown step even when the backend never confirms a dropped link.
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
+
+
+_disconnects: set[asyncio.Task[None]] = set()
+
+
+async def disconnect_link(transport: Transport, remaining: float | None) -> None:
+    """Keep the original disconnect alive after the foreground budget expires."""
+    identity = getattr(transport, "link_identity", transport)
+
+    async def close() -> None:
+        if identity == getattr(transport, "link_identity", transport):
+            with contextlib.suppress(Exception):
+                await transport.disconnect()
+
+    task = asyncio.create_task(close())
+    _disconnects.add(task)
+    task.add_done_callback(_disconnects.discard)
+    await asyncio.wait((task,), timeout=remaining)
+
+
+async def drain_disconnects(timeout: float) -> None:
+    """Give pending disconnects on this loop a chance to finish before CLI shutdown."""
+    pending = [task for task in _disconnects.copy() if task.get_loop() is asyncio.get_running_loop()]
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
 
 
 class BLEConnection:
@@ -71,6 +99,7 @@ class BLEConnection:
         self.max_attempts = max_attempts
         self.use_services_cache = use_services_cache
         self._disconnected_callback = disconnected_callback
+        self._disconnect_notified = False
 
         self._client: BleakClient | None = None
         self._notification_queue: asyncio.Queue[bytes] = asyncio.Queue()
@@ -218,6 +247,7 @@ class BLEConnection:
             disconnected_callback=self._on_disconnect,
         )
 
+        self._disconnect_notified = False
         _LOGGER.debug("Connected to %s", self.mac_address)
 
         # Start notifications
@@ -226,15 +256,22 @@ class BLEConnection:
     async def _clear_cache_and_drop(self) -> None:
         """Clear the proxy GATT cache on the current client, then disconnect it."""
         client = self._client
+        if client is None:
+            return
+        wait = None
         try:
             clear = getattr(client, "clear_cache", None)
             if callable(clear):
                 await clear()  # pylint: disable=not-callable
+        except asyncio.CancelledError:
+            wait = 0
+            raise
         except Exception as err:  # noqa: BLE001 - best-effort
             _LOGGER.debug("clear_cache during connect retry failed: %s", err)
         finally:
             if self._client is client:
-                await self.disconnect()
+                # Wait before retrying, but never keep a cancelled selection waiting.
+                await disconnect_link(self, wait)
 
     async def disconnect(self) -> None:
         """Retire this link immediately and close its client even on cancellation."""
@@ -243,6 +280,7 @@ class BLEConnection:
         self._retire_notifications("disconnect")
         if client is None:
             return
+        self._notify_disconnect()
         try:
             # Stop the BlueZ watcher first, in case the ACL disconnect fails.
             if char is not None and client.is_connected:
@@ -352,6 +390,13 @@ class BLEConnection:
         # where disconnect() is never called and leftovers would otherwise ride
         # into the next connect() on this object.
         self._retire_notifications("link drop")
+        self._notify_disconnect()
+
+    def _notify_disconnect(self) -> None:
+        """Report retirement once even if a platform drop preceded local close."""
+        if self._disconnect_notified:
+            return
+        self._disconnect_notified = True
         if self._disconnected_callback is not None:
             try:
                 self._disconnected_callback()

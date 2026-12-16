@@ -20,9 +20,8 @@ from .exceptions import (
     BLETimeoutError,
     OpenDisplayError,
 )
-from .sec2.claim import drain_disconnects
 from .sec2.keystore import DEFAULT_PATH, JsonFileKeyStore
-from .transport.connection import DROPPED_CLIENT_CLOSE_TIMEOUT
+from .transport.connection import DROPPED_CLIENT_CLOSE_TIMEOUT, drain_disconnects
 
 _T = TypeVar("_T")
 

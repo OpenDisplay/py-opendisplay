@@ -567,3 +567,16 @@ async def test_retired_recovery_cannot_publish(path, stop, store, peer, monkeypa
             await task
     assert await asyncio.to_thread(finished.wait, 3)
     assert store.path.read_bytes() == before
+
+
+def test_discard_paused_record_does_not_skip_next_key(store):
+    store.stage_claim(A)
+    store.stage_claim(B)
+    step = store.recovery_step(B.uid)
+    store.pause_recovery(step)
+    current = store.pending_claims(B.uid)[0]
+    assert current == B
+    store.discard_claim(current, accept_loss_of_access=True)
+    with pytest.raises(Sec2StorageError, match="No paused"):
+        reopen(store).recovery_step(B.uid, paused_only=True)
+    assert reopen(store).recovery_step(B.uid).key == A.key

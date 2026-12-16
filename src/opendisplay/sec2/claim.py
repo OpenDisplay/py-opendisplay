@@ -15,6 +15,7 @@ from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 from ..exceptions import OpenDisplayTimeoutError
+from ..transport.connection import disconnect_link
 from . import kdf, primitives, wire
 from .errors import Sec2Error, Sec2FragmentError, Sec2StorageError
 from .keystore import ClaimStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
@@ -35,31 +36,6 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise OpenDisplayTimeoutError("Claim deadline expired")
     return remaining
-
-
-_disconnects: set[asyncio.Task[None]] = set()
-
-
-async def disconnect_link(transport: Transport, remaining: float) -> None:
-    """Keep the original disconnect alive after the foreground budget expires."""
-    identity = getattr(transport, "link_identity", transport)
-
-    async def close() -> None:
-        if identity == getattr(transport, "link_identity", transport):
-            with contextlib.suppress(Exception):
-                await transport.disconnect()
-
-    task = asyncio.create_task(close())
-    _disconnects.add(task)
-    task.add_done_callback(_disconnects.discard)
-    await asyncio.wait((task,), timeout=remaining)
-
-
-async def drain_disconnects(timeout: float) -> None:
-    """Give pending disconnects on this loop a chance to finish before CLI shutdown."""
-    pending = [task for task in _disconnects.copy() if task.get_loop() is asyncio.get_running_loop()]
-    if pending:
-        await asyncio.wait(pending, timeout=timeout)
 
 
 async def store_call[T, **P](operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:

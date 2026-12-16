@@ -603,3 +603,43 @@ def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim", "--try-next", peer.uid.hex())
     assert store.path.read_bytes() == before and peer.handshake_starts == 0
+
+
+@pytest.mark.parametrize("uid", ["short", "0000000000000000", "current"])
+def test_invalid_recovery_never_draws(peer, tmp_path, uid):
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim", "--recover", peer.uid.hex() if uid == "current" else uid)
+    assert not peer.handshake_starts and "start" not in peer.events
+
+
+async def test_deadline_during_finish_cancellation():
+    from types import SimpleNamespace
+
+    stopped = asyncio.Event()
+    flow = SimpleNamespace(remaining=0, phase=claim.Phase.INSTALLING)
+
+    async def finish():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+    def escape(flush):
+        raise cli_claim.OpenDisplayError("Claim cancelled")
+
+    with pytest.raises(claim.OwnershipUnconfirmed):
+        await cli_claim._wait(finish(), escape, flow, "Confirming")
+    await asyncio.wait_for(stopped.wait(), 1)
+
+
+def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys):
+    async def timeout():
+        raise TimeoutError
+
+    monkeypatch.setattr(peer, "connect", timeout)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert "Claim timed out" in capsys.readouterr().err and not peer.written

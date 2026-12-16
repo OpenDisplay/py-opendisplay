@@ -87,6 +87,8 @@ async def test_round_count(peer, store, ordinal):
             assert await flow.submit("004 729")
             assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
             assert [len(x) for x in peer.written] == [16] + [101] * ordinal + [86, 20]
+        with pytest.raises(Sec2Error, match="No claim input"):
+            await flow.submit("004729")
         assert all(x[3] == 0x80 for x in peer.written)
 
 
@@ -166,13 +168,38 @@ async def test_deadline_includes_connection_and_corrections(peer, store, elapsed
             assert len(peer.written) == 2 and not peer.is_connected
 
 
-@pytest.mark.parametrize("kind", ["uid", "share", "ordinal", "retry", "proof", "install", "legacy", "finish", "late"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "uid",
+        "share",
+        "ordinal",
+        "retry",
+        "repeated",
+        "count",
+        "refusal",
+        "error",
+        "proof",
+        "install",
+        "legacy",
+        "finish",
+        "late",
+    ],
+)
 async def test_malformed_or_late_notifications(peer, store, monkeypatch, kind):
     read = peer.read_response
 
+    share = None
+
     async def corrupt(timeout):
+        nonlocal share
         data = bytearray(await read(timeout))
         if data[:3] == b"\0Z\x90":
+            share = data[32:]
+            if kind == "refusal":
+                return wire.value(0x5A, 0x91, bytes([8, 0, 0]))
+            if kind == "error":
+                return wire.value(0x5A, 0x9F, bytes([0x11, 1]))
             if kind == "uid":
                 data[4] ^= 1
             if kind == "share":
@@ -182,8 +209,13 @@ async def test_malformed_or_late_notifications(peer, store, monkeypatch, kind):
                 data[2] += 1
             if kind == "proof":
                 data[4] ^= 1
-        if data[:3] == b"\0Z\xb1" and kind == "retry":
-            data[7] = 0
+        if data[:3] == b"\0Z\xb1":
+            if kind == "retry":
+                data[7] = 0
+            if kind == "repeated":
+                data[7:] = share
+            if kind == "count":
+                data[4] = 3
         if data[:3] == b"\0V\1":
             if kind == "install":
                 data[4] &= ~wire.DFLAG_INSTALL
@@ -202,7 +234,7 @@ async def test_malformed_or_late_notifications(peer, store, monkeypatch, kind):
         invoked = kind in ("finish", "late")
         with pytest.raises(claim.OwnershipUnconfirmed if invoked else Sec2Error):
             await flow.start()
-            await flow.submit("000000" if kind == "retry" else "004729")
+            await flow.submit("000000" if kind in ("retry", "repeated", "count") else "004729")
         assert not dev.security.sec2_session_open and not peer.is_connected
         assert len(store.pending_claims(peer.uid)) == int(invoked)
         assert peer.events.count("finish") == int(invoked)
@@ -526,3 +558,104 @@ async def test_cancel_selection_during_connect(peer, store, monkeypatch):
         await task
     await asyncio.wait_for(closed.wait(), 1)
     assert not peer.is_connected
+
+
+@pytest.mark.parametrize("byte,value", [(2, 1), (3, 3), (5, 1), (17, wire.DFLAG_INSTALL), (18, 9)])
+def test_inconsistent_claim_status(byte, value):
+    from opendisplay.exceptions import InvalidResponseError
+
+    status = bytearray(h(V["status"][0]["status"]))
+    status[byte] = value
+    with pytest.raises(InvalidResponseError, match="Inconsistent"):
+        wire.parse_sec_status(bytes(status))
+
+
+async def test_invalid_selection_before_connect(peer, store):
+    from opendisplay.exceptions import OpenDisplayTimeoutError
+
+    connection = opendisplay.connect(transport=peer, key_store=store)
+    with pytest.raises(ValueError):
+        connection.select_claim(peer.now, b"short")
+    connection.select_claim(peer.now, peer.uid)
+    peer.advance(180)
+    with pytest.raises(ValueError):
+        connection.select_claim(peer.now, peer.uid)
+    with pytest.raises(OpenDisplayTimeoutError):
+        await connection.__aenter__()
+    assert not peer.written and not peer.is_connected
+
+
+async def test_claim_checks_owner_added_after_selection(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        peer.k_dev = b"k" * 16
+        store.promote("previous", peer.k_dev, uid=peer.uid)
+        with pytest.raises(Sec2Error, match="Ownership verified"):
+            await dev.security.claim(selected_at=peer.now, expected_uid=peer.uid)
+        assert dev.security.sec2_session_open and "start" not in peer.events
+
+
+@pytest.mark.parametrize("known", [False, True])
+async def test_selected_uid_cannot_change(peer, store, known):
+    connection = opendisplay.connect(transport=peer, key_store=store)
+    wrong = bytes(8)
+    if known:
+        store.promote("previous", b"k" * 16, uid=wrong)
+    connection.select_claim(peer.now, wrong)
+    with pytest.raises(Sec2Error, match="Selected display changed"):
+        async with connection as dev:
+            assert not known
+            await dev.security.claim(selected_at=peer.now, expected_uid=peer.uid)
+    assert not peer.handshake_starts and "start" not in peer.events
+
+
+async def test_changed_stage_receipt_stops_install(peer, store, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(store, "stage_claim", lambda record: replace(record, uid=bytes(8)))
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        await flow.start()
+        with pytest.raises(Sec2Error, match="Staged credential changed"):
+            await flow.submit("004729")
+    assert not peer.handshake_starts and not peer.claimed
+
+
+async def test_recovery_rejects_unbound_index(peer, store, monkeypatch):
+    from opendisplay.sec2.keystore import PendingClaim
+
+    peer.k_dev = b"k" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
+    monkeypatch.setattr(store, "confirm_recovery", lambda step: "unrelated")
+    connection = opendisplay.connect(transport=peer, key_store=store)
+    with pytest.raises(Sec2Error, match="verified owner record"):
+        await connection.__aenter__()
+    assert not connection.security.sec2_session_open and not peer.is_connected
+
+
+async def test_claim_requires_store_and_sleep_inclusive_clock(peer, store, monkeypatch):
+    async with opendisplay.connect(transport=peer, claim_selected_at=peer.now) as dev:
+        with pytest.raises(ValueError, match="durable"):
+            await dev.security.claim(selected_at=peer.now)
+    monkeypatch.delattr(claim.time, "CLOCK_BOOTTIME", raising=False)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        with pytest.raises(Sec2Error, match="sleep-inclusive"):
+            await dev.security.claim(selected_at=peer.now)
+    assert not peer.written
+
+
+async def test_start_retries_zero_host_prefix_locally(peer, store, monkeypatch):
+    original = claim.secrets.token_bytes
+    samples = iter([bytes(12), b"h" * 12])
+    monkeypatch.setattr(claim.secrets, "token_bytes", lambda n: next(samples) if n == 12 else original(n))
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        await flow.start()
+    assert len(peer.written) == 1 and peer.written[0][4:] == b"h" * 12
+
+
+async def test_claim_rejects_mismatched_cached_status(peer, store):
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        await dev.security.refresh_status()
+        with pytest.raises(Sec2Error, match="Selected display changed"):
+            await dev.security.claim(selected_at=peer.now, expected_uid=bytes(8))
+    assert "start" not in peer.events

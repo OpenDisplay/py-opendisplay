@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from opendisplay.transport import connection as connection_module
-from opendisplay.transport.connection import BLEConnection
+from opendisplay.transport.connection import BLEConnection, disconnect_link
 
 
 def _dropped_client() -> MagicMock:
@@ -97,8 +97,6 @@ async def test_stale_client_cannot_flush_or_retire_new_reader():
 
 
 def test_shutdown_during_stop_notify_still_disconnects_original_link():
-    from opendisplay.sec2.claim import disconnect_link
-
     client = _dropped_client()
     client.is_connected = True
     conn = _with_client(client)
@@ -122,7 +120,6 @@ def test_shutdown_during_stop_notify_still_disconnects_original_link():
 
 def test_cli_drains_both_teardown_steps(monkeypatch):
     from opendisplay import cli_common
-    from opendisplay.sec2.claim import disconnect_link
 
     monkeypatch.setattr(connection_module, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
     monkeypatch.setattr(cli_common, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
@@ -142,3 +139,107 @@ def test_cli_drains_both_teardown_steps(monkeypatch):
     client.stop_notify.assert_awaited_once()
     client.disconnect.assert_awaited_once()
     assert not client.is_connected
+
+
+@pytest.mark.parametrize("phase", ["cache", "stop", "disconnect"])
+async def test_cancel_cache_retry_keeps_original_cleanup(monkeypatch, phase):
+    import opendisplay
+    from opendisplay.sec2.claim import claim_time
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    client = _dropped_client()
+    client.is_connected = True
+    client.start_notify = AsyncMock(side_effect=RuntimeError("Invalid handle"))
+    client.services.get_service.return_value.get_characteristic.return_value.properties = []
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock())
+    establish = AsyncMock(return_value=client)
+    monkeypatch.setattr(connection_module, "establish_connection", establish)
+
+    async def clear():
+        if phase == "cache":
+            started.set()
+            await asyncio.Event().wait()
+        raise RuntimeError("proxy unavailable")
+
+    async def stop(char):
+        if phase == "stop":
+            started.set()
+        if phase != "disconnect":
+            await release.wait()
+
+    async def close():
+        if phase == "disconnect":
+            started.set()
+        await release.wait()
+        closed.set()
+
+    client.clear_cache = AsyncMock(side_effect=clear)
+    client.stop_notify.side_effect = stop
+    client.disconnect.side_effect = close
+    selection = opendisplay.connect(transport=conn, claim_selected_at=claim_time())
+    task = asyncio.create_task(selection.__aenter__())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        done, _ = await asyncio.wait([task], timeout=0.5)
+        assert task in done and task.cancelled()
+        assert not closed.is_set() and conn._client is None
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait_for(closed.wait(), 1)
+    client.stop_notify.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+    establish.assert_awaited_once()
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_owner_notified_once_per_link(monkeypatch, remote):
+    notify = MagicMock()
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock(), disconnected_callback=notify)
+    clients = [_dropped_client(), _dropped_client()]
+    for client in clients:
+        client.is_connected = True
+        client.start_notify = AsyncMock()
+        client.services.get_service.return_value.get_characteristic.return_value.properties = []
+    monkeypatch.setattr(connection_module, "establish_connection", AsyncMock(side_effect=clients))
+    for i, client in enumerate(clients, 1):
+        await conn.connect()
+        receive = client.start_notify.await_args.args[1]
+        receive(None, bytearray(b"current"))
+        assert await conn.read_response(0) == b"current"
+        if remote:
+            client.is_connected = False
+            conn._on_disconnect(client)
+        await conn.disconnect()
+        assert notify.call_count == i
+        conn._on_disconnect(client)
+        receive(None, bytearray(b"late"))
+        assert notify.call_count == i and conn._notification_queue.empty()
+
+
+@pytest.mark.parametrize("claim", [False, True])
+async def test_backend_mtu_alone_does_not_qualify(claim):
+    from opendisplay.sec2.errors import Sec2Error
+    from opendisplay.sec2.session import require_capacity
+
+    client = _dropped_client()
+    client.is_connected = True
+    client.mtu_size = 247
+    with pytest.raises(Sec2Error, match="capacity"):
+        await require_capacity(_with_client(client), claim=claim)
+
+
+async def test_redraw_wait_reads_only_from_original_link(monkeypatch):
+    client = _dropped_client()
+    client.is_connected = True
+    conn = _with_client(client)
+
+    def delayed(*keys):
+        conn._notification_queue.put_nowait(b"redrawn")
+        return 1
+
+    monkeypatch.setattr(connection_module.redraw, "remaining", delayed)
+    assert await conn.read_response(0.001) == b"redrawn"

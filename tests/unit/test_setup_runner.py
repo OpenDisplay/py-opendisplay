@@ -1195,3 +1195,15 @@ async def test_uncertain_claim_closes_setup_link(monkeypatch) -> None:
         await run.run_until_input(factory)
     assert world.calls.count("claim_begin") == 1
     assert "claim_abort" in world.calls
+
+
+async def test_owner_verified_after_selection_skips_code() -> None:
+    world = _World(claim_mode=True, config=_keyed())
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+    selection = await run.run_until_input(_factory(world))
+    assert isinstance(selection, rq.NeedClaimSelection)
+    run.answer(selection, True)
+    world.state = SecState.CLAIMED
+    world.claim_mode = False
+    assert await run.run_until_input(_factory(world)) is None
+    assert run.finished and "claim_begin" not in world.calls

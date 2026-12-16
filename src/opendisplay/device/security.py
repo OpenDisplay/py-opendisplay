@@ -51,6 +51,7 @@ from ..sec2.keystore import (
 from ..sec2.session import Sec2Session, authenticate, require_capacity
 from ..sec2.wire import SecState, SecStatus
 from ..transport import TcpTransport
+from ..transport.connection import disconnect_link
 
 if TYPE_CHECKING:
     from ..models.ident import DeviceIdent
@@ -498,7 +499,7 @@ class SecurityView:
         else:
             return False
         self._channel().reset()
-        await claim_protocol.disconnect_link(self._transport(), remaining)
+        await disconnect_link(self._transport(), remaining)
         return True
 
     async def rotate_key(self) -> bytes:

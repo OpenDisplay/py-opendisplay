@@ -40,9 +40,10 @@ from ..models.profile import DeviceProfile, build_profile, find_drive_mode
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
-from ..sec2.claim import claim_time, disconnect_link
+from ..sec2.claim import claim_time
 from ..sec2.keystore import KeyStore, PendingClaim
 from ..sec2.wire import SecState
+from ..transport.connection import disconnect_link
 from .drive_write import (
     RectWrite,
     drive_frame_key,
