@@ -210,13 +210,13 @@ class SecurityView:
             status.sec_ver != wire.VERSION
             or status.uid != record.uid
             or status.state != SecState.CLAIMED
-            or record not in store.pending_claims(record.uid)
+            or (selected := next((item for item in store.pending_claims(record.uid) if item == record), None)) is None
         ):
             raise Sec2Error("No matching pending claim on this display")
         channel.require_link(identity)
         session = await self._authenticate(record.key, record.uid)
         channel.require_link(identity)
-        await asyncio.to_thread(store.promote_claim, record)
+        await asyncio.to_thread(store.promote_claim, selected)
         channel.require_link(identity)
         self._slot = owner_slot(record.uid)
         self._install(session, record.key, record.uid)

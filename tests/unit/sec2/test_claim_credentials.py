@@ -162,7 +162,7 @@ async def test_store_cases(case, store, peer, monkeypatch):
             assert reopen(store).pending_claims(B.uid) == [new]
         else:
             await protected(store, peer)
-            assert not reopen(store).pending_claims(B.uid)
+            assert reopen(store).pending_claims(B.uid) == [old]
             assert reopen(store).confirmed(owner_slot(B.uid)) == new.key
             await protected(store, peer)
     elif case == "reserved-hello":
@@ -181,17 +181,18 @@ async def test_store_cases(case, store, peer, monkeypatch):
             flow = await dev.security.claim()
             await flow.start()
             assert await flow.submit("004729")
-        assert peer.handshake_starts == 1 and not store.pending_claims(B.uid)
+        assert peer.handshake_starts == 1 and store.pending_claims(B.uid) == [A]
         assert reopen(store).confirmed(owner_slot(B.uid)) == peer.k_dev
     elif case == "promotion-interrupted":
-        store.stage_claim(B)
         peer.k_dev = B.key
         for field in ("uid", "confirmed"):
+            selected = store.stage_claim(B)
             with monkeypatch.context() as patch:
                 patch.setattr(store, field, Mock(return_value=bytes(8)))
                 with pytest.raises(Sec2StorageError):
-                    store.promote_claim(B)
-            assert reopen(store).pending_claims(B.uid) == [B]
+                    store.promote_claim(selected)
+            assert not reopen(store).pending_claims(B.uid)
+            assert reopen(store).confirmed(owner_slot(B.uid)) == B.key
         await protected(store, peer)
         assert not reopen(store).pending_claims(B.uid)
     elif case in ("same-name", "same-mac"):
@@ -393,7 +394,7 @@ async def test_delayed_key_change_keeps_concurrent_credentials(store, peer, monk
         assert reopen(store).keys_to_try(slot) == [C.key]
 
 
-@pytest.mark.parametrize("stall", ["entry", "owner", "retirement"])
+@pytest.mark.parametrize("stall", ["entry", "owner", "published"])
 async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(store, peer, monkeypatch, stall):
     # Time advances at receipt delivery, after all commit fragments were handed off.
     read = peer.read_response
@@ -408,7 +409,6 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
     promote = store.promote_claim
 
     fsync = os.fsync
-    writes = iter(("owner", "retirement"))
 
     def pause():
         entered.set()
@@ -416,7 +416,7 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
 
     def sync(fd):
         fsync(fd)
-        if stat.S_ISREG(os.fstat(fd).st_mode) and next(writes, None) == stall:
+        if ("owner" if stat.S_ISREG(os.fstat(fd).st_mode) else "published") == stall:
             pause()
 
     def blocked(record):
@@ -443,8 +443,8 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
         finally:
             release.set()
         assert await asyncio.to_thread(finished.wait, 1)
-    assert len(reopen(store).pending_claims(B.uid)) == 1
-    assert reopen(store).confirmed(owner_slot(B.uid)) == (peer.k_dev if stall == "retirement" else None)
+    assert len(reopen(store).pending_claims(B.uid)) == (0 if stall == "published" else 1)
+    assert reopen(store).confirmed(owner_slot(B.uid)) == (peer.k_dev if stall == "published" else None)
     assert list(store.path.parent.iterdir()) == [store.path]
     await protected(store, peer)
 
@@ -457,3 +457,39 @@ def test_replaced_candidate_is_not_promoted_by_stale_callback(store):
     update(slot, A.key)
     assert reopen(store).confirmed(slot) is None
     assert reopen(store).keys_to_try(slot) == [A.key]
+
+
+async def test_full_store_before_commit_preserves_pass(store, peer, monkeypatch):
+    slot = owner_slot(peer.uid)
+    store.promote(slot, C.key, uid=peer.uid)
+    store.stage_claim(A)
+    store.stage_claim(B)
+    store.advance_recovery(store.recovery_step(peer.uid))
+    step = store.recovery_step(peer.uid)
+    async with opendisplay.connect(transport=peer, key_store=store) as dev:
+        flow = await dev.security.claim()
+        await flow.start()
+        snapshot = store.path.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", Mock(side_effect=OSError("full")))
+            with pytest.raises(Sec2StorageError, match="full"):
+                await flow.submit("004729")
+    assert "commit" not in peer.events
+    assert store.path.read_bytes() == snapshot
+    reopened = reopen(store)
+    assert reopened.confirmed(slot) == C.key
+    assert reopened.pending_claims(peer.uid) == [B, A]
+    assert reopened.recovery_step(peer.uid) == step
+
+
+@pytest.mark.parametrize("imports", ["A", owner_slot(A.uid)])
+async def test_legacy_login_still_uses_bound_import(store, peer, imports):
+    store.promote(imports, C.key, uid=peer.uid)
+    release = store.owner_update(imports, peer.uid)
+    store.add_candidate(imports, A.key, "import")
+    release(imports, None)
+    store.promote("B", B.key, uid=peer.uid)
+    peer.k_dev = A.key
+    await protected(store, peer)
+    assert peer.handshake_starts == 1
+    assert store.confirmed(imports) == A.key

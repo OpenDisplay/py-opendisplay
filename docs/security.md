@@ -51,9 +51,11 @@ Custom claim stores must implement `owner_update(name, uid)` by taking a snapsho
 of the relevant owner and candidate records. Its callback receives the selected
 index and a verified key (or `None` for release). Compare and update atomically,
 guarding the verified owner and selected candidate while retaining unrelated
-concurrent imports. In `promote_claim`, call
+concurrent imports. In `promote_claim`, verify the selected record and revision under
+the store lock. In one durable replacement set the active key, remove only the matching
+pending record and clear that UID's recovery pass. Call
 `opendisplay.sec2.keystore.promotion_check.get()()` immediately before publishing
-each write, including retirement of the pending record. A timeout must leave the key
+and again after reading back the active UID and key. A timeout must leave the key
 recoverable even if the storage worker outlives the caller.
 
 If the key is lost, factory-reset the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
