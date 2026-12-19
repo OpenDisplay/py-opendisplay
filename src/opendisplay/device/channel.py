@@ -422,10 +422,7 @@ class SecureChannel:
         if status == 0xFF:
             # The dispatcher uses the same refusal bytes in plaintext and sealed replies (header § 10).
             if code == Refusal.QUARANTINED and self.session is None:
-                raise ClaimQuarantinedError(
-                    "The display is quarantined after leaving claim mode without a key. "
-                    "Wait 10 minutes or power-cycle it once before trying again."
-                )
+                raise ClaimQuarantinedError()
             if code == Refusal.CLAIM_MODE:
                 raise ClaimModeError(command)
             if code == Refusal.OVERSIZE:

@@ -36,6 +36,8 @@ _IDENT_REQUEST = _H("00 46")
 _IDENT = _H("00 46 0A 03 00")
 _LIST = _H("00 58 01 00 20")
 _INVENTORY = _H("00 58 01 00 00 FF 01 07")
+_PROBE = _H("00 58 05")
+_FORBIDDEN = _H("FF 58 06 05")
 
 
 def _request(name: str) -> bytes:
@@ -59,6 +61,14 @@ def _ble(monkeypatch, fake):
     for method in ("connect", "disconnect", "write_command", "read_response", "drain_notifications"):
         monkeypatch.setattr(ble, method, getattr(fake, method))
     return ble
+
+
+def _tcp(monkeypatch, fake, **kwargs):
+    tcp = TcpTransport("192.0.2.7", 2446, **kwargs)
+    tcp._writer = SimpleNamespace(is_closing=lambda: False)
+    for method in ("connect", "disconnect", "write_command", "read_response", "drain_notifications"):
+        monkeypatch.setattr(tcp, method, getattr(fake, method))
+    return tcp
 
 
 def _owner_session(dev):
@@ -274,8 +284,8 @@ async def test_public_facades_share_a_store_view(fake_transport) -> None:
         assert directory is not None and directory.ids == ()
 
 
-async def test_owner_operation_refuses_plaintext_before_writing(fake_transport, monkeypatch) -> None:
-    fake = fake_transport([_IDENT, _INVENTORY, _reply("unadopted_info")])
+async def test_plaintext_refusal_is_asked_once_and_sends_no_mutation(fake_transport, monkeypatch) -> None:
+    fake = fake_transport([_IDENT, _INVENTORY, _reply("unadopted_info"), _FORBIDDEN])
     async with _device(_ble(monkeypatch, fake)) as dev:
         await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
@@ -284,7 +294,8 @@ async def test_owner_operation_refuses_plaintext_before_writing(fake_transport, 
             await dev.stores.adopt(ref, confirmed=True)
         with pytest.raises(Sec2RequiredError):
             await dev.stores.configure_slideshow(SlideshowPreference(SlideshowMode.LEGACY))
-    assert fake.written == [_IDENT_REQUEST, _LIST, _request("unadopted_info")]
+        assert fake.is_connected
+    assert fake.written == [_IDENT_REQUEST, _LIST, _request("unadopted_info"), _PROBE]
 
 
 async def test_list_slots_advances_by_short_page_count(fake_transport) -> None:
@@ -416,7 +427,7 @@ async def test_initialize_refuses_when_reread_differs_from_prompt(fake_transport
         assert ref is not None
         prepared = await dev.stores.prepare_initialize(ref)
         await dev.stores.info(2)
-        with pytest.raises(ProtocolError, match="changed since the owner saw it"):
+        with pytest.raises(ProtocolError, match="changed since the user saw it"):
             await dev.stores.confirm_initialize(prepared, confirmed=True)
         before = list(fake.written)
         with pytest.raises(ValueError, match="prompt is not current"):
@@ -486,20 +497,15 @@ async def test_clear_config_invalidates_directory_and_references_on_same_link(fa
 
 
 async def test_tcp_cannot_supply_ble_owner_context(fake_transport, monkeypatch) -> None:
-    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, _reply("unadopted_info"))])
-    tcp = TcpTransport("127.0.0.1", 2446, tls=True, psk=bytes(16))
-    tcp._writer = SimpleNamespace(is_closing=lambda: False)
-    for method in ("connect", "disconnect", "write_command", "read_response", "drain_notifications"):
-        monkeypatch.setattr(tcp, method, getattr(fake, method))
-
-    async with _device(tcp) as dev:
+    fake = fake_transport([_IDENT, *_sealed(_INVENTORY, _reply("unadopted_info"), _FORBIDDEN)])
+    async with _device(_tcp(monkeypatch, fake, tls=True, psk=bytes(16))) as dev:
         _owner_session(dev)
         await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
         assert ref is not None
         with pytest.raises(Sec2RequiredError):
             await dev.stores.adopt(ref, confirmed=True)
-    assert _owner_commands(fake) == [_IDENT_REQUEST, _LIST, _request("unadopted_info")]
+    assert _owner_commands(fake) == [_IDENT_REQUEST, _LIST, _request("unadopted_info"), _PROBE]
 
 
 @pytest.mark.parametrize(

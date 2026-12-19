@@ -66,7 +66,7 @@ class QualifiedUploadCommands:
         @property
         def _channel(self) -> SecureChannel: ...
 
-        def _owner(self) -> AbstractAsyncContextManager[None]: ...
+        def _mutation(self) -> AbstractAsyncContextManager[None]: ...
 
         async def _require_info(self, ref: StoreRef, flag: StoreFlag) -> StoreInfo: ...
 
@@ -106,7 +106,7 @@ class QualifiedUploadCommands:
             raise ValueError("Frame length must be positive and fit in four bytes")
         if replace_digest is not None and not 0 <= replace_digest <= 0xFFFFFFFF:
             raise ValueError("Replacement digest must fit in four unsigned bytes")
-        async with self._owner():
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.WRITE_PIPE if pipe else StoreFlag.WRITE_DIRECT)
             _require_slot(info, slot)
             if len(data) != info.frame_bytes:
@@ -188,7 +188,7 @@ class QualifiedUploadCommands:
         body = build_named_store_start_body(
             slot, mode, passes, identity.digest, uncompressed_size=len(frames) if compressed else None
         )
-        async with self._owner():
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.WRITE_NAMED)
             plan = await self._named_plan(identity, compressed=compressed, allow_experimental=allow_experimental)
             if len(frames) != plan.total:
@@ -217,7 +217,7 @@ class QualifiedUploadCommands:
         """Render and store a multi-pass image. None selects the first reusable run on this store."""
         if restart_fingerprint is not None and (slot is None or not 0 <= restart_fingerprint <= 0xFFFFFFFF):
             raise ValueError("Restart requires an explicit slot and a four-byte fingerprint")
-        async with self._owner():
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.WRITE_NAMED)
             ident = self._device._ident  # pylint: disable=protected-access
             if ident is None:
