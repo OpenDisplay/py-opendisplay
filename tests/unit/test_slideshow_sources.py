@@ -11,7 +11,7 @@ from test_actions import INFO as _ACTION_INFO
 from test_actions import READ as _READ_CONFIG
 from test_actions import TIMER, _config, _read_reply, _table
 from test_device_slots import _sealed
-from test_qualified_stores import _ble, _device, _owner_commands, _owner_session
+from test_qualified_stores import _FORBIDDEN, _PROBE, _ble, _device, _owner_commands, _owner_session
 from test_store_protocol import EXCHANGES
 
 from opendisplay import (
@@ -289,13 +289,13 @@ async def test_unusable_info_reply_retires_the_link(fake_transport, reply, error
     assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST, _INFO_REQUEST]
 
 
-async def test_config_sends_only_after_owner_session(fake_transport, monkeypatch) -> None:
-    fake = fake_transport([_IDENT, _DIRECTORY])
+async def test_config_is_not_sent_when_the_display_refuses_the_connection(fake_transport, monkeypatch) -> None:
+    fake = fake_transport([_IDENT, _DIRECTORY, _FORBIDDEN])
     async with _device(_ble(monkeypatch, fake)) as dev:
         await dev.stores.discover()
         with pytest.raises(Sec2RequiredError):
             await dev.stores.configure_slideshow(_ORDERED)
-    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST]
+    assert fake.written == [_IDENT_REQUEST, _LIST_REQUEST, _PROBE]
 
 
 async def test_config_without_discovery_never_sends_a_command(fake_transport, monkeypatch) -> None:

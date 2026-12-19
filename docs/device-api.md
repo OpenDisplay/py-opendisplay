@@ -206,8 +206,9 @@ and returns the processed image after the device confirms the slot commit. The
 panel keeps showing its previous image until a display command or device action
 changes it. `flash_display()` returns once the device queues the refresh.
 `flash_erase()` without an index erases every slot on the legacy source.
-On adopted media, erase and PRELOAD arm requests require a claimed device
-and an authenticated session. These commands leave the ownership mark intact.
+On adopted media, erase and PRELOAD arm requests need an authenticated session
+if the display is claimed. Firmware before protocol 4.1 also refuses them on an
+unclaimed display. These commands leave the ownership mark intact.
 In an encrypted session on released firmware through 3.4.0, a refused erase or
 display of slot 0 surfaces as `Sec2RecordError` because index 0 is
 indistinguishable from SEC2 record error code `0x00`.
@@ -243,8 +244,8 @@ A malformed INFO reply raises `InvalidResponseError`.
 
 Qualified multi-pass storage requires firmware advertising `WRITE_NAMED`.
 Firmware_Unified at `de3bcb4` keeps this capability disabled and refuses
-marked WRITE_START requests. On supporting firmware, after discovery and inspection
-on a SEC2 BLE owner connection, pass the selected reference and installed mode
+marked WRITE_START requests. On supporting firmware, after discovery and inspection,
+pass the selected reference and installed mode
 to `dev.stores.store_drive_image()`. This replaces the single-store
 `device.store_drive_image()` call. A named upload goes through STORE WRITE_START
 and never arms PRELOAD.
@@ -313,16 +314,26 @@ current connection and session. Rediscover after reconnecting, renewing an
 owner session, or changing config. If a binding becomes stale, inspect the
 new medium before choosing another operation.
 
-Owner operations require a claimed device and a sealed SEC2 BLE session.
-For compatible unadopted media, show the inspected store to the owner and
-call `await stores.adopt(info.ref, confirmed=True)` after the owner agrees.
+A claimed display accepts store changes only from its owner over a SEC2 BLE session.
+An unclaimed display on firmware with protocol 4.1 or newer accepts them from
+any Bluetooth or plain LAN connection. The library asks the display before the
+first change on such a connection, and raises `Sec2RequiredError` without
+changing anything if it refuses. Uploads over LAN use Direct, not PIPE.
+
+> **Warning:** Anyone in Bluetooth range of an unclaimed display, or on its
+> network, can replace or erase its stored images, initialize its raw store and
+> change its slideshow. Claim the display to prevent this, and say so to the
+> user before storing images on an unclaimed one.
+
+For compatible unadopted media, show the inspected store to the user and
+call `await stores.adopt(info.ref, confirmed=True)` after the user agrees.
 Adoption writes an ownership mark on the medium and preserves every image
 byte. On SD it only replaces `/OD/OWNER.ODM`. SD supports adoption only for
 setup. Unclaim and config clear leave ownership marks in place.
 
 For a raw store advertising INITIALIZE, first consider matching firmware or
 configuration that could recover images on an incompatible layout. Choose the
-erase policy **before** showing the owner the prompt.
+erase policy **before** showing the user the prompt.
 
 - `prepared = await stores.prepare_initialize(info.ref)` uses the default
   layout rewrite. It erases and verifies the format and slot header sectors.
@@ -331,7 +342,7 @@ erase policy **before** showing the owner the prompt.
   a full scrub. Choose this when every sector in the approved image region
   must be erased and verified before the new layout is published.
 
-Preparation only reads INFO. Show `prepared.prompt` to the owner, including
+Preparation only reads INFO. Show `prepared.prompt` to the user, including
 the chosen policy, and obtain explicit consent. Then call
 `await stores.confirm_initialize(prepared, confirmed=True)`. It sends one
 INITIALIZE with the inspected reference, state and options. An intervening
@@ -364,8 +375,8 @@ Inspect each medium again after reset.
 
 A device that reports protocol 2.10 or later and advertises
 `StoreCapability.SLIDESHOW` supports persistent source order. Use
-`configure_slideshow()` on a claimed SEC2 BLE owner connection. This preference
-is stored separately from the board configuration. Read status on any
+`configure_slideshow()` on a connection that accepts store changes, as above.
+This preference is stored separately from the board configuration. Read status on any
 connection that can discover the extension.
 
 ```python

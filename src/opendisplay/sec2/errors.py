@@ -33,7 +33,16 @@ class Sec2Error(ProtocolError):
 
 
 class ClaimQuarantinedError(Sec2Error):
-    """The unclaimed display temporarily refuses drawing and config writes (§ 7.12)."""
+    """The unclaimed display temporarily refuses drawing, config writes and store changes (§ 7.12)."""
+
+    def __init__(
+        self,
+        message: str = (
+            "The display is quarantined after leaving claim mode without a key. "
+            "Wait 10 minutes or power-cycle it once before trying again."
+        ),
+    ) -> None:
+        super().__init__(message)
 
 
 class Sec2BadPointError(Sec2Error):

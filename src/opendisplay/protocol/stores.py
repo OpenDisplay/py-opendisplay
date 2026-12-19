@@ -9,6 +9,7 @@ from ..exceptions import (
     FrameTooLongError,
     IntegrityCheckError,
     InvalidResponseError,
+    StoreErrorCode,
     StoreNotSupportedError,
     StoreRefusedError,
 )
@@ -32,7 +33,7 @@ from ..models.stores import (
     StoreRef,
     StoreState,
 )
-from ..sec2.errors import Sec2RecordError
+from ..sec2.errors import ClaimQuarantinedError, Sec2RecordError
 from ..sec2.wire import Refusal
 from .commands import (
     DEFAULT_MAX_FRAME,
@@ -94,6 +95,8 @@ def _check_gate_reply(data: bytes, command: StoreCommand) -> None:
         code = data[2]
         if code == Refusal.CLAIM_MODE:
             raise ClaimModeError(CommandCode.STORE)
+        if code == Refusal.QUARANTINED:
+            raise ClaimQuarantinedError()
         if code == Refusal.OVERSIZE:
             raise FrameTooLongError(CommandCode.STORE)
         if code in _RECORD_REFUSALS:
@@ -179,7 +182,7 @@ def _slideshow_preference_bytes(preference: SlideshowPreference) -> bytes:
 
 
 def build_store_slideshow_config_command(preference: SlideshowPreference) -> bytes:
-    """Request atomic publication of an owner preference."""
+    """Request atomic publication of a source preference."""
     return _request(StoreCommand.SLIDESHOW_CONFIG, _slideshow_preference_bytes(preference))
 
 
@@ -335,8 +338,27 @@ def parse_store_adopt(data: bytes, ref: StoreRef) -> StoreRef:
     return _parse_new_ref(data, StoreCommand.ADOPT, ref)
 
 
+def build_store_access_probe_command() -> bytes:
+    """Build the empty ADOPT that tells whether this connection may change stores. It changes nothing."""
+    return _request(StoreCommand.ADOPT, b"")
+
+
+def parse_store_access_probe(data: bytes) -> bool:
+    """Return whether the device authorizes store changes, which it checks before the body (section 13.2)."""
+    command = StoreCommand.ADOPT
+    try:
+        _response(data, command)
+    except StoreRefusedError as err:
+        if err.code in (StoreErrorCode.MALFORMED, StoreErrorCode.UNSUPPORTED):
+            return True
+        if err.code == StoreErrorCode.FORBIDDEN:
+            return False
+        raise
+    raise _invalid(command, "the empty request was acknowledged")
+
+
 def build_store_initialize_command(ref: StoreRef, expected_state: StoreState, *, scrub: bool = False) -> bytes:
-    """Build INITIALIZE for the reference and INFO state the owner consented to."""
+    """Build INITIALIZE for the reference and INFO state the user consented to."""
     if expected_state not in _UNUSABLE_LAYOUTS:
         raise ValueError("Store initialization requires an expected blank, foreign or incompatible state")
     if not isinstance(scrub, bool):

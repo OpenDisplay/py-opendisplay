@@ -45,7 +45,7 @@ class SlideshowMode(IntEnum):
 
 @dataclass(frozen=True)
 class SlideshowPreference:
-    """An owner preference made up of stable store IDs in playback order."""
+    """A playback preference made up of stable store IDs in playback order."""
 
     mode: SlideshowMode
     ids: tuple[int, ...] = ()

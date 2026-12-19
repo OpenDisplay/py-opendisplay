@@ -42,6 +42,7 @@ from ..protocol.stores import (
     STORE_LIST_END,
     STORE_MIN_PROTO_MINOR,
     STORE_PAGE_MAX,
+    build_store_access_probe_command,
     build_store_adopt_command,
     build_store_display_command,
     build_store_erase_all_command,
@@ -53,6 +54,7 @@ from ..protocol.stores import (
     build_store_slideshow_info_command,
     build_store_slot_detail_command,
     build_store_slot_list_command,
+    parse_store_access_probe,
     parse_store_adopt,
     parse_store_display,
     parse_store_erase,
@@ -65,6 +67,7 @@ from ..protocol.stores import (
     parse_store_slot_detail,
     parse_store_slot_list,
 )
+from ..sec2.errors import ClaimQuarantinedError
 from ..sec2.session import H2D_OVERHEAD, Sec2Session
 from ..transport import BLEConnection
 from .qualified_upload import QualifiedUploadCommands
@@ -87,7 +90,7 @@ class StoreDirectory:
 
 @dataclass(frozen=True)
 class StoreInitialization:
-    """Local prompt describing a destructive initialization for the owner. Nothing is sent to the device."""
+    """Local prompt describing a destructive initialization for the user. Nothing is sent to the device."""
 
     device: str
     info: StoreInfo
@@ -129,6 +132,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._directory: StoreDirectory | None = None
         self._issued: WeakValueDictionary[int, StoreRef] = WeakValueDictionary()
         self._prepared: StoreInitialization | None = None
+        self._may_mutate: bool | None = None
         self._info_reads = 0
 
     @property
@@ -139,9 +143,10 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._directory = None
         self._issued.clear()
         self._prepared = None
+        self._may_mutate = None
 
     @asynccontextmanager
-    async def _operation(self, *, owner: bool = False) -> AsyncIterator[None]:
+    async def _operation(self, *, mutation: bool = False) -> AsyncIterator[None]:
         async with self._device._transaction():  # pylint: disable=protected-access
             channel = self._channel
             link = channel.link_identity
@@ -152,9 +157,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             if self._link != scope or self._session is not session:
                 self._invalidate()
                 self._link, self._session = scope, session
-            if owner:
-                if not isinstance(session, Sec2Session) or not isinstance(channel.transport, BLEConnection):
-                    raise Sec2RequiredError("Qualified storage operations require a claimed SEC2 BLE owner session")
+            if mutation:
                 self._require_discovery()
 
             def require_link() -> None:
@@ -163,10 +166,28 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 channel.require_link(link)
 
             with channel.pin_session(require_link, lambda: None):
+                if mutation:
+                    await self._require_mutation_access()
                 yield
 
-    def _owner(self) -> AbstractAsyncContextManager[None]:
-        return self._operation(owner=True)
+    def _mutation(self) -> AbstractAsyncContextManager[None]:
+        return self._operation(mutation=True)
+
+    async def _require_mutation_access(self) -> None:
+        """Ask the device once per connection and session, unless a SEC2 BLE session proves ownership.
+
+        Firmware before protocol 4.1 refuses every other connection. No version or INFO flag tells.
+        """
+        channel = self._channel
+        if isinstance(channel.session, Sec2Session) and isinstance(channel.transport, BLEConnection):
+            return
+        if self._may_mutate is None:
+            self._may_mutate = await self._exchange(build_store_access_probe_command(), parse_store_access_probe)
+        if not self._may_mutate:
+            raise Sec2RequiredError(
+                "The display refuses store changes on this connection. Update its firmware, "
+                "or connect over Bluetooth as its owner, claiming it first if needed."
+            )
 
     async def _retire(self) -> None:
         self._invalidate()
@@ -195,7 +216,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             if err.code in (StoreErrorCode.STALE, StoreErrorCode.UNKNOWN_STORE):
                 self._invalidate()
             raise
-        except (StoreNotSupportedError, ClaimModeError, FrameTooLongError):
+        except (StoreNotSupportedError, ClaimModeError, ClaimQuarantinedError, FrameTooLongError):
             raise
         except AuthenticationError:
             if reply is None:
@@ -259,8 +280,8 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             return await self._exchange(build_store_slideshow_info_command(), parse_store_slideshow_info)
 
     async def configure_slideshow(self, preference: SlideshowPreference) -> SlideshowPreference:
-        """Persist playback order after qualified discovery on a SEC2 BLE owner session."""
-        async with self._owner():
+        """Persist playback order after qualified discovery."""
+        async with self._mutation():
             self._require_capability(StoreCapability.SLIDESHOW)
             directory = self._require_discovery()
             for store_id in preference.ids:
@@ -364,10 +385,10 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             return await self._read_slot_detail(ref, slot)
 
     async def adopt(self, ref: StoreRef, *, confirmed: bool) -> StoreRef:
-        """Adopt a compatible inspected medium after an explicit owner decision."""
+        """Adopt a compatible inspected medium after an explicit user decision."""
         if confirmed is not True:
-            raise ValueError("Adoption needs explicit owner consent after inspection")
-        async with self._owner():
+            raise ValueError("Adoption needs explicit user consent after inspection")
+        async with self._mutation():
             await self._require_info(ref, StoreFlag.ADOPT)
             replacement = await self._exchange(
                 build_store_adopt_command(ref), lambda data: parse_store_adopt(data, ref)
@@ -379,7 +400,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         """Read INFO and prepare a prompt. The scrub option requests full erasure only on confirmation."""
         if not isinstance(scrub, bool):
             raise ValueError("Scrub must be a boolean")
-        async with self._owner():
+        async with self._mutation():
             self._prepared = None
             info = await self._require_info(ref, StoreFlag.INITIALIZE)
             if info.backend != StoreBackend.RAW or info.state not in (
@@ -388,15 +409,20 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 StoreState.INCOMPATIBLE,
             ):
                 raise ProtocolError("Initialization requires inspected blank, foreign or incompatible raw storage")
-            device = self._device.mac_address or getattr(self._channel.transport, "mac_address", None)
+            transport = self._channel.transport
+            device = (
+                self._device.mac_address
+                or getattr(transport, "mac_address", None)
+                or getattr(transport, "host", None)  # LAN
+            )
             if not device:
-                raise ProtocolError("Initialization requires a device address to show the owner")
+                raise ProtocolError("Initialization requires a device address to show the user")
             self._prepared = StoreInitialization(device, info, self._info_reads, scrub)
             return self._prepared
 
     async def confirm_initialize(self, prepared: StoreInitialization, *, confirmed: bool) -> StoreRef:
-        """Initialize the prompted store once after the owner consented. Never retried; a refusal needs a new prompt."""
-        async with self._owner():
+        """Initialize the prompted store once after the user consented. Never retried; a refusal needs a new prompt."""
+        async with self._mutation():
             if prepared is not self._prepared:
                 raise ValueError("Initialization prompt is not current on this connection and session")
             self._prepared = None
@@ -410,7 +436,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 info = await self._read_info(ref.id)
                 if info != seen:
                     raise ProtocolError(
-                        f"Store {ref.id} changed since the owner saw it; inspect it and ask for consent again"
+                        f"Store {ref.id} changed since the user saw it; inspect it and ask for consent again"
                     )
             timeout = raw_erase_timeout(seen.region_bytes, seen.erase_bytes)
             if prepared.scrub:
@@ -434,7 +460,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
 
     async def display(self, ref: StoreRef, slot: int) -> None:
         """Queue the observed image on this store. The acknowledgement does not confirm a draw."""
-        async with self._owner():
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.DISPLAY)
             record = await self._slot_guard(info, ref, slot)
             if record.state != FlashSlotState.VALID:
@@ -455,7 +481,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
 
     async def erase(self, ref: StoreRef, slot: int) -> None:
         """Logically delete the observed slot in the selected store."""
-        async with self._owner():
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.ERASE)
             record = await self._slot_guard(info, ref, slot)
             if not isinstance(record.state, FlashSlotState):
@@ -479,7 +505,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
 
     async def erase_all(self, ref: StoreRef) -> None:
         """Logically delete the images in the selected store."""
-        async with self._owner():
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.ERASE_ALL)
             await self._exchange(
                 build_store_erase_all_command(ref),

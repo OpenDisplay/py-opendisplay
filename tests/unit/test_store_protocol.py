@@ -12,7 +12,7 @@ from opendisplay import AuthenticationRequiredError, ClaimModeError, InvalidResp
 from opendisplay.exceptions import FrameTooLongError, IntegrityCheckError
 from opendisplay.models.stores import StoreCommand, StoreFlag, StoreGuard, StoreRef, StoreState
 from opendisplay.protocol import stores
-from opendisplay.sec2.errors import Sec2RecordError
+from opendisplay.sec2.errors import ClaimQuarantinedError, Sec2RecordError
 
 VECTORS = json.loads((Path(__file__).parent / "data" / "store_vectors.json").read_text())
 EXCHANGES = VECTORS["exchanges"]
@@ -210,9 +210,10 @@ def test_store_info_rejects_initialization_with_invalid_raw_geometry(region_byte
     [
         ("00 58 FF", IntegrityCheckError),
         ("FF 58 FE", FrameTooLongError),
+        ("FF 58 FB", ClaimQuarantinedError),
     ],
 )
-def test_store_integrity_and_oversize_gate_replies(reply: str, error: type[Exception]) -> None:
+def test_store_dispatcher_gate_replies(reply: str, error: type[Exception]) -> None:
     _, _, _, parser, echoed = _exchange("erase_all")
     with pytest.raises(error):
         parser(bytes.fromhex(reply), *echoed)
