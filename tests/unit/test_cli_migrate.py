@@ -98,7 +98,7 @@ class _FakeDevice:
         self.write_error: Exception | None = None
         self.stored_after_write: GlobalConfig | None = None
         self.unclaimed = True
-        self.security = types.SimpleNamespace(sec2_session_open=False)
+        self.security = types.SimpleNamespace(connected_as_owner=False)
 
     async def __aenter__(self) -> _FakeDevice:
         return self
@@ -671,10 +671,8 @@ def test_a_difference_outside_the_security_packet_still_fails(monkeypatch: pytes
     assert exit_info.value.code == 1
 
 
-def test_a_claimed_device_in_a_session_takes_the_backups_secrets(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # SECURITY_V2.md § 10.5: claim first, then write the secrets inside the session. The backup
+def test_a_claimed_device_takes_the_backups_secrets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # SECURITY_V2.md § 10.5: claim first, then write the secrets as its owner. The backup
     # goes out without its 0x27; a claimed device inserts its own key at rest.
     findmy = bytes([0, 0x2D]) + bytes(range(1, 129))
     backup = _backup(
@@ -682,7 +680,7 @@ def test_a_claimed_device_in_a_session_takes_the_backups_secrets(
         _plain(panel=GLASS_PANEL, security_config=_security(), wifi_config=_wifi(), findmy_config_raw=findmy),
     )
     device = _device(None)
-    device.security.sec2_session_open = True
+    device.security.connected_as_owner = True
     _patch(monkeypatch, device)
 
     _migrate("--from-backup", str(backup))

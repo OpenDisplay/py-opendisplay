@@ -249,13 +249,13 @@ def _load_backup(path: str) -> GlobalConfig:
 def _prepare_backup(dev: Any, config: GlobalConfig, strip: bool) -> GlobalConfig:
     """The backup as it may be written to this device; refuses before any write.
 
-    A claimed device with an open SEC2 session takes the secrets (SECURITY_V2.md § 10.5): the
-    backup goes out sealed without its 0x27, and the device inserts its own key at rest. An
+    A claimed device takes the secrets from its owner, in a SEC2 session or over LAN TLS: the
+    backup goes out without its 0x27, and the device inserts its own key at rest. An
     unclaimed device does not store secrets: refused unless ``--strip-secrets``.
     """
     secrets = find_secrets(config)
-    if secrets and dev.security.sec2_session_open:
-        _console.print(f"Writing the backup's {', '.join(secrets)} inside the session; the display keeps its own key.")
+    if secrets and dev.security.connected_as_owner:
+        _console.print(f"Writing the backup's {', '.join(secrets)}; the display keeps its own key.")
         return dataclasses.replace(config, security_config=None)
     if secrets and not strip:
         _error(_SECRETS_REFUSAL.format(found=", ".join(secrets)))

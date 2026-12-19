@@ -157,6 +157,24 @@ class SecurityView:
         """Whether a SEC2 session is open on this connection."""
         return isinstance(self._channel().session, Sec2Session)
 
+    @property
+    def over_lan(self) -> bool:
+        """Whether this is a LAN connection: claiming and key changes run over Bluetooth only."""
+        return isinstance(self._transport(), TcpTransport)
+
+    @property
+    def connected_as_owner(self) -> bool:
+        """Whether the display is claimed and this connection proved its key: in a SEC2 session, or by LAN TLS.
+
+        The reported state alone is not enough: anything on plain LAN can report a claimed display,
+        and the WiFi password and FindMy keys go only to a connection that is encrypted to the owner.
+        """
+        if self.sec2_session_open:
+            return True
+        claimed = self._status is not None and self._status.state == SecState.CLAIMED
+        transport = self._transport()
+        return claimed and isinstance(transport, TcpTransport) and transport.tls
+
     async def refresh_status(self) -> SecStatus:
         """Read SEC_STATUS again."""
         self._status = await self._legacy.read_sec_status()
@@ -550,8 +568,13 @@ class SecurityView:
         await disconnect_link(self._transport(), remaining)
         return True
 
+    def _refuse_over_lan(self, operation: str) -> None:
+        if self.over_lan:
+            raise Sec2Error(f"{operation} runs over Bluetooth only. Connect to the display over Bluetooth")
+
     async def rotate_key(self) -> bytes:
         """Replace the device key with a new device-generated one (needs a SEC2 session and a store)."""
+        self._refuse_over_lan("Rotating the key")
         if self._store is None or self._key is None or self._uid is None:
             raise ValueError("Rotating a key needs an open SEC2 session and a key store")
         uid = self._uid
@@ -572,6 +595,7 @@ class SecurityView:
 
     async def unclaim(self) -> None:
         """Remove the device's key: it becomes unclaimed and open (needs a SEC2 session)."""
+        self._refuse_over_lan("Unclaiming")
         if self._store is None:
             raise ValueError("Unclaiming needs the key store that holds the key")
         await unclaim(self._channel(), self._store, self._slot or self._name())

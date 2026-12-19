@@ -218,3 +218,57 @@ async def test_claimed_display_on_plain_lan_points_to_tls(monkeypatch, caplog) -
         async with opendisplay.connect(transport=device):
             pass
     assert "tls=True" in caplog.text
+
+
+class _Lan(RefDevice, facade.TcpTransport):
+    """The reference display on LAN, where TLS takes the place of a session on a claimed display."""
+
+    def __init__(self, *, tls: bool, major: int = 3, **kwargs) -> None:
+        super().__init__(uid=_UID, **kwargs)
+        self.tls, self.major = tls, major
+
+    async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
+        if data[:2] == _H("00 43"):
+            self.written.append(data)
+            self._queue.append(FW_3_0_2[:2] + bytes([self.major]) + FW_3_0_2[3:])
+        elif self.tls and data[:2] == _H("00 40"):
+            self.written.append(data)
+            self._reply_plain(0x40, data[2:])
+        else:
+            await super().write_command(data, response, drain_stale)
+
+
+@pytest.mark.parametrize(
+    ("device", "owner", "lan"),
+    [
+        pytest.param(RefDevice(uid=_UID, k_dev=_KEY), True, False, id="claimed-bluetooth"),
+        pytest.param(RefDevice(uid=_UID), False, False, id="unclaimed-bluetooth"),
+        pytest.param(_Lan(tls=True, k_dev=_KEY), True, True, id="claimed-tls"),
+        pytest.param(_Lan(tls=False), False, True, id="unclaimed-lan"),
+        pytest.param(_Lan(tls=True), False, True, id="unclaimed-tls"),
+        pytest.param(_Lan(tls=True, major=2), False, True, id="2x-tls"),
+    ],
+)
+async def test_owner_connection(device, owner, lan) -> None:
+    async with opendisplay.connect(transport=device, encryption_key=DeviceKey(_KEY)) as dev:
+        assert (dev.security.connected_as_owner, dev.security.over_lan) == (owner, lan)
+        assert dev.security.sec2_session_open == (owner and not lan)
+
+
+async def test_claimed_state_reported_on_plain_lan_is_not_an_owner_connection() -> None:
+    connection = opendisplay.connect(transport=_Lan(tls=False, k_dev=_KEY), encryption_key=DeviceKey(_KEY))
+    with pytest.raises(opendisplay.AuthenticationRequiredError):
+        async with connection:
+            pass
+    assert connection.security.status is not None and not connection.security.connected_as_owner
+
+
+@pytest.mark.parametrize("key_store", [None, _store(owner_slot(_UID))], ids=["key-only", "store"])
+@pytest.mark.parametrize("operation", ["rotate_key", "unclaim"])
+async def test_key_changes_over_tls_point_to_bluetooth(operation, key_store) -> None:
+    device = _Lan(tls=True, k_dev=_KEY)
+    async with opendisplay.connect(transport=device, encryption_key=DeviceKey(_KEY), key_store=key_store) as dev:
+        sent = len(device.written)
+        with pytest.raises(Sec2Error, match="over Bluetooth only"):
+            await getattr(dev.security, operation)()
+        assert len(device.written) == sent
