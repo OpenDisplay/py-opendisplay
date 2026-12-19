@@ -18,10 +18,11 @@ from types import SimpleNamespace
 import pytest
 from epaper_dithering import DitherOptions, Palette
 
-from opendisplay import OpenDisplayDevice
+from opendisplay import OpenDisplayDevice, QuarantinedError
 from opendisplay.device.channel import LegacySession
 from opendisplay.exceptions import (
     AuthenticationRequiredError,
+    ClaimFirstError,
     ClaimModeError,
     FrameTooLongError,
     ImageEncodingError,
@@ -804,6 +805,24 @@ async def test_read_claim_mode_refusal() -> None:
     device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
     device._attach(_FakeConnection([b"\xff\x70\xfd"]))
     with pytest.raises(ClaimModeError, match="claim mode"):
+        await device._channel.read(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_read_claim_first_refusal() -> None:
+    """[FF][51][FC]: an unclaimed display takes firmware updates only once it is claimed."""
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(_FakeConnection([b"\xff\x51\xfc"]))
+    with pytest.raises(ClaimFirstError, match="claim it first"):
+        await device._channel.read(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_read_quarantine_refusal() -> None:
+    """[FF][cmd][FB]: claim mode ended without a claim less than 10 minutes ago (firmware 3.5)."""
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(_FakeConnection([b"\xff\x73\xfb"]))
+    with pytest.raises(QuarantinedError, match="quarantined"):
         await device._channel.read(timeout=5.0)
 
 
