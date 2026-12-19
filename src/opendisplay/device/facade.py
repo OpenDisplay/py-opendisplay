@@ -276,7 +276,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         if self._transport_param is not None:
             transport: Transport = self._transport_param
         elif self._host is not None:
-            # The TLS-PSK key is NOT the master key: firmware deriveTlsPsk() uses
+            # The TLS-PSK key is NOT the master key: firmware 2.x deriveTlsPsk() uses
             # AES-CMAC(master_key, "opendisplay-tls-psk") so the TLS channel never
             # reuses the key that protects the app-layer AES-CCM session. Derive it
             # here when the caller passed only encryption_key — handing OpenSSL an

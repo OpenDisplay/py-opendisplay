@@ -56,7 +56,7 @@ from .drive_write import (
 )
 from .facade import OpenDisplayDevice
 from .imaging import DriveModeImage, prepare_drive_mode
-from .security import SecurityView
+from .security import SecurityView, lan_psk
 
 if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
@@ -720,6 +720,8 @@ def connect(  # pylint: disable=too-many-arguments
     tls: bool = False,
     psk: bytes | None = None,
     encryption_key: bytes | None = None,
+    uid: bytes | None = None,
+    mac: str | None = None,
     timeout: float = 10.0,
     key_store: KeyStore | None = None,
     pending_claim: PendingClaim | None = None,
@@ -740,9 +742,14 @@ def connect(  # pylint: disable=too-many-arguments
         host: IP address or hostname for a LAN connection.
         port: TCP port for a LAN connection.
         tls: Use TLS-PSK on the LAN connection.
-        psk: TLS pre-shared key.
+        psk: TLS pre-shared key, used as given. Without it, it is derived from the display's key.
         encryption_key: The device's key: a ``LegacyKey`` (firmware 2.x), a ``DeviceKey``
             (firmware 3.0, SEC2), or plain bytes, tried with whichever scheme the device speaks.
+        uid: The 8-byte UID (SEC_STATUS) of a claimed firmware 3.0 display, for ``tls=True``. Needed
+            unless ``mac`` finds it in ``key_store``. A plain ``encryption_key`` is taken as a 2.x
+            key when the UID is unknown.
+        mac: The display's Bluetooth address, for ``tls=True``: the index of its record in
+            ``key_store``, if the store keeps it under the address.
         timeout: Link operation timeout in seconds.
         key_store: Where firmware 3.0 device keys live: tried on connect (at most three), and
             where a claim or a rotation keeps its new key. See ``opendisplay.sec2.keystore``.
@@ -759,7 +766,11 @@ def connect(  # pylint: disable=too-many-arguments
 
     Raises:
         ValueError: If not exactly one addressing mode is given, as for ``OpenDisplayDevice``.
+        Sec2Error: The UID or the device key for ``tls=True`` is missing, or ``uid`` contradicts the
+            stored record.
     """
+    if host is not None and tls and psk is None:
+        psk = lan_psk(encryption_key, key_store, uid, mac)
     legacy = OpenDisplayDevice(
         mac_address=address,
         device_name=name,
@@ -769,7 +780,7 @@ def connect(  # pylint: disable=too-many-arguments
         port=port,
         tls=tls,
         psk=psk,
-        # A SEC2 key never goes to the 2.x layer (its renewal and the LAN TLS-PSK are 2.x).
+        # A SEC2 key never goes to the 2.x layer (its renewal and its own TLS-PSK derivation are 2.x).
         encryption_key=None if isinstance(encryption_key, DeviceKey) else encryption_key,
         timeout=timeout,
         auto_interrogate=False,
