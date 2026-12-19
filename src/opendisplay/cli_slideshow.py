@@ -12,7 +12,6 @@ from .cli_common import (
     _error,
     _handle_ble_error,
     _open_device,
-    _parse_hex_key,
     _run,
 )
 from .device import OpenDisplayDevice
@@ -51,9 +50,7 @@ def _cmd_slideshow(args: argparse.Namespace) -> None:
         settings = None
         if args.slideshow_command == "set":
             settings = SlideshowConfig(args.next_button, args.prev_button, args.timer, args.wake, args.shuffle)
-        options = _device_kwargs(
-            args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls, args.key_store
-        )
+        options = _device_kwargs(args)
         _run(_slideshow(options, args.slideshow_command, settings))
     except ValueError as exc:
         _error(str(exc))

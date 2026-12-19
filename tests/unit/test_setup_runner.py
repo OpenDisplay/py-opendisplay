@@ -53,6 +53,7 @@ class _World:  # pylint: disable=too-many-instance-attributes
     major: int = 3
     target: int = FirmwareTarget.ESP32
     state: SecState = SecState.UNCLAIMED
+    lan: bool = False
     claim_mode: bool = False
     hold: bool = False
     ending_reads: int = 0
@@ -165,7 +166,9 @@ class _Dev:
 
         self.security = SimpleNamespace(
             status=w.status(),
-            sec2_session_open=w.state == SecState.CLAIMED,
+            sec2_session_open=w.state == SecState.CLAIMED and not w.lan,
+            connected_as_owner=w.state == SecState.CLAIMED,
+            over_lan=w.lan,
             use_without_key=use_without_key,
             claim=claim,
             rotate_key=rotate_key,
@@ -478,6 +481,46 @@ async def test_a_claimed_device_with_a_2x_key_is_rotated() -> None:
     assert run.finished and world.calls.count("rotate_key") == 1
 
 
+@pytest.mark.parametrize(
+    "world",
+    [
+        pytest.param(
+            _World(state=SecState.CLAIMED, key_legacy=True, config=_keyed(), needs_migration=True), id="rotate"
+        ),
+        pytest.param(_World(config=_keyed(), needs_migration=True), id="claim"),
+    ],
+)
+async def test_a_key_change_over_lan_is_refused_before_the_display_is_changed(world: _World) -> None:
+    world.lan = True
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+
+    with pytest.raises(SetupError, match="over Bluetooth"):
+        await run.run_until_input(_factory(world))
+
+    assert world.calls == ["connect"]
+
+
+async def test_an_unclaimed_device_is_set_up_without_a_key_over_lan() -> None:
+    world = _World(lan=True)
+    run = SetupRun.start(want_key=False, backup_sink=lambda b: None)
+    run.answer(await run.run_until_input(_factory(world)), _keyed())  # NeedConfig
+    run.answer(await run.run_until_input(_factory(world)), True)  # untested_panel
+    run.answer(await run.run_until_input(_factory(world)), True)  # panel_ok
+
+    assert await run.run_until_input(_factory(world)) is None
+    assert run.finished and "config_write" in world.calls
+
+
+async def test_a_2x_device_to_be_claimed_is_still_backed_up_over_lan() -> None:
+    world = _World(major=2, config=_keyed(), lan=True)
+    backups: list[bytes] = []
+    run = SetupRun.start(want_key=True, backup_sink=backups.append)
+
+    with pytest.raises(SetupError, match="manifest"):
+        await run.run_until_input(_factory(world))
+    assert backups
+
+
 async def test_a_locked_device_finishes_with_the_factory_reset_note() -> None:
     world = _World(state=SecState.LOCKED, config=_keyed())
     run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
@@ -627,8 +670,9 @@ async def test_a_2x_device_without_a_manifest_is_an_error() -> None:
         await run.run_until_input(_factory(world))
 
 
-async def test_a_claimed_device_that_lost_its_config_is_configured_from_the_backup_without_its_0x27() -> None:
-    world = _World(state=SecState.CLAIMED, config=None)
+@pytest.mark.parametrize("lan", [False, True], ids=["bluetooth", "lan"])
+async def test_a_claimed_device_that_lost_its_config_is_configured_from_the_backup_without_its_0x27(lan: bool) -> None:
+    world = _World(state=SecState.CLAIMED, config=None, lan=lan)
     run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
     run.answer(await run.run_until_input(_factory(world)), _keyed())  # NeedConfig
     run.answer(await run.run_until_input(_factory(world)), True)  # untested_panel

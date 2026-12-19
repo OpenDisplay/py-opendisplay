@@ -33,6 +33,7 @@ from ..sec2.errors import (
     Sec2AuthFailedError,
     Sec2Error,
     Sec2KeyRequiredError,
+    Sec2UidRequiredError,
     Sec2UncorrelatedRefusal,
     SecErr,
 )
@@ -82,7 +83,8 @@ def lan_psk(credential: bytes | None, store: KeyStore | None, uid: bytes | None,
     ``OpenDisplayDevice`` derives.
 
     Raises:
-        Sec2Error: No UID is available, or ``uid`` is not the one in the stored record.
+        Sec2UidRequiredError: No UID is available.
+        Sec2Error: ``uid`` is not the one in the stored record.
         Sec2KeyRequiredError: There is no device key for the display.
     """
     if isinstance(credential, LegacyKey):
@@ -94,12 +96,12 @@ def lan_psk(credential: bytes | None, store: KeyStore | None, uid: bytes | None,
         index = next((name for name in names if store.uid(name) or store.keys_to_try(name)), None)
     stored = store.uid(index) if store is not None and index else None
     if uid is not None and stored not in (None, uid):
-        raise Sec2Error(f"uid= is not the UID stored with the key for {mac}. Check which display this is")
+        raise Sec2Error(f"The given UID is not the UID stored with the key for {mac}. Check which display this is")
     uid = uid if uid is not None else stored
     if uid is None:
         if credential is not None and not isinstance(credential, DeviceKey):
             return None
-        raise Sec2Error(
+        raise Sec2UidRequiredError(
             "TLS to a claimed display needs its 8-byte UID. Pass uid= (dev.security.status.uid over Bluetooth), "
             "or key_store= and mac= if the store keeps its key under that address"
         )
@@ -154,6 +156,24 @@ class SecurityView:
     def sec2_session_open(self) -> bool:
         """Whether a SEC2 session is open on this connection."""
         return isinstance(self._channel().session, Sec2Session)
+
+    @property
+    def over_lan(self) -> bool:
+        """Whether this is a LAN connection: claiming and key changes run over Bluetooth only."""
+        return isinstance(self._transport(), TcpTransport)
+
+    @property
+    def connected_as_owner(self) -> bool:
+        """Whether the display is claimed and this connection proved its key: in a SEC2 session, or by LAN TLS.
+
+        The reported state alone is not enough: anything on plain LAN can report a claimed display,
+        and the WiFi password and FindMy keys go only to a connection that is encrypted to the owner.
+        """
+        if self.sec2_session_open:
+            return True
+        claimed = self._status is not None and self._status.state == SecState.CLAIMED
+        transport = self._transport()
+        return claimed and isinstance(transport, TcpTransport) and transport.tls
 
     async def refresh_status(self) -> SecStatus:
         """Read SEC_STATUS again."""
@@ -548,8 +568,13 @@ class SecurityView:
         await disconnect_link(self._transport(), remaining)
         return True
 
+    def _refuse_over_lan(self, operation: str) -> None:
+        if self.over_lan:
+            raise Sec2Error(f"{operation} runs over Bluetooth only. Connect to the display over Bluetooth")
+
     async def rotate_key(self) -> bytes:
         """Replace the device key with a new device-generated one (needs a SEC2 session and a store)."""
+        self._refuse_over_lan("Rotating the key")
         if self._store is None or self._key is None or self._uid is None:
             raise ValueError("Rotating a key needs an open SEC2 session and a key store")
         uid = self._uid
@@ -570,6 +595,7 @@ class SecurityView:
 
     async def unclaim(self) -> None:
         """Remove the device's key: it becomes unclaimed and open (needs a SEC2 session)."""
+        self._refuse_over_lan("Unclaiming")
         if self._store is None:
             raise ValueError("Unclaiming needs the key store that holds the key")
         await unclaim(self._channel(), self._store, self._slot or self._name())

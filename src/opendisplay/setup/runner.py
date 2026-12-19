@@ -383,6 +383,12 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         )
         self.notes = plan.notes
         steps = plan.steps
+        # Firmware 3.0 refuses both over LAN: say so before an earlier step changes the display.
+        if not legacy and dev.security.over_lan and {Step.CLAIM, Step.ROTATE_KEY} & set(steps):
+            raise SetupError(
+                "This setup claims the display or replaces its 2.x key, which runs over Bluetooth only. "
+                "Connect to the display over Bluetooth and run the setup again."
+            )
         if self._verify_owed and Step.VERIFY_PANEL not in steps and Step.VERIFY_PANEL not in self._done:
             # HOLD skips the setup screen. Keep the check owed until we can draw a pattern
             # after claiming or leaving claim mode without a key.
@@ -588,7 +594,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         stores the 0x27 in its unclaimed form (show-key flag cleared), which ``strip_secrets``
         gave it already.
         """
-        if dev.security.sec2_session_open:
+        if dev.security.connected_as_owner:
             return dataclasses.replace(config, security_config=None)
         return config
 

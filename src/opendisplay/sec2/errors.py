@@ -114,6 +114,10 @@ class Sec2KeyRequiredError(Sec2Error):
         )
 
 
+class Sec2UidRequiredError(Sec2Error):
+    """LAN TLS to a claimed display needs its UID, and neither the caller nor the key store gave it."""
+
+
 class Sec2StorageError(Sec2Error):
     """A key could not be stored durably; the caller must not let the device take it (§ 8.8)."""
 

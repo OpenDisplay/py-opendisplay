@@ -27,7 +27,6 @@ from .cli_common import (
     _error,
     _handle_ble_error,
     _open_device,
-    _parse_hex_key,
     _run,
     _spinner,
     _stdout,
@@ -245,13 +244,7 @@ def _add_info_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
 
 
 def _cmd_info(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
-    _run(
-        _info(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
-            args.output_json,
-        )
-    )
+    _run(_info(_device_kwargs(args), args.output_json))
 
 
 async def _read_sensors(device: OpenDisplayDevice, progress: Progress, task: TaskID) -> dict[int, SensorReading]:
@@ -473,12 +466,11 @@ def _cmd_upload(args: argparse.Namespace) -> None:
             _ROTATE_CHOICES[args.rotate],
         )
         return
-    key = _parse_hex_key(args.key)
     tone = _parse_compression_value("--tone", args.tone)
     gamut = _parse_compression_value("--gamut", args.gamut)
     _run(
         _upload(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
+            _device_kwargs(args),
             args.image,
             _REFRESH_CHOICES[args.refresh_mode],
             _DITHER_CHOICES[args.dither_mode],
@@ -600,8 +592,7 @@ def _add_reboot_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _cmd_reboot(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
-    _run(_reboot(_device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store)))
+    _run(_reboot(_device_kwargs(args)))
 
 
 async def _reboot(device_kwargs: dict[str, Any]) -> None:
@@ -673,10 +664,9 @@ def _cmd_sleep(args: argparse.Namespace) -> None:
         first = _parse_first_sleep(args.first) if args.first is not None else None
     except ValueError as exc:
         _error(str(exc))
-    key = _parse_hex_key(args.key)
     _run(
         _sleep(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
+            _device_kwargs(args),
             first=first,
             every=args.every,
             save=args.save,
@@ -734,13 +724,8 @@ def _add_export_config_parser(subparsers: argparse._SubParsersAction[argparse.Ar
 
 
 def _cmd_export_config(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
     output = args.output or _default_export_path(args.device)
-    _run(
-        _export_config(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store), output
-        )
-    )
+    _run(_export_config(_device_kwargs(args), output))
 
 
 async def _export_config(device_kwargs: dict[str, Any], output_path: str) -> None:
@@ -783,8 +768,7 @@ def _add_write_config_parser(subparsers: argparse._SubParsersAction[argparse.Arg
 
 
 def _cmd_write_config(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
-    device_kwargs = _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store)
+    device_kwargs = _device_kwargs(args)
     _run(_write_config(device_kwargs, args.input, args.unknown_packets))
 
 
