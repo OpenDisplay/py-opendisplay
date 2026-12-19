@@ -130,8 +130,9 @@ are labels. Existing named owner records remain readable.
   `RateLimitedError`, `Sec2BusyError`, and `Sec2RequiredError` when a 2.x-only API meets a claimed
   display. `Sec2KeyRequiredError`, `DeviceLockedError` and `Sec2RequiredError` import from
   `opendisplay`; the others from `opendisplay.sec2.errors`.
-- **LAN**: claiming, sessions and key changes run over Bluetooth only. TLS with a firmware 3.0 key
-  is not supported yet.
+- **LAN**: claiming, sessions and key changes run over Bluetooth only. The owner of a claimed display
+  connects over LAN with TLS; see
+  [discovery and connection](discovery-and-connection.md#wifilan-discovery-and-connections).
 
 ## Encryption (firmware 2.x)
 

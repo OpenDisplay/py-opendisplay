@@ -36,6 +36,7 @@ from ..sec2.errors import (
     Sec2UncorrelatedRefusal,
     SecErr,
 )
+from ..sec2.kdf import key_hierarchy
 from ..sec2.keys import rotate_key, unclaim
 from ..sec2.keystore import (
     MAX_TRY,
@@ -62,6 +63,53 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _SEC2_MIN_MAJOR: Final = 3
+
+
+def _owner_record(store: KeyStore, uid: bytes) -> str | None:
+    """The store index of the verified owner record for ``uid``, if there is one."""
+    bound = store.owner_index(uid) if isinstance(store, JsonFileKeyStore) else None
+    slot = owner_slot(uid)
+    if bound is None and isinstance(store, OwnerStore) and store.uid(slot) == uid:
+        bound = slot
+    return bound
+
+
+def lan_psk(credential: bytes | None, store: KeyStore | None, uid: bytes | None, mac: str | None) -> bytes | None:
+    """The TLS-PSK of a claimed firmware 3.0 display: K_lan, from its device key and its UID.
+
+    The UID is ``uid``, or the one stored with the owner key under ``mac``. A key of unknown
+    scheme is a device key only when the UID is known. ``None`` means a 2.x key, whose PSK
+    ``OpenDisplayDevice`` derives.
+
+    Raises:
+        Sec2Error: No UID is available, or ``uid`` is not the one in the stored record.
+        Sec2KeyRequiredError: There is no device key for the display.
+    """
+    if isinstance(credential, LegacyKey):
+        return None
+    index = None
+    if store is not None and mac:
+        # mDNS gives the address in lower case, BLE backends in upper case.
+        names = (mac, mac.upper(), mac.lower())
+        index = next((name for name in names if store.uid(name) or store.keys_to_try(name)), None)
+    stored = store.uid(index) if store is not None and index else None
+    if uid is not None and stored not in (None, uid):
+        raise Sec2Error(f"uid= is not the UID stored with the key for {mac}. Check which display this is")
+    uid = uid if uid is not None else stored
+    if uid is None:
+        if credential is not None and not isinstance(credential, DeviceKey):
+            return None
+        raise Sec2Error(
+            "TLS to a claimed display needs its 8-byte UID. Pass uid= (dev.security.status.uid over Bluetooth), "
+            "or key_store= and mac= if the store keeps its key under that address"
+        )
+    keys = [bytes(credential)] if credential is not None else []
+    if store is not None and not keys:
+        for name in filter(None, (_owner_record(store, uid), index)):
+            keys.extend(store.keys_to_try(name))
+    if not keys:
+        raise Sec2KeyRequiredError(0)
+    return key_hierarchy(keys[0], uid).k_lan
 
 
 class SecurityView:
@@ -196,13 +244,13 @@ class SecurityView:
             if self._credential is not None:
                 _LOGGER.warning("The display is unclaimed and open; the key passed to connect() is not used")
             return
-        if isinstance(self._transport(), TcpTransport):
-            # § 12: SEC_* is BLE-only; a claimed display serves LAN over TLS with K_lan, which
-            # this library does not derive yet (piece 4 follow-up).
-            _LOGGER.warning(
-                "SEC2 sessions are BLE only, and TLS with a firmware 3.0 key is not supported yet; "
-                "over LAN this claimed display answers only plaintext commands"
-            )
+        transport = self._transport()
+        if isinstance(transport, TcpTransport):
+            # § 12: SEC2 sessions are BLE only. On LAN the TLS handshake proves the owner's key.
+            if not transport.tls:
+                _LOGGER.warning(
+                    "This claimed display refuses most commands over plain LAN; connect with tls=True and its key"
+                )
             return
         await self._open_session(status)
         if status.key_legacy and self._rotate_legacy_key:
@@ -282,9 +330,7 @@ class SecurityView:
         if store is not None:
             # A named legacy record may have been bound to a different display.
             # Never use or overwrite it on a label collision.
-            bound = store.owner_index(uid) if isinstance(store, JsonFileKeyStore) else None
-            if bound is None and isinstance(store, OwnerStore) and store.uid(slot) == uid:
-                bound = slot
+            bound = _owner_record(store, uid)
             if bound:
                 keys.extend(store.keys_to_try(bound))
             keys.extend(record.key for record in pending)

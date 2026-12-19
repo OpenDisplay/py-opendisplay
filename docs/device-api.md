@@ -314,7 +314,8 @@ current connection and session. Rediscover after reconnecting, renewing an
 owner session, or changing config. If a binding becomes stale, inspect the
 new medium before choosing another operation.
 
-A claimed display accepts store changes only from its owner over a SEC2 BLE session.
+A claimed display accepts store changes only from its owner, over a SEC2 BLE session or,
+on firmware with protocol 4.1 or newer, [LAN TLS](discovery-and-connection.md#wifilan-discovery-and-connections).
 An unclaimed display on firmware with protocol 4.1 or newer accepts them from
 any Bluetooth or plain LAN connection. The library asks the display before the
 first change on such a connection, and raises `Sec2RequiredError` without
