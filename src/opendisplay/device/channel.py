@@ -28,6 +28,7 @@ from ..exceptions import (
     AuthenticationFailedError,
     AuthenticationRequiredError,
     AuthenticationSessionExistsError,
+    ClaimFirstError,
     ClaimModeError,
     FrameTooLongError,
     IntegrityCheckError,
@@ -409,6 +410,7 @@ class SecureChannel:
 
         Raises:
             AuthenticationRequiredError: A plaintext reply reports that a session is required.
+            ClaimFirstError: The unclaimed device takes firmware updates only once it is claimed.
             ClaimModeError: The device refused the command in claim mode.
             ClaimQuarantinedError: The unclaimed device is temporarily refusing writes.
             FrameTooLongError: The device refused a frame over its limit.
@@ -425,6 +427,8 @@ class SecureChannel:
                 raise ClaimQuarantinedError()
             if code == Refusal.CLAIM_MODE:
                 raise ClaimModeError(command)
+            if code == Refusal.CLAIM_FIRST:
+                raise ClaimFirstError(command)
             if code == Refusal.OVERSIZE:
                 raise FrameTooLongError(command)
             if opened and isinstance(self.session, Sec2Session) and code in _SEC2_RECORD_REFUSALS:

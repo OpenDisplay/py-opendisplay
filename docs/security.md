@@ -54,6 +54,9 @@ pending record and clear that UID's recovery pass. Call
 and again after reading back the active UID and key. A timeout must leave the key
 recoverable even if the storage worker outlives the caller.
 
+Firmware 3.5 and later update only a claimed display. An unclaimed one refuses (`[FF][51][FC]`,
+`ClaimFirstError`) and `update()` stops before sending anything.
+
 If the key is lost, factory-reset the display with five quick power cycles. A config can turn that pattern off (0x27 flags bit 6,
 `SecurityConfig.no_reset_pattern`; `info` shows it as "Reset pattern"). Without a reset pin as well,
 a lost key then needs a wired reflash, so `dev.config.write()` and `write-config` warn before writing
@@ -188,6 +191,9 @@ except AuthenticationFailedError:
 
 Both exceptions are subclasses of `AuthenticationError`, which can be used as a catch-all when the distinction doesn't matter.
 
-Two other three-byte refusals are not about keys: `ClaimModeError` (`[FF][cmd][FD]`, the display is
-in claim mode: try again later, or claim it) and `FrameTooLongError` (`[FF][cmd][FE]`, a frame over
-the display's 244-byte limit, a library bug worth reporting). Both are `ProtocolError`s.
+Other three-byte refusals are not about keys: `ClaimModeError` (`[FF][cmd][FD]`, the display is
+in claim mode: try again later, or claim it), `ClaimFirstError` (`[FF][51][FC]`, an unclaimed
+display on firmware 3.5 or later refuses an update: claim it), `QuarantinedError` (`[FF][cmd][FB]`,
+firmware 3.5 left claim mode without a key less than 10 minutes ago: wait, or power-cycle it once)
+and `FrameTooLongError` (`[FF][cmd][FE]`, a frame over the display's 244-byte limit, a library bug
+worth reporting). All are `ProtocolError`s.

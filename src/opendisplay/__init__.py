@@ -39,6 +39,7 @@ from .exceptions import (
     AuthenticationRequiredError,
     BLEConnectionError,
     BLETimeoutError,
+    ClaimFirstError,
     ClaimModeError,
     ConfigClearError,
     ConfigKeyMismatchError,
@@ -189,6 +190,7 @@ from .models.stores import (
 from .ota import find_nrf_dfu_device, perform_nrf_dfu, perform_silabs_ota
 from .partial import PartialState
 from .protocol import MANUFACTURER_ID, SERVICE_UUID
+from .sec2.errors import ClaimQuarantinedError as QuarantinedError
 from .sec2.errors import DeviceLockedError, Sec2KeyRequiredError
 from .sensors import SensorReading, read_sensor_values
 from .slideshow import SlideshowConfig, apply_slideshow
@@ -272,6 +274,7 @@ __all__ = [
     "InvalidResponseError",
     "NamedStoreVerificationError",
     "ImageEncodingError",
+    "ClaimFirstError",
     "ClaimModeError",
     "FrameTooLongError",
     "IntegrityCheckError",
@@ -287,6 +290,7 @@ __all__ = [
     "DriveRuntimeError",
     "DriveSequenceUnsupportedError",
     "PriorConflictError",
+    "QuarantinedError",
     "DisplayView",
     "DeviceKey",
     "LegacyKey",
