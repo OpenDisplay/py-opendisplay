@@ -15,7 +15,6 @@ from .cli_common import (
     _device_kwargs,
     _error,
     _handle_ble_error,
-    _parse_hex_key,
     _run,
 )
 from .device import connect
@@ -44,7 +43,7 @@ def _input(prompt: str) -> str:
 
 
 def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    kwargs = _device_kwargs(args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls)
+    kwargs = _device_kwargs(args)
     names = {"mac_address": "address", "device_name": "name"}
     out = {names.get(k, k): v for k, v in kwargs.items()}
     out["key_store"] = JsonFileKeyStore(Path(args.key_store))

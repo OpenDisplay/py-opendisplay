@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .cli_common import _add_device_options, _console, _device_kwargs, _error, _handle_ble_error, _parse_hex_key, _run
+from .cli_common import _add_device_options, _console, _device_kwargs, _error, _handle_ble_error, _run
 from .device import connect
 from .exceptions import OpenDisplayError
 from .firmware.download import ReleaseDownloader
@@ -162,7 +162,7 @@ def _cmd_backup_config(args: argparse.Namespace) -> None:
     path = Path(args.output)
     if path.exists():
         _error(f"{path} exists; a backup never overwrites a file. Choose another name.")
-    kwargs = _device_kwargs(args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls)
+    kwargs = _device_kwargs(args)
     kwargs["key_store"] = JsonFileKeyStore(Path(args.key_store))
     _run(_backup_config(kwargs, path))
 
@@ -232,7 +232,7 @@ def _cmd_migrate(args: argparse.Namespace) -> None:
     if args.strip_secrets and not args.from_backup:
         args.parser.error("--strip-secrets applies only with --from-backup")
     backup = _load_backup(args.from_backup) if args.from_backup else None
-    kwargs = _device_kwargs(args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls)
+    kwargs = _device_kwargs(args)
     kwargs["key_store"] = JsonFileKeyStore(Path(args.key_store))
     _run(_migrate(kwargs, args, backup))
 

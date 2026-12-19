@@ -19,6 +19,20 @@ opendisplay scan --lan                    # WiFi devices via mDNS ([wifi] extra)
 opendisplay info --device AA:BB:CC:DD:EE:FF   # size, color, firmware, board, drive modes, security
 ```
 
+## Connecting over WiFi
+
+Pass `--host` instead of `--device` to connect over WiFi. A claimed firmware 3.0 display answers
+over WiFi only with `--tls` and its UID, which `opendisplay info` shows over Bluetooth:
+
+```bash
+opendisplay info --host 192.0.2.7                                           # open display
+opendisplay upload --host 192.0.2.7 --tls --uid 000102aabbccddff photo.jpg  # claimed display
+```
+
+The key comes from the key store, or from `--key`. `--mac` with the display's Bluetooth address replaces
+`--uid` if the store keeps the key under that address. For an encrypted 2.x display pass `--tls --key HEX`
+without `--uid`. Claiming and key changes need Bluetooth.
+
 ## Everyday commands
 
 ```bash

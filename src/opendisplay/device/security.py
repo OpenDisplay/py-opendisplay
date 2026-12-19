@@ -33,6 +33,7 @@ from ..sec2.errors import (
     Sec2AuthFailedError,
     Sec2Error,
     Sec2KeyRequiredError,
+    Sec2UidRequiredError,
     Sec2UncorrelatedRefusal,
     SecErr,
 )
@@ -82,7 +83,8 @@ def lan_psk(credential: bytes | None, store: KeyStore | None, uid: bytes | None,
     ``OpenDisplayDevice`` derives.
 
     Raises:
-        Sec2Error: No UID is available, or ``uid`` is not the one in the stored record.
+        Sec2UidRequiredError: No UID is available.
+        Sec2Error: ``uid`` is not the one in the stored record.
         Sec2KeyRequiredError: There is no device key for the display.
     """
     if isinstance(credential, LegacyKey):
@@ -94,12 +96,12 @@ def lan_psk(credential: bytes | None, store: KeyStore | None, uid: bytes | None,
         index = next((name for name in names if store.uid(name) or store.keys_to_try(name)), None)
     stored = store.uid(index) if store is not None and index else None
     if uid is not None and stored not in (None, uid):
-        raise Sec2Error(f"uid= is not the UID stored with the key for {mac}. Check which display this is")
+        raise Sec2Error(f"The given UID is not the UID stored with the key for {mac}. Check which display this is")
     uid = uid if uid is not None else stored
     if uid is None:
         if credential is not None and not isinstance(credential, DeviceKey):
             return None
-        raise Sec2Error(
+        raise Sec2UidRequiredError(
             "TLS to a claimed display needs its 8-byte UID. Pass uid= (dev.security.status.uid over Bluetooth), "
             "or key_store= and mac= if the store keeps its key under that address"
         )
