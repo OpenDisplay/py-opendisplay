@@ -147,18 +147,6 @@ class Sec2Session:  # pylint: disable=too-many-instance-attributes
         return frame_eff - H2D_OVERHEAD - 1
 
 
-async def require_capacity(transport: Transport, *, claim: bool) -> None:
-    """Require subscribed, single-request BLE limits for this live connection."""
-    limits = getattr(transport, "whole_value_limits", None)
-    if limits is not None and transport.is_connected and (capacity := await limits()) is not None:
-        write, notify, mtu = capacity
-        write = min(write, transport.max_frame)
-        notify = min(notify, transport.max_frame)
-        if write >= (101 if claim else 86) and notify >= (97 if claim else 85) and mtu >= (104 if claim else 89):
-            return
-    raise Sec2Error("A subscribed BLE link with sufficient whole-value capacity is required")
-
-
 async def _round(
     transport: Transport,
     sub: wire.AuthSub,
@@ -170,7 +158,6 @@ async def _round(
     invoke: Callable[[], None] | None = None,
 ) -> bytes:
     frame = wire.value(wire.CMD_SEC_AUTH, sub, body)
-    await require_capacity(transport, claim=installing)
     if check:
         check()
     if invoke:
@@ -214,7 +201,8 @@ async def authenticate(  # pylint: disable=too-many-arguments
     Raises:
         Sec2AuthFailedError: The device refused our proof (wrong key). No session is opened.
         Sec2MutualAuthError: The device's proof failed: a wrong device or an attacker.
-        Sec2DeviceError: Another SEC error (NOT_CLAIMED, LOCKED, RATE_LIMITED, ...).
+        Sec2DeviceError: Another SEC error (NOT_CLAIMED, LOCKED, RATE_LIMITED, ...). UNSUPPORTED means
+            the display refused this connection and says nothing about the key.
     """
     transport.drain_notifications()  # § 9.7 rule 3
     private, qc = _key_pair if _key_pair is not None else generate_key_pair()

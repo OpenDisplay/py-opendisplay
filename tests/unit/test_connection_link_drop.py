@@ -220,18 +220,6 @@ async def test_owner_notified_once_per_link(monkeypatch, remote):
         assert notify.call_count == i and conn._notification_queue.empty()
 
 
-@pytest.mark.parametrize("claim", [False, True])
-async def test_backend_mtu_alone_does_not_qualify(claim):
-    from opendisplay.sec2.errors import Sec2Error
-    from opendisplay.sec2.session import require_capacity
-
-    client = _dropped_client()
-    client.is_connected = True
-    client.mtu_size = 247
-    with pytest.raises(Sec2Error, match="capacity"):
-        await require_capacity(_with_client(client), claim=claim)
-
-
 async def test_redraw_wait_reads_only_from_original_link(monkeypatch):
     client = _dropped_client()
     client.is_connected = True

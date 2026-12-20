@@ -122,10 +122,6 @@ class _ScriptedTransport:
 
     max_frame = 244
     is_connected = True
-
-    async def whole_value_limits(self):
-        return 244, 244, 247
-
     supports_write_without_response = True
 
     def __init__(self, replies: list[list[bytes]]) -> None:
@@ -213,10 +209,6 @@ class _RefDevice:
 
     max_frame = 244
     is_connected = True
-
-    async def whole_value_limits(self):
-        return 244, 244, 247
-
     supports_write_without_response = True
 
     def __init__(self, k_dev: bytes, uid: bytes, dflags: int = 0x01) -> None:

@@ -412,14 +412,6 @@ class BLEConnection:
         """
         self._notification_queue.put_nowait(bytes(data))
 
-    async def whole_value_limits(self) -> tuple[int, int, int] | None:
-        """Return qualified Write Request, notification and ATT limits.
-
-        Bleak reports the MTU but does not guarantee both effective value
-        limits or single-request delivery. Unknown capacity fails closed.
-        """
-        return None
-
     @property
     def direct_ble(self) -> bool:
         """Allow only known local adapter backends for claims."""

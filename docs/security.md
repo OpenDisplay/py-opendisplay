@@ -10,17 +10,15 @@ Two security schemes exist:
 
 ## Claiming a display over BLE
 
-New claims require profile 02, suite 01 and direct BLE. Before upgrading, verify
-access with your saved owner key on a qualified transport. Login and recovery
-need single Write Requests of 86 bytes, notifications of 85 bytes and ATT MTU 89.
-Claim and installation need 101, 97 and 104 respectively. The transport's async
-`whole_value_limits()` must return the three effective limits for the subscribed
-connection or `None` if unknown. An MTU alone cannot establish those guarantees.
-The bundled Bleak backend cannot currently establish all three. SEC2 login and
-claim, including the CLI, therefore stop locally on that backend. No reset or
-reclaim is needed to update an existing owner.
+New claims require profile 02, suite 01 and a direct local Bluetooth adapter
+(BlueZ on Linux or WinRT on Windows), not a Bluetooth proxy. Login with a saved owner key works over any Bluetooth
+connection the display accepts. The display checks the connection itself: login
+needs an ATT MTU of at least 89 and a claim 104. It refuses a smaller one with an
+error that asks you to reconnect or update the firmware. That refusal says nothing
+about a key and never changes the saved ones. No reset or reclaim is needed to
+update an existing owner.
 
-On a qualified host configure the panel first. Select by address if names collide.
+Configure the panel first. Select by address if names collide.
 Setup asks you to select the full UID before connecting to draw a code, including after a restart.
 The selection starts a single 180-second countdown before connection. When Ready
 appears, use only the newly drawn code. Type the six digits into the hidden prompt
@@ -33,7 +31,8 @@ Owner keys are plaintext. Protect the file and backups. The code is never stored
 On exit the CLI removes any unpublished key snapshot. If the local filesystem
 hangs during removal, exit can still block until the filesystem responds.
 New claims need a clock that includes sleep and the OpenSSL 3 API through CFFI.
-Linux provides CLOCK_BOOTTIME and needs libcrypto.so.3. Python cannot guarantee
+Linux provides CLOCK_BOOTTIME and needs libcrypto.so.3. Python on Windows has no
+such clock, so a new claim stops there before it starts. Python cannot guarantee
 erasure of immutable temporary values.
 
 Ordinary UID-based owner login and atomic updates via `owner_update` work
@@ -103,7 +102,7 @@ owner and newest pending credentials. Only a matching FINISH refusal advances
 the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
 to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
 after an ordinary AUTH_FAILED reply that could not be matched to FINISH. This
-requires a qualified link and skips only the paused credential without deleting
+needs a direct local adapter and skips only the paused credential without deleting
 it. UID is the full 16 hex digits.
 In Python, after exhaustion explicitly request
 `store.recovery_step(uid, restart=True)` before reconnecting. To try one

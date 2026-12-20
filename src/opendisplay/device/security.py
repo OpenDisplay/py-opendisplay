@@ -50,7 +50,7 @@ from ..sec2.keystore import (
     prepare_owner_update,
     promotion_check,
 )
-from ..sec2.session import Sec2Session, authenticate, require_capacity
+from ..sec2.session import Sec2Session, authenticate
 from ..sec2.wire import SecState, SecStatus
 from ..transport import TcpTransport
 from ..transport.connection import disconnect_link
@@ -381,7 +381,6 @@ class SecurityView:
     async def _resume(self, store: ClaimStore, uid: bytes) -> None:
         channel = self._channel()
         identity = channel.link_identity
-        await require_capacity(self._transport(), claim=False)
         tried = 0
         while tried < MAX_TRY:
             step = await claim_protocol.store_call(store.recovery_step, uid)
@@ -469,14 +468,12 @@ class SecurityView:
             ):
                 raise Sec2Error("Recovery needs a claimed display and saved candidates")
             with self._live_operation():
-                await require_capacity(self._transport(), claim=False)
                 step = await claim_protocol.store_call(
                     store.recovery_step, status.uid, restart=recovery == "restart", paused_only=recovery == "next"
                 )
                 if recovery == "next":
                     if step is None:
                         raise Sec2Error("No paused recovery candidate")
-                    await require_capacity(self._transport(), claim=False)
                     promotion_check.get()()
                     await claim_protocol.store_call(store.advance_recovery, step)
                 await self._resume(store, status.uid)

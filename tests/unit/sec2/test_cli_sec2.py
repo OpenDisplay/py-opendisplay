@@ -587,7 +587,7 @@ def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, c
     assert bool(store.pending_claims(peer.uid)) == (phase == "finish")
 
 
-@pytest.mark.parametrize("state", ["new", "untried", "unqualified"])
+@pytest.mark.parametrize("state", ["new", "untried"])
 def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
     from opendisplay.sec2.keystore import PendingClaim
 
@@ -595,10 +595,7 @@ def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
     peer.k_dev = b"x" * 16
     store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
     if state != "new":
-        step = store.recovery_step(peer.uid)
-        if state == "unqualified":
-            store.pause_recovery(step)
-            peer.limits = None
+        store.recovery_step(peer.uid)
     before = store.path.read_bytes()
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim", "--try-next", peer.uid.hex())
