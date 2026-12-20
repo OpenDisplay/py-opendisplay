@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING
 from ..exceptions import OpenDisplayTimeoutError
 from ..transport.connection import disconnect_link
 from . import kdf, primitives, wire
-from .errors import Sec2Error, Sec2FragmentError, Sec2StorageError
+from .errors import CONNECTION_UNSUPPORTED, Sec2Error, Sec2FragmentError, Sec2StorageError
 from .keystore import ClaimStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
-from .session import Sec2Session, authenticate, require_capacity
+from .session import Sec2Session, authenticate
 from .wire import Eligibility
 
 if TYPE_CHECKING:
@@ -141,7 +141,6 @@ class ClaimFlow:
             await disconnect_link(self._transport, self.remaining)
 
     async def _round(self, sub: int, body: bytes, expected: dict[int, int]) -> tuple[int, bytes]:
-        await require_capacity(self._transport, claim=True)
         self.check_active()
         await self._transport.write_command(wire.value(wire.CMD_BLE_CLAIM, sub, body), response=True)
         self.check_active()
@@ -162,7 +161,6 @@ class ClaimFlow:
         try:
             async with asyncio.timeout(_remaining(self._deadline)), self._transaction():
                 self.check_active()
-                await require_capacity(self._transport, claim=True)
                 primitives.check_claim_crypto()
                 await store_call(self._store.check_claim_storage)
                 host = secrets.token_bytes(12)
@@ -173,6 +171,8 @@ class ClaimFlow:
                     wait = int.from_bytes(body[1:], "little")
                     if not 1 <= body[0] <= 9 or bool(wait) != (body[0] == 8):
                         raise Sec2FragmentError("Invalid START refusal")
+                    if body[0] == Eligibility.UNSUPPORTED:
+                        raise Sec2Error(CONNECTION_UNSUPPORTED)
                     raise Sec2Error(f"Claim refused ({Eligibility(body[0]).name}, wait {wait}s)")
                 uid = body[:8]
                 if self.uid is not None and self.uid != uid:

@@ -92,34 +92,6 @@ async def test_round_count(peer, store, ordinal):
         assert all(x[3] == 0x80 for x in peer.written)
 
 
-@pytest.mark.parametrize("install", [False, True])
-@pytest.mark.parametrize("index", [0, 1, 2, None])
-async def test_capacity(peer, store, install, index):
-    limits = [101, 97, 104] if install else [86, 85, 89]
-    if index is not None:
-        limits[index] -= 1
-    peer.limits = limits
-    await peer.connect()
-    if not install:
-        peer.k_dev = bytes(16)
-
-    async def exchange():
-        if install:
-            async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
-                flow = await dev.security.claim(selected_at=peer.now)
-                await flow.start()
-                assert await flow.submit("004729")
-        else:
-            await authenticate(peer, peer.k_dev, peer.uid)
-
-    if index is None:
-        await exchange()
-    else:
-        with pytest.raises(Sec2Error, match="capacity"):
-            await exchange()
-        assert not peer.written
-
-
 @pytest.mark.parametrize("sample", [0, 1, 180000, 180001])
 async def test_ready_sample(peer, store, sample):
     peer.remaining_ms = sample
@@ -336,26 +308,6 @@ async def test_same_name_requires_address(monkeypatch):
     with pytest.raises(BLEConnectionError, match="Select an address"):
         async with opendisplay.connect(name="OD123456"):
             pytest.fail("ambiguous selection")
-
-
-@pytest.mark.parametrize("unknown", [None, (101, 96, 200), (100, 97, 200)])
-async def test_capacity_rechecked_before_finish(peer, store, monkeypatch, unknown):
-    read = peer.read_response
-
-    async def drop_limit(timeout):
-        data = await read(timeout)
-        if data[:3] == b"\0V\1":
-            peer.limits = unknown
-        return data
-
-    monkeypatch.setattr(peer, "read_response", drop_limit)
-    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
-        flow = await dev.security.claim(selected_at=peer.now)
-        await flow.start()
-        with pytest.raises(Sec2Error, match="capacity"):
-            await flow.submit("004729")
-        assert peer.handshake_starts == 1 and not peer.claimed
-        assert not store.pending_claims(peer.uid)
 
 
 async def test_finish_invocation_failure_keeps_candidate(peer, store, monkeypatch):

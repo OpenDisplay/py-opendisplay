@@ -60,11 +60,6 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
 
     # ── Transport ────────────────────────────────────────────────────────────
 
-    limits = (244, 244, 247)
-
-    async def whole_value_limits(self):
-        return self.limits
-
     async def connect(self) -> None:
         self._connected = True
 

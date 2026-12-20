@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from typing import Final
 
 from ..exceptions import ProtocolError
 
@@ -26,6 +27,7 @@ class SecErr(IntEnum):
     LOCKED = 0x0E
     WRONG_TRANSPORT = 0x0F
     ACCEPT_PENDING = 0x10
+    UNSUPPORTED = 0x11
 
 
 class Sec2Error(ProtocolError):
@@ -146,6 +148,11 @@ class Sec2BusyError(Sec2DeviceError):
     """A display pass or flash erase holds the device."""
 
 
+CONNECTION_UNSUPPORTED: Final = (
+    "The display refused a secure session on this connection. The Bluetooth connection may be too small for one, "
+    "or the firmware may not support it. Reconnect and try again, or update the firmware."
+)
+
 _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
     SecErr.NOT_IN_CLAIM_MODE: (
         NotInClaimModeError,
@@ -174,6 +181,7 @@ _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
         Sec2AuthFailedError,
         "The display refused the key or the confirmation. If you have another key for it, try that one.",
     ),
+    SecErr.UNSUPPORTED: (Sec2DeviceError, CONNECTION_UNSUPPORTED),
 }
 
 
