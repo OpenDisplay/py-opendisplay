@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from bleak import BleakClient, BleakScanner
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
@@ -28,6 +29,24 @@ MAX_CACHE_RETRIES = 2
 
 # Ceiling on closing a client whose link already dropped (see disconnect()).
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
+
+
+def bleak_client_kwargs() -> dict[str, Any]:
+    """Platform options for every ``BleakClient`` the library creates.
+
+    On Windows, WinRT may answer service discovery from its own GATT cache. With a
+    cached table a connect can return before the link is usable: the first GATT
+    operation (the notify subscription) is then cancelled and surfaces as
+    ``BleakError("disconnected")``, and a connect that times out can leave a link
+    Windows keeps up but the application no longer owns, so the display stops
+    advertising. Reading the services from the device every time avoids both.
+
+    Empty elsewhere: BlueZ and CoreBluetooth ignore ``winrt``, and wrapped client
+    classes (Home Assistant, ESPHome proxies) are not handed an option they never use.
+    """
+    if sys.platform == "win32":
+        return {"winrt": {"use_cached_services": False}}
+    return {}
 
 
 class BLEConnection:
@@ -199,6 +218,7 @@ class BLEConnection:
             use_services_cache=use_services_cache,
             timeout=self.timeout,
             disconnected_callback=self._on_disconnect,
+            **bleak_client_kwargs(),
         )
 
         _LOGGER.debug("Connected to %s", self.mac_address)

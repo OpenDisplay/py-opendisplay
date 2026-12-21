@@ -133,12 +133,15 @@ class SmpClient:
             establish_connection,
         )
 
+        from ..transport.connection import bleak_client_kwargs  # pylint: disable=import-outside-toplevel
+
         return await establish_connection(
             BleakClientWithServiceCache,
             self._ble_device,
             self._ble_device.name or self._ble_device.address,
             disconnected_callback=self._on_disconnect,
             max_attempts=3,
+            **bleak_client_kwargs(),
         )
 
     async def connect(self) -> None:
