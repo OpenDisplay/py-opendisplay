@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING, Final
 
 from cryptography.exceptions import InvalidTag
 
+from ..exceptions import BLETimeoutError, OpenDisplayTimeoutError
 from ..protocol.commands import ENCRYPTED_CHUNK_SIZE
+from ..transport.connection import BLEConnection
 from . import kdf, wire
 from .errors import (
     Sec2DeviceError,
@@ -147,6 +149,82 @@ class Sec2Session:  # pylint: disable=too-many-instance-attributes
         return frame_eff - H2D_OVERHEAD - 1
 
 
+def handshake_frame_limit(transport: Transport) -> int:
+    """Use the BLE handshake ceiling when available, preserving custom transport limits."""
+    limit = getattr(transport, "handshake_frame", None)
+    return wire.frame_limit(limit if isinstance(limit, int) else transport.max_frame)
+
+
+async def _early_refusal(transport: BLEConnection, cmd: int) -> bytes | None:
+    """Check for an immediate refusal without waiting between acknowledged writes."""
+    while True:
+        try:
+            frame = await transport.read_response(timeout=0)
+        except BLETimeoutError:
+            return None
+        if frame[:2] == bytes([0xFF, cmd]) and wire.parse_sec_error(frame):
+            return frame
+        if frame[:2] == bytes([0, cmd]):
+            raise Sec2FragmentError("Reply before final request fragment")
+
+
+async def _read_fragment(
+    transport: Transport, assembler: wire.Reassembler, wait: float, check: Callable[[], None] | None
+) -> bytes | None:
+    """Unrelated notifications and redraw extensions cannot renew this wait."""
+    size = len(assembler.body)
+    try:
+        async with asyncio.timeout(wait):
+            while True:
+                frame = await transport.read_response(timeout=wait)
+                if check:
+                    check()
+                error = wire.parse_sec_error(frame)
+                if not size and error and error[0] == assembler.cmd:
+                    return frame
+                assembled = assembler.feed(frame)
+                if len(assembler.body) != size:
+                    return assembled
+    except TimeoutError as exc:
+        raise OpenDisplayTimeoutError("Timed out waiting for handshake fragment") from exc
+
+
+async def exchange(
+    transport: Transport,
+    cmd: int,
+    sub: int,
+    body: bytes,
+    expected: dict[int, int],
+    *,
+    frag_max: int,
+    check: Callable[[], None] | None,
+    timeout: Callable[[], float],
+) -> bytes:
+    """Wait per expected fragment, subject to any absolute claim deadline."""
+    for index, frame in enumerate(wire.fragments(cmd, sub, body, frag_max)):
+        if check:
+            check()
+        if index:
+            if cmd == wire.CMD_SEC_AUTH and isinstance(transport, BLEConnection):
+                refusal = await _early_refusal(transport, cmd)
+                if refusal is not None:
+                    return refusal
+            await transport.write_command(frame, response=True, drain_stale=False)
+        else:
+            await transport.write_command(frame, response=True)
+    if check:
+        check()
+    assembler = wire.Reassembler(cmd, expected, frag_max)
+    while True:
+        # Drawing READY can take longer than an inter-fragment wait.
+        wait = timeout()
+        if assembler.body:
+            wait = min(wait, TIMEOUT_HANDSHAKE)
+        assembled = await _read_fragment(transport, assembler, wait, check)
+        if assembled is not None:
+            return assembled
+
+
 async def _round(
     transport: Transport,
     sub: wire.AuthSub,
@@ -154,23 +232,23 @@ async def _round(
     *,
     check: Callable[[], None] | None,
     installing: bool,
+    frag_max: int,
     remaining: Callable[[], float] | None,
     invoke: Callable[[], None] | None = None,
 ) -> bytes:
-    frame = wire.value(wire.CMD_SEC_AUTH, sub, body)
     if check:
         check()
     if invoke:
         invoke()
-    await transport.write_command(frame, response=True)
-    if check:
-        check()
-    timeout = min(TIMEOUT_HANDSHAKE, remaining()) if remaining else TIMEOUT_HANDSHAKE
-    # A transport may extend ordinary reads while a redraw is in progress.
-    async with asyncio.timeout(timeout if remaining else None):
-        response = await transport.read_response(timeout=timeout)
-    if check:
-        check()
+
+    def timeout() -> float:
+        return min(TIMEOUT_HANDSHAKE, remaining()) if remaining else TIMEOUT_HANDSHAKE
+
+    expected: dict[int, int] = {sub: 81 if sub == wire.AuthSub.HELLO else 18}
+    async with asyncio.timeout(remaining() if remaining else None):
+        response = await exchange(
+            transport, wire.CMD_SEC_AUTH, sub, body, expected, frag_max=frag_max, check=check, timeout=timeout
+        )
     error = wire.parse_sec_error(response)
     if error and error[0] == wire.CMD_SEC_AUTH and error[2] == SecErr.AUTH_FAILED:
         if not installing and sub == wire.AuthSub.FINISH and error[1] != sub:
@@ -179,7 +257,7 @@ async def _round(
         if error[2] == SecErr.AUTH_FAILED and sub != wire.AuthSub.FINISH:
             raise Sec2FragmentError("Unexpected authentication refusal")
         raise Sec2DeviceError(*error)
-    return wire.reply(response, wire.CMD_SEC_AUTH, {sub: 81 if sub == wire.AuthSub.HELLO else 18})[1]
+    return wire.reply(response, wire.CMD_SEC_AUTH, expected)[1]
 
 
 async def authenticate(  # pylint: disable=too-many-arguments
@@ -187,6 +265,7 @@ async def authenticate(  # pylint: disable=too-many-arguments
     k_dev: bytes,
     uid: bytes,
     *,
+    frag_max: int | None = None,
     install: Callable[[], None] | None = None,
     remaining: Callable[[], float] | None = None,
     _key_pair: tuple[PrivateKey, bytes] | None = None,
@@ -204,11 +283,13 @@ async def authenticate(  # pylint: disable=too-many-arguments
         Sec2DeviceError: Another SEC error (NOT_CLAIMED, LOCKED, RATE_LIMITED, ...). UNSUPPORTED means
             the display refused this connection and says nothing about the key.
     """
+    if frag_max is None:
+        frag_max = handshake_frame_limit(transport)
     transport.drain_notifications()  # § 9.7 rule 3
     private, qc = _key_pair if _key_pair is not None else generate_key_pair()
     nc = _nc if _nc is not None else secrets.token_bytes(16)
     try:
-        hello_body = bytes([wire.VERSION, 86]) + qc + nc
+        hello_body = bytes([wire.VERSION, frag_max]) + qc + nc
         hello = await _round(
             transport,
             wire.AuthSub.HELLO,
@@ -216,6 +297,7 @@ async def authenticate(  # pylint: disable=too-many-arguments
             check=require_link,
             remaining=remaining,
             installing=install is not None,
+            frag_max=frag_max,
         )
         dflags, qd, nd = hello[0], hello[1:65], hello[65:81]
         if bool(dflags & wire.DFLAG_INSTALL) != (install is not None) or (install and dflags & wire.DFLAG_KEY_LEGACY):
@@ -229,6 +311,7 @@ async def authenticate(  # pylint: disable=too-many-arguments
             check=require_link,
             remaining=remaining,
             installing=install is not None,
+            frag_max=frag_max,
             invoke=install,
         )
     except Sec2DeviceError as err:

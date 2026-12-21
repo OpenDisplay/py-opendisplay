@@ -196,7 +196,7 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
             self._error(0x56, sub, wire.SecErr.NOT_CLAIMED)
             return
         if sub == wire.AuthSub.HELLO:
-            assert len(body) == 82 and body[:2] == bytes([2, 86])
+            assert len(body) == 82 and body[0] == 2 and 20 <= body[1] <= 244
             self.session = None
             qc, nc = body[2:66], body[66:82]
             dd, qd = generate_key_pair()

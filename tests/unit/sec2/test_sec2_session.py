@@ -162,7 +162,7 @@ async def test_authenticate_matches_the_vectors(row: dict[str, Any]) -> None:
     )
 
     assert transport.written == [
-        wire.value(0x56, 1, bytes([2, 86]) + _h(messages["HELLO"]["h2d_body"])[2:]),
+        wire.value(0x56, 1, bytes([2, 244]) + _h(messages["HELLO"]["h2d_body"])[2:]),
         wire.value(0x56, 2, _h(messages["FINISH"]["h2d_body"])),
     ]
     assert (session.k_h2d, session.k_d2h, session.sid) == (_h(row["k_h2d"]), _h(row["k_d2h"]), _h(row["sid"]))

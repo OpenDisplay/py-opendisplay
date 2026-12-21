@@ -1,7 +1,8 @@
-"""SEC2 whole-value framing and advisory status."""
+"""SEC2 handshake framing and advisory status."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Final
@@ -11,12 +12,15 @@ from .errors import Sec2FragmentError, SecErr
 
 CMD_SEC_STATUS: Final = 0x0054  # plaintext, always allowed
 CMD_SEC_CLAIM: Final = 0x0055  # retired
-CMD_SEC_AUTH: Final = 0x0056  # whole-value BLE
+CMD_SEC_AUTH: Final = 0x0056  # BLE
 CMD_SEC_KEY: Final = 0x0057  # sealed only, BLE only
 CMD_BLE_CLAIM: Final = 0x005A  # direct BLE, before an owner session
 CMD_AUTHENTICATE_V1: Final = 0x0050  # the 2.x handshake; 3.0 answers it with a clean refusal
 AUTH_STATUS_V2_REQUIRED: Final = 0x05  # 3.0's answer to the 2.x handshake on a claimed device
 VERSION: Final = 0x02
+FRAG_MAX_MIN: Final = 20
+FRAG_MAX_MAX: Final = 244
+CLAIM_WHOLE_SIZE: Final = 101
 DFLAG_INSTALL: Final = 0x10
 CLAIM_CAPABLE: Final = 0x80
 
@@ -80,6 +84,68 @@ def is_plaintext_opcode(cmd: int) -> bool:
 def value(cmd: int, sub: int, body: bytes) -> bytes:
     """One complete handshake value."""
     return bytes([0, cmd, sub, 0x80]) + body
+
+
+def frame_limit(max_frame: int) -> int:
+    """Clamp the transport value length to the SEC2 handshake range."""
+    return max(FRAG_MAX_MIN, min(FRAG_MAX_MAX, max_frame))
+
+
+def fragments(cmd: int, sub: int, body: bytes, frag_max: int, *, sizes: Sequence[int] | None = None) -> list[bytes]:
+    """Frame host writes. By default fill each write, or supply body byte counts in order."""
+    if frame_limit(frag_max) != frag_max:
+        raise ValueError("Invalid handshake frame limit")
+    chunk = frag_max - 4
+    if not 1 <= len(body) <= 97:
+        raise ValueError("Invalid handshake body length")
+    if sizes is None:
+        sizes = [min(chunk, len(body) - offset) for offset in range(0, len(body), chunk)]
+    if not sizes or sum(sizes) != len(body):
+        raise ValueError("Fragment sizes must cover the handshake body")
+    frames = []
+    offset = 0
+    for index, size in enumerate(sizes):
+        last = index == len(sizes) - 1
+        if not 0 <= size <= chunk or (not last and not size):
+            raise ValueError("Invalid host fragment size")
+        marker = index | (0x80 if last else 0)
+        frames.append(bytes([0, cmd, sub, marker]) + body[offset : offset + size])
+        offset += size
+    return frames
+
+
+class Reassembler:  # pylint: disable=too-few-public-methods
+    """Accept exactly one fixed-length reply, with deterministic splits and no gaps."""
+
+    def __init__(self, cmd: int, expected: dict[int, int], frag_max: int) -> None:
+        if frame_limit(frag_max) != frag_max:
+            raise ValueError("Invalid handshake frame limit")
+        self.chunk = frag_max - 4
+        self.cmd = cmd
+        self.expected = expected
+        self.body = bytearray()
+        self.sub: int | None = None
+        self.finished = False
+
+    def feed(self, frame: bytes) -> bytes | None:
+        """Return the canonical whole value once the exact final fragment arrives."""
+        if not self.finished and len(frame) >= 2 and (frame[0] not in (0, 0xFF) or frame[1] != self.cmd):
+            return None
+        if self.finished or len(frame) < 5 or frame[0] != 0:
+            self.finished = True
+            raise Sec2FragmentError("Invalid handshake fragment")
+        if self.sub is None:
+            self.sub = frame[2]
+        left = self.expected.get(self.sub, 0) - len(self.body)
+        chunk = self.chunk
+        last = left <= chunk
+        marker = len(self.body) // chunk | (0x80 if last else 0)
+        if left <= 0 or frame[2] != self.sub or frame[3] != marker or len(frame) != 4 + min(chunk, left):
+            self.finished = True
+            raise Sec2FragmentError("Unexpected handshake fragment")
+        self.body.extend(frame[4:])
+        self.finished = last
+        return value(self.cmd, self.sub, bytes(self.body)) if last else None
 
 
 def reply(frame: bytes, cmd: int, expected: dict[int, int]) -> tuple[int, bytes]:

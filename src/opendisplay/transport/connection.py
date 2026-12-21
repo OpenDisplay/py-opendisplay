@@ -15,6 +15,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 from .. import redraw
 from ..exceptions import BLEConnectionError, BLETimeoutError
 from ..protocol import CHARACTERISTIC_UUID, SERVICE_UUID
+from ..protocol.commands import DEFAULT_MAX_FRAME
 from ..protocol.responses import describe_command_code
 
 if TYPE_CHECKING:
@@ -89,8 +90,8 @@ class BLEConnection:
     Satisfies the :class:`~opendisplay.transport.base.Transport` interface.
     """
 
-    #: Application payload ceiling per frame — the HA native GATT write ceiling.
-    max_frame: int = 244
+    #: Application frame ceiling for commands and upload negotiation.
+    max_frame: int = DEFAULT_MAX_FRAME
 
     def __init__(
         self,
@@ -112,6 +113,7 @@ class BLEConnection:
             disconnected_callback: Optional callback invoked when the link drops
                 (either an unexpected disconnect or a graceful one).
         """
+        self.handshake_frame = 20  # Minimum ATT payload until MTU discovery.
         self.mac_address = mac_address
         self.ble_device = ble_device
         self.timeout = timeout
@@ -159,7 +161,8 @@ class BLEConnection:
             if not hasattr(backend, "_acquire_mtu"):
                 return None
             await backend._acquire_mtu()  # pylint: disable=protected-access
-        return client.mtu_size
+        mtu = getattr(client, "mtu_size", None)
+        return mtu if isinstance(mtu, int) and mtu >= 23 else None
 
     async def connect(self) -> None:
         """Establish BLE connection to device.
@@ -270,7 +273,17 @@ class BLEConnection:
         self._disconnect_notified = False
         _LOGGER.debug("Connected to %s", self.mac_address)
 
-        # Start notifications
+        # BlueZ may need AcquireNotify before the subscription is active.
+        client = self._client
+        try:
+            async with asyncio.timeout(min(self.timeout, 2.0)):
+                mtu = await self.get_att_mtu()
+        except Exception as err:  # Backend MTU discovery is optional.
+            _LOGGER.debug("ATT MTU unavailable: %s", err)
+            mtu = None
+        if self._client is not client:
+            raise BLEConnectionError("Device changed during MTU discovery")
+        self.handshake_frame = min(DEFAULT_MAX_FRAME, mtu - 3) if mtu is not None else 20
         await self._setup_notifications()
 
     async def _clear_cache_and_drop(self) -> None:

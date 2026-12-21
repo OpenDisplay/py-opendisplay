@@ -59,19 +59,32 @@ validation described above.
 ## Bluetooth compatibility
 
 - [ ] Exercise BlueZ, WinRT, CoreBluetooth, an ESPHome proxy and an unfamiliar
-  Bleak backend. Backend class names and missing host MTU reports never block
-  an otherwise usable link. TCP and Wi-Fi device commands cannot start a claim.
-- [ ] Subscribe before START. Send each request in one acknowledged GATT write
-  and receive each reply in one notification. Never split or retry a claim
-  message to work around a capacity refusal.
+  Bleak backend. TCP and Wi-Fi device commands cannot start a claim.
+- [ ] Subscribe before START. Derive the frame limit from ATT MTU minus three
+  on each connection, capped at 244. Use 20 when the MTU is unknown. A fresh
+  claim sends START directly, appending the limit below 101. HELLO declares
+  the limit and splits below 86. Check both thresholds and never retry a
+  refused START. Older whole-only firmware may refuse the fallback.
+- [ ] Split START, SUBMIT, HELLO and FINISH at uneven boundaries even when
+  they fit in one write. Send HELLO's version byte alone. Verify the device
+  waits for LAST, including an empty LAST after a complete body. Discard
+  partial requests only after more than five seconds of active loop time.
+  Reject short non-final replies. Ignore other commands' notifications.
+  Check that each reply fragment gets a fresh five-second read timeout
+  within the claim deadline. A busy display rejects ordinary login on the
+  first HELLO write.
+- [ ] At MTU 23 check correction, installation, reconnect and recovery. Reject
+  missing, duplicate, out-of-order and truncated fragments. Discard partial
+  messages on disconnect. Test protected reads separately on a capable link.
 - [ ] Test the display's limits below, at and above the boundary. A refusal
   leaves all saved keys and the recovery cursor unchanged. Reconnecting on a
   capable link succeeds without resetting the display.
 
 | Exchange | Minimum write bytes | Minimum notification bytes | Minimum ATT MTU |
 | --- | ---: | ---: | ---: |
-| Claim through installation | 101 | 97 | 104 |
-| Login and recovery | 86 | 85 | 89 |
+| Compact handshake | 20 | 20 | 23 |
+| Whole claim through installation | 101 | 97 | 104 |
+| Whole login and recovery | 86 | 85 | 89 |
 
 ## Real display procedure
 
@@ -81,10 +94,10 @@ validation described above.
 2. Select the display, confirm its identity and start a fresh claim. Check
    that the entire code is readable. On one run, enter an incorrect code
    once, then enter the correct code during the same attempt.
-3. Confirm that the claim succeeds and a protected read works on the same
+3. Confirm that the claim succeeds and on a link with room for sealed records, a protected read works on the same
    connection. Disconnect and close the client process.
-4. Start a new process using the same store. Reconnect and repeat the
-   protected read without entering a code or creating a new claim.
+4. Start a new process using the same store. Reconnect and confirm login, then repeat the
+   protected read if supported without entering a code or creating a new claim.
 5. In a separate recovery test, interrupt the client after staging the owner
    credential and before local confirmation. Restart with the same store.
    Verify that recovery confirms the installed credential or preserves the

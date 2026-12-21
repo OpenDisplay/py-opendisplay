@@ -19,7 +19,7 @@ from ..transport.connection import disconnect_link
 from . import kdf, primitives, wire
 from .errors import CONNECTION_UNSUPPORTED, Sec2Error, Sec2FragmentError, Sec2StorageError
 from .keystore import ClaimStore, PendingClaim, PromotionSnapshot, promotion_check, promotion_snapshot
-from .session import Sec2Session, authenticate
+from .session import Sec2Session, authenticate, exchange, handshake_frame_limit
 from .wire import Eligibility
 
 if TYPE_CHECKING:
@@ -106,6 +106,7 @@ class ClaimFlow:
         self._transaction = transaction
         if not hasattr(time, "CLOCK_BOOTTIME") or not 0 <= selected_at <= claim_time():
             raise Sec2Error("Claiming requires a sleep-inclusive selection clock")
+        self._frag_max = handshake_frame_limit(transport)
         self._deadline = selected_at + 180
         self.phase = Phase.SELECTED
         self.attempts = 0
@@ -141,12 +142,18 @@ class ClaimFlow:
             await disconnect_link(self._transport, self.remaining)
 
     async def _round(self, sub: int, body: bytes, expected: dict[int, int]) -> tuple[int, bytes]:
-        self.check_active()
-        await self._transport.write_command(wire.value(wire.CMD_BLE_CLAIM, sub, body), response=True)
-        self.check_active()
-        response = await self._transport.read_response(timeout=_remaining(self._deadline))
-        self.check_active()
-        kind, data = wire.reply(response, wire.CMD_BLE_CLAIM, {**expected, 0x9F: 2})
+        replies = {**expected, 0x9F: 2}
+        response = await exchange(
+            self._transport,
+            wire.CMD_BLE_CLAIM,
+            sub,
+            body,
+            replies,
+            frag_max=self._frag_max,
+            check=self.check_active,
+            timeout=lambda: _remaining(self._deadline),
+        )
+        kind, data = wire.reply(response, wire.CMD_BLE_CLAIM, replies)
         if kind == 0x9F:
             if data[0] != sub:
                 raise Sec2FragmentError("Uncorrelated claim error")
@@ -166,7 +173,8 @@ class ClaimFlow:
                 host = secrets.token_bytes(12)
                 while host[:4] == bytes(4):
                     host = secrets.token_bytes(12)
-                kind, body = await self._round(0x10, host, {0x90: 93, 0x91: 3})
+                start = host + (bytes([self._frag_max]) if self._frag_max < wire.CLAIM_WHOLE_SIZE else b"")
+                kind, body = await self._round(0x10, start, {0x90: 93, 0x91: 3})
                 if kind == 0x91:
                     wait = int.from_bytes(body[1:], "little")
                     if not 1 <= body[0] <= 9 or bool(wait) != (body[0] == 8):
@@ -261,6 +269,7 @@ class ClaimFlow:
             pending.uid,
             require_link=self.check_active,
             install=self._invoke,
+            frag_max=self._frag_max,
             remaining=lambda: self.remaining,
         )
         self.check_active()

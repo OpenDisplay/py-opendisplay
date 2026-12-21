@@ -14,11 +14,18 @@ See the [cross-platform acceptance criteria](ble-claim-acceptance.md) for planne
 
 New claims require profile 02, suite 01 and a BLE connection. Any Bleak adapter
 can be used for claiming, recovery and login, including a Bluetooth proxy that
-forwards complete GATT writes and notifications. The display checks link capacity. Login
-needs an ATT MTU of at least 89 and a claim 104. It refuses a smaller one with an
-error that asks you to reconnect or update the firmware. That refusal says nothing
-about a key and never changes the saved ones. No reset or reclaim is needed to
-update an existing owner.
+forwards complete GATT writes and notifications. For protocol 4.2 the client
+uses the negotiated ATT MTU minus three bytes, capped at 244. It announces
+the limit in START when the largest claim message would need splitting and
+in HELLO for login. The client fills each write by default. Firmware accepts
+uneven writes and fills every non-final reply fragment. An unknown MTU uses the
+20-byte minimum, as at MTU 23. Whole-only firmware requires a known MTU of
+at least 89 for login or 104 for claiming. The client keeps saved keys on
+refusal and never retries START automatically.
+
+The BLE transport uses `handshake_frame` only for claiming and login.
+Protected commands and uploads retain the 244-byte `max_frame` ceiling.
+The link still needs enough space for each protected record.
 
 Configure the panel first. Select by address if names collide.
 Setup asks you to select the full UID before connecting to draw a code, including after a restart.

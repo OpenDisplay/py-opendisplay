@@ -52,6 +52,8 @@ async def test_vector(i, correct):
         auth = row[purpose]
 
         class Replay(ClaimPeer):
+            max_frame = 86
+
             async def write_command(self, data, response=True, drain_stale=True):
                 name = "hello" if data[2] == 1 else "finish"
                 assert response and data == h(auth[name])
