@@ -34,6 +34,8 @@ ADVICE = "connection may be too small.*Reconnect and try again, or update the fi
 
 BlueZ = type("BleakClientBlueZDBus", (), {"__module__": "bleak.backends.bluezdbus.client"})
 Proxy = type("ESPHomeClient", (), {"__module__": "bleak_esphome.backend.client"})
+WinRT = type("BleakClientWinRT", (), {"__module__": "bleak.backends.winrt.client"})
+CoreBluetooth = type("BleakClientCoreBluetooth", (), {"__module__": "bleak.backends.corebluetooth.client"})
 
 
 class Link:
@@ -147,9 +149,10 @@ async def test_login(link, store, backend, mtu):
     assert (link.sent(HELLO), link.sent(FINISH)) == (1, 1)
 
 
+@pytest.mark.parametrize("backend", [BlueZ, WinRT, CoreBluetooth, Proxy, object])
 @pytest.mark.parametrize("mtu", [104, 247])
-async def test_claim_then_login(link, store, mtu):
-    link.mtu = mtu
+async def test_claim_then_login(link, store, backend, mtu):
+    link.backend, link.mtu = backend, mtu
 
     await submit_claim(link, store)
 
@@ -158,18 +161,14 @@ async def test_claim_then_login(link, store, mtu):
     await login(link, store)
 
 
-async def test_claim_needs_a_direct_adapter(link, store):
-    link.backend = Proxy
-    with pytest.raises(Sec2Error, match="direct local BLE"):
-        await submit_claim(link, store)
-    assert not link.sent(START)
-
-
-async def test_recovery(link, store):
+@pytest.mark.parametrize("backend", [BlueZ, Proxy])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_recovery(link, store, backend, explicit):
+    link.backend = backend
     link.peer.k_dev = KEY
-    store.stage_claim(candidate(link, 1, KEY))
+    record = store.stage_claim(candidate(link, 1, KEY))
 
-    await login(link, store)
+    await login(link, store, pending_claim=record if explicit else None)
 
     assert store.confirmed(owner_slot(link.peer.uid)) == KEY and not store.pending_claims(link.peer.uid)
 
@@ -230,8 +229,9 @@ async def test_try_next_on_a_refused_connection_skips_only_the_paused_key(link, 
     assert store.pending_claims(link.peer.uid) == records[::-1]
 
 
-async def test_refused_start_keeps_every_key(link, store):
-    link.mtu = 103
+@pytest.mark.parametrize("backend", [BlueZ, Proxy])
+async def test_refused_start_keeps_every_key(link, store, backend):
+    link.backend, link.mtu = backend, 103
     store.stage_claim(candidate(link, 1, KEY))
     before = store.path.read_bytes()
 

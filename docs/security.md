@@ -10,9 +10,9 @@ Two security schemes exist:
 
 ## Claiming a display over BLE
 
-New claims require profile 02, suite 01 and a direct local Bluetooth adapter
-(BlueZ on Linux or WinRT on Windows), not a Bluetooth proxy. Login with a saved owner key works over any Bluetooth
-connection the display accepts. The display checks the connection itself: login
+New claims require profile 02, suite 01 and a BLE connection. Any Bleak adapter
+can be used for claiming, recovery and login, including a Bluetooth proxy that
+forwards complete GATT writes and notifications. The display checks link capacity. Login
 needs an ATT MTU of at least 89 and a claim 104. It refuses a smaller one with an
 error that asks you to reconnect or update the firmware. That refusal says nothing
 about a key and never changes the saved ones. No reset or reclaim is needed to
@@ -102,7 +102,7 @@ owner and newest pending credentials. Only a matching FINISH refusal advances
 the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
 to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
 after an ordinary AUTH_FAILED reply that could not be matched to FINISH. This
-needs a direct local adapter and skips only the paused credential without deleting
+requires BLE and skips only the paused credential without deleting
 it. UID is the full 16 hex digits.
 In Python, after exhaustion explicitly request
 `store.recovery_step(uid, restart=True)` before reconnecting. To try one

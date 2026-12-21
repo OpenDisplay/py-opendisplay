@@ -434,12 +434,8 @@ class BLEConnection:
 
     @property
     def direct_ble(self) -> bool:
-        """Allow only known local adapter backends for claims."""
-        backend = type(getattr(self._client, "_backend", None))
-        return (backend.__module__, backend.__name__) in {
-            ("bleak.backends.bluezdbus.client", "BleakClientBlueZDBus"),
-            ("bleak.backends.winrt.client", "BleakClientWinRT"),
-        }
+        """The display receives GATT writes over BLE even when a proxy hosts the adapter."""
+        return self.is_connected and self._notification_characteristic is not None
 
     @staticmethod
     def _describe_dropped_frame(frame: bytes) -> str:

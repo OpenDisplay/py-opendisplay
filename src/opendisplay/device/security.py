@@ -312,7 +312,7 @@ class SecurityView:
         """Explicitly verify even a transaction outside the ordinary three-key budget."""
         store = self._store
         if not isinstance(store, ClaimStore) or getattr(self._transport(), "direct_ble", False) is not True:
-            raise Sec2Error("Pending claim recovery needs the original store and direct BLE")
+            raise Sec2Error("Pending claim recovery needs the original store and BLE")
         channel = self._channel()
         identity = channel.link_identity
         status = await self.refresh_status()
@@ -450,7 +450,7 @@ class SecurityView:
         self._expected_uid = uid
         self._status = None
         if getattr(self._transport(), "direct_ble", False) is not True:
-            raise Sec2Error("Claiming requires direct local BLE")
+            raise Sec2Error("Claiming requires a BLE connection")
         if not recovery and not self._known(uid):
             return
         status = await self.refresh_status()
@@ -499,7 +499,7 @@ class SecurityView:
                 or channel.session is not None
                 or getattr(transport, "direct_ble", False) is not True
             ):
-                raise Sec2Error("Claiming requires an unencrypted direct local BLE connection")
+                raise Sec2Error("Claiming requires an unencrypted BLE connection")
 
         check()
         self._claim_opening = True

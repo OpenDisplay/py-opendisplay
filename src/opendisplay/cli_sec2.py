@@ -52,7 +52,7 @@ def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register ``claim``, ``unclaim`` and ``rotate-key``."""
-    claim = subparsers.add_parser("claim", help="Claim a compatible display over direct BLE and keep its new key")
+    claim = subparsers.add_parser("claim", help="Claim a compatible display over BLE and keep its new key")
     _add_device_options(claim)
     recovery = claim.add_mutually_exclusive_group()
     recovery.add_argument("--recover", metavar="UID", help="Resume recovery or restart an exhausted pass for this UID")
