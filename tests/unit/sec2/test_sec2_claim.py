@@ -8,7 +8,7 @@ from refdevice import ClaimPeer
 
 import opendisplay
 from opendisplay.sec2 import claim, kdf, primitives, wire
-from opendisplay.sec2.errors import Sec2Error
+from opendisplay.sec2.errors import Sec2BadPointError, Sec2Error
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
 from opendisplay.sec2.session import authenticate
 
@@ -611,3 +611,23 @@ async def test_claim_rejects_mismatched_cached_status(peer, store):
         with pytest.raises(Sec2Error, match="Selected display changed"):
             await dev.security.claim(selected_at=peer.now, expected_uid=bytes(8))
     assert "start" not in peer.events
+
+
+async def test_python_scalar_fallback_stops_before_start(peer, store, monkeypatch):
+    from opendisplay.sec2 import _p256
+
+    monkeypatch.setattr(_p256, "Integer", int)
+    async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
+        flow = await dev.security.claim(selected_at=peer.now)
+        with pytest.raises(Sec2Error, match="native"):
+            await flow.start()
+    assert not peer.written
+    assert not store.path.exists()
+
+
+def test_password_reduction_uses_the_full_40_bytes():
+    order = primitives.P256_N
+    wide = ((1 << 64) * order + 1).to_bytes(40, "big")
+    assert primitives.claim_password(wide) == (1).to_bytes(32, "big")
+    with pytest.raises(Sec2BadPointError):
+        primitives.claim_password(order.to_bytes(40, "big"))

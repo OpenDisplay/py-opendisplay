@@ -16,8 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
-from cryptography.exceptions import InvalidTag
-
+from ..crypto import InvalidTag
 from ..protocol.commands import ENCRYPTED_CHUNK_SIZE
 from . import kdf, wire
 from .errors import (

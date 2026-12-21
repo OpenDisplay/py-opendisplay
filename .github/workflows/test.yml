@@ -25,12 +25,15 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Verify the claim clock and selection time
+      - name: Verify the claim clock, native arithmetic and protocol vectors
         run: >-
           uv run --locked --no-default-groups --group test --extra cli
           --python ${{ matrix.python-version }} python -m pytest -q --tb=short
           tests/unit/sec2/test_claim_platform.py
+          tests/unit/sec2/test_sec2_claim.py::test_vector
           tests/unit/sec2/test_sec2_claim.py::test_claim_requires_store_and_valid_selection_time
+          tests/unit/sec2/test_sec2_claim.py::test_password_reduction_uses_the_full_40_bytes
+          tests/unit/sec2/test_sec2_primitives.py
 
   test:
     name: Test Suite (Python ${{ matrix.python-version }})

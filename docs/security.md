@@ -33,7 +33,10 @@ Owner keys are plaintext. Protect the file and backups. The code is never stored
 On exit the CLI removes any unpublished key snapshot. If the local filesystem
 hangs during removal, exit can still block until the filesystem responds.
 
-New claims require the OpenSSL 3 API through CFFI. Linux needs libcrypto.so.3.
+BLE cryptography uses PyCryptodome 4.x (4.8.0 or later). New claims require
+its native Nat backend for password reduction. If PyCryptodome selects a Python
+integer fallback, the client stops before sending START. This check relies on the
+backend module name and does not establish constant-time execution.
 
 The 180-second claim deadline includes sleep. Linux uses `CLOCK_BOOTTIME`,
 Windows uses `QueryPerformanceCounter` through Python's `time.monotonic()`,

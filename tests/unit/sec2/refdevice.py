@@ -245,15 +245,14 @@ class ClaimPeer(RefDevice):
 
     def _share(self):
         from opendisplay.sec2 import primitives
-        from opendisplay.sec2._p256 import Curve, N
+        from opendisplay.sec2._p256 import N, spake
 
         self.private = primitives.claim_scalar()
-        with Curve() as curve:
-            self.share = curve.spake(self.private, self.password, N, None)
+        self.share = spake(self.private, self.password, N, None)
         return self.share
 
     async def write_command(self, data, response=True, drain_stale=True):
-        from opendisplay.sec2._p256 import Curve, M
+        from opendisplay.sec2._p256 import M, spake
 
         if data[:2] != b"\0Z":
             installing = self.provisional is not None and data[:3] == b"\0V\2"
@@ -283,8 +282,7 @@ class ClaimPeer(RefDevice):
         self.attempts += 1
         i = self.attempts
         assert sub == 0x10 + i and len(body) == 97 and i <= 3
-        with Curve() as curve:
-            joint = curve.spake(self.private, self.password, M, body[:65])
+        joint = spake(self.private, self.password, M, body[:65])
         proof = self.challenge.proof(bytes([i]), body[:65], self.share, joint, self.password)
         if proof.host != body[65:]:
             retry = self._share() if i < 3 else b""

@@ -15,8 +15,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Final
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from Crypto.Hash import SHA256
+from Crypto.Protocol.KDF import HKDF
 
 from .primitives import cmac
 
@@ -180,7 +180,10 @@ def fields(*values: bytes) -> bytes:
 
 def hkdf(data: bytes, info: bytes, size: int = 32) -> bytes:
     """HKDF-SHA256 with absent salt."""
-    return HKDF(algorithm=hashes.SHA256(), length=size, salt=None, info=info).derive(data)
+    derived = HKDF(data, size, b"", SHA256, context=info)
+    if not isinstance(derived, bytes):
+        raise TypeError("Expected a single HKDF output")
+    return derived
 
 
 @dataclass(frozen=True, repr=False)

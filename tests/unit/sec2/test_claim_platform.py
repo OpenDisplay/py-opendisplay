@@ -1,13 +1,16 @@
-"""Sleep-inclusive claim deadline tests."""
+"""Native claim preflight and sleep-inclusive deadline tests."""
 
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from Crypto.Math import _IntegerNat
+from Crypto.Math.Numbers import Integer
+from Crypto.PublicKey._nist_ecc import EcLib
 
 from opendisplay.exceptions import OpenDisplayTimeoutError
-from opendisplay.sec2 import claim
+from opendisplay.sec2 import claim, primitives
 from opendisplay.sec2.errors import Sec2Error
 
 
@@ -51,3 +54,19 @@ def test_missing_clock_fails_closed(monkeypatch):
     monkeypatch.setattr(claim, "time", SimpleNamespace())
     with pytest.raises(Sec2Error, match="sleep-inclusive"):
         claim.claim_time()
+
+
+def test_native_claim_arithmetic(monkeypatch):
+    """Observe actual C calls in PyCryptodome 4 while exercising public test inputs."""
+    assert Integer is _IntegerNat.IntegerNat
+    library = Mock(wraps=_IntegerNat._lib)
+    scalar = Mock(wraps=EcLib.scalar)
+    monkeypatch.setattr(_IntegerNat, "_lib", library)
+    monkeypatch.setattr(EcLib, "scalar", scalar)
+    wide = ((1 << 64) * primitives.P256_N + 1).to_bytes(40, "big")
+    password = primitives.claim_password(wide)
+    assert password == (1).to_bytes(32, "big")
+    assert library.nat_divmod.called
+    primitives.claim_share((2).to_bytes(32, "big"), password)
+    assert scalar.call_count >= 2
+    primitives.check_claim_crypto()
