@@ -584,13 +584,13 @@ async def test_recovery_rejects_unbound_index(peer, store, monkeypatch):
     assert not connection.security.sec2_session_open and not peer.is_connected
 
 
-async def test_claim_requires_store_and_sleep_inclusive_clock(peer, store, monkeypatch):
+async def test_claim_requires_store_and_valid_selection_time(peer, store):
     async with opendisplay.connect(transport=peer, claim_selected_at=peer.now) as dev:
         with pytest.raises(ValueError, match="durable"):
             await dev.security.claim(selected_at=peer.now)
-    monkeypatch.delattr(claim.time, "CLOCK_BOOTTIME", raising=False)
+    peer.now = -1.0
     async with opendisplay.connect(transport=peer, key_store=store, claim_selected_at=peer.now) as dev:
-        with pytest.raises(Sec2Error, match="sleep-inclusive"):
+        with pytest.raises(Sec2Error, match="selection time"):
             await dev.security.claim(selected_at=peer.now)
     assert not peer.written
 

@@ -131,8 +131,8 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
 
 
 async def _claim(kwargs: dict[str, Any], recover: str | None = None, try_next: str | None = None) -> None:
-    selected = claim_time()
     try:
+        selected = claim_time()
         uid = recover if recover is not None else try_next
         if uid is None:
             connection = connect(**kwargs, claim_selected_at=selected)

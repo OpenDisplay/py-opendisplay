@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import re
 import secrets
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -27,8 +28,18 @@ if TYPE_CHECKING:
 
 
 def claim_time() -> float:
-    """Elapsed seconds including time asleep on the supported Linux host."""
-    return time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic()
+    """Monotonic seconds including suspend, independent of wall-clock changes."""
+    try:
+        if sys.platform == "win32":
+            # Windows QueryPerformanceCounter includes standby and hibernation.
+            return time.monotonic()
+        if sys.platform == "darwin":
+            # Darwin's raw monotonic clock uses mach_continuous_time.
+            # Python's monotonic() uses mach_absolute_time, which pauses in sleep.
+            return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError, ValueError) as exc:
+        raise Sec2Error("Claiming requires a sleep-inclusive selection clock") from exc
 
 
 def _remaining(deadline: float) -> float:
@@ -104,8 +115,8 @@ class ClaimFlow:
         self._transport, self._store, self.uid = transport, store, uid
         self._require_link, self._on_session = require_link, on_session
         self._transaction = transaction
-        if not hasattr(time, "CLOCK_BOOTTIME") or not 0 <= selected_at <= claim_time():
-            raise Sec2Error("Claiming requires a sleep-inclusive selection clock")
+        if not 0 <= selected_at <= claim_time():
+            raise Sec2Error("Invalid claim selection time")
         self._deadline = selected_at + 180
         self.phase = Phase.SELECTED
         self.attempts = 0
