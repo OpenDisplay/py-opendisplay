@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 import opendisplay
 from opendisplay import Device, Generation, OpenDisplayDevice, redraw
+from opendisplay.device import channel
 from opendisplay.exceptions import (
     BLEConnectionError,
     ConfigParseError,
@@ -411,6 +413,26 @@ async def test_a_reboot_whose_write_is_cut_off_by_the_reset_succeeds(fake_transp
 
     assert fake.written  # the command went out
     assert redraw.remaining(ADDRESS) > 0
+
+
+@pytest.mark.parametrize("command", ["reboot", "trigger_dfu_bootloader", "deep_sleep", "power_off"])
+async def test_a_last_write_that_is_never_confirmed_does_not_hang(fake_transport, monkeypatch, command: str) -> None:
+    """The device is gone before it confirms the write, and CoreBluetooth never completes it (seen on an E1002)."""
+    fake = _with_address(fake_transport([]))
+    device = OpenDisplayDevice(transport=fake, auto_interrogate=False)
+    await device.__aenter__()
+    monkeypatch.setattr(channel, "LAST_WRITE_TIMEOUT", 0.05)
+
+    async def never_confirmed(data: bytes, response: bool = True, drain_stale: bool = True) -> None:
+        fake.written.append(data)
+        await asyncio.Event().wait()
+
+    fake.write_command = never_confirmed
+
+    async with asyncio.timeout(2):
+        await getattr(device, command)()
+
+    assert fake.written  # the command went out
 
 
 def test_conflicting_addressing_is_rejected() -> None:  # Review Focus 5

@@ -845,7 +845,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         _LOGGER.debug("Sending reboot command to device %s", self.mac_address)
 
         try:
-            await self._channel.write(build_reboot_command())
+            await self._channel.write_last(build_reboot_command())
         except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
             _LOGGER.debug("Reboot write not confirmed (expected: the device resets first): %s", exc)
         redraw.mark_redrawing(*self._redraw_keys())  # the boot screen is drawn before Bluetooth starts
@@ -947,8 +947,8 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         """
         _LOGGER.debug("Triggering DFU bootloader on device %s", self.mac_address)
         try:
-            await self._channel.write(build_enter_dfu_command())
-        except OpenDisplayConnectionError as exc:
+            await self._channel.write_last(build_enter_dfu_command())
+        except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
             # The firmware resets before it can ACK this command — it has no time
             # to send a write response — so the confirmation never arrives. With a
             # write-with-response transport, especially over a Bluetooth proxy,
