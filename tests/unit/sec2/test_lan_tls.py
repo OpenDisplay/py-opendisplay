@@ -8,8 +8,6 @@ import ssl
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives.ciphers.algorithms import AES
-from cryptography.hazmat.primitives.cmac import CMAC
 from refdevice import FW_3_0_2, RefDevice
 
 import opendisplay
@@ -26,9 +24,8 @@ _OTHER_KEY = bytes(range(16))
 _MDNS_MAC = "aa:bb:cc:dd:ee:ff"
 _STORES = json.loads((_DATA / "data" / "store_vectors.json").read_text())["exchanges"]
 
-_cmac = CMAC(AES(_KEY))
-_cmac.update(b"opendisplay-tls-psk")
-_PSK_2X = _cmac.finalize()
+# Reference CMAC for this fixture from the original OpenSSL implementation.
+_PSK_2X = _H("7a302d4ee615797f40ffc7a0bc562c21")
 
 
 class _StopTransport(facade.TcpTransport):

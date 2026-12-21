@@ -11,8 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-from cryptography.exceptions import InvalidTag
 
+from opendisplay.crypto import InvalidTag
 from opendisplay.sec2 import primitives
 from opendisplay.sec2.errors import Sec2BadPointError
 from opendisplay.sec2.primitives import (

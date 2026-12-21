@@ -28,10 +28,14 @@ establish that the host can create a new claim.
 These are minimum test configurations. Adapter eligibility is independent of
 the OS, CPU architecture and Bleak backend class.
 
-At client revision `1fa57b4`, the Linux development suite passed 4,961 tests,
-including simulated adapter coverage. Earlier hardware testing at `815a145`
-confirmed login with a saved owner key. The table tracks the complete candidate
-validation described above.
+The local PyCryptodome 4.8.0 checks on Linux and Windows exercised native
+password reduction and P-256 scalar multiplication on Python 3.13 and 3.14.
+The [platform tests](../tests/unit/sec2/test_claim_platform.py) exercise the
+host clock and simulate suspend across the deadline. A real sleep and resume
+cycle remains to be tested. Both macOS wheel architectures contain the native
+functions, with execution on a Mac still pending. The built-in JSON claim
+store requires POSIX access checks, so Windows still needs a compatible store.
+Earlier hardware testing at `815a145` confirmed login with a saved owner key.
 
 ## Installation and automated checks
 
