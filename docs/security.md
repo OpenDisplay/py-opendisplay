@@ -27,9 +27,16 @@ appears, use only the newly drawn code. Type the six digits into the hidden prom
 and press Enter. An optional space between triples is allowed. Esc cancels.
 The first two mismatches allow an immediate correction on the same link and draw.
 
-The built-in file store requires Linux, a private account-owned file and a directory
-only its owner can write. The default path is `~/.config/opendisplay/keys.json`.
-Owner keys are plaintext. Protect the file and backups. The code is never stored.
+The built-in JSON store supports Windows, Linux and macOS. The default path
+is `~/.config/opendisplay/keys.json`. Owner keys are plaintext. Keep the
+directory and backups private. The client does not check existing ownership
+or permissions. The code is never stored.
+
+Before START the client verifies that it can save and read back the store.
+It syncs each temporary file before atomically replacing the configured path.
+If the file is a symbolic link, replacement takes the place of the link.
+On Linux and macOS it also locks the directory during updates and syncs it
+after replacement. On Windows use one writer at a time.
 On exit the CLI removes any unpublished key snapshot. If the local filesystem
 hangs during removal, exit can still block until the filesystem responds.
 
@@ -43,9 +50,7 @@ Windows uses `QueryPerformanceCounter` through Python's `time.monotonic()`,
 and macOS uses `clock_gettime(CLOCK_MONOTONIC_RAW)`. If the platform clock is
 unavailable, the client stops before START.
 
-The built-in JSON store still requires POSIX ownership and permission checks
-for new claims. Windows needs a compatible custom claim store. Python cannot
-guarantee erasure of immutable temporary values.
+Python cannot guarantee erasure of immutable temporary values.
 
 Ordinary UID-based owner login and atomic updates via `owner_update` work
 without recovery support. Custom claim stores must persist the recovery pass, cursor and revision through

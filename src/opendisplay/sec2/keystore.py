@@ -12,7 +12,7 @@ od-keystore.js:
 - :meth:`keys_to_try` returns at most three keys, the confirmed one first.
 
 Two stores ship: :class:`MemoryKeyStore`, and :class:`JsonFileKeyStore` for the CLI
-(``~/.config/opendisplay/keys.json``, mode 0600). Home Assistant implements the protocol on its
+(``~/.config/opendisplay/keys.json``, mode 0600 on POSIX). Home Assistant implements the protocol on its
 config entry.
 """
 
@@ -22,7 +22,6 @@ import contextlib
 import copy
 import json
 import os
-import stat
 import sys
 import tempfile
 import time
@@ -149,7 +148,7 @@ class ClaimStore(OwnerStore, Protocol):
     """Additional durable operations for hosts supporting new claims."""
 
     def check_claim_storage(self) -> None:
-        """Fail before Start if durable, account-private storage is unavailable."""
+        """Fail before START if durable storage is unavailable."""
 
     def pending_claims(self, uid: bytes) -> list[PendingClaim]:
         """All pending transactions for this UID, newest first."""
@@ -441,7 +440,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 class JsonFileKeyStore(_DocumentKeyStore):
-    """Keys in a JSON file, mode 0600, replaced atomically and fsynced on every change."""
+    """Keys in a JSON file, fsynced and replaced atomically on every change."""
 
     def __init__(self, path: Path | str = DEFAULT_PATH) -> None:
         self.path = Path(path).expanduser()
@@ -503,30 +502,15 @@ class JsonFileKeyStore(_DocumentKeyStore):
         except OSError as exc:
             raise Sec2StorageError("Could not lock or update the credential store") from exc
 
-    def _private(self) -> None:
-        if os.name != "posix":
-            raise Sec2StorageError("Claim storage requires account access controls")
-        directory = self.path.parent.lstat()
-        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
-            raise Sec2StorageError("Claim storage needs a directory writable only by its owner")
-        if self.path.is_symlink():
-            raise Sec2StorageError("Claim storage cannot be a symbolic link")
-        if self.path.exists():
-            info = self.path.stat()
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise Sec2StorageError("Claim storage needs a private file (mode 0600)")
-
     def check_claim_storage(self) -> None:
         """Exercise the full durable write path before Start."""
         with self._locked(wait=False):
-            self._private()
             document = self._document()
             if not isinstance(document.get("devices"), dict) or not isinstance(
                 document.get("pending_claims", {}), dict
             ):
                 raise Sec2StorageError("Invalid claim store")
             self._save(document)
-            self._private()
 
     def has_credentials(self) -> bool:
         """Before UID discovery an existing owner or candidate may match the selection."""
@@ -570,7 +554,6 @@ class JsonFileKeyStore(_DocumentKeyStore):
     def stage_claim(self, claim: PendingClaim) -> PendingClaim:
         """Append without evicting another possibly committed key and bind the live selection."""
         with self._locked(wait=False):
-            self._private()
             document = self._document()
             rows = document.setdefault("pending_claims", {}).setdefault(owner_slot(claim.uid), [])
             if any(row["transaction"] == claim.transaction.hex() for row in rows):
@@ -612,7 +595,6 @@ class JsonFileKeyStore(_DocumentKeyStore):
     def recovery_step(self, uid: bytes, *, restart: bool = False, paused_only: bool = False) -> RecoveryStep | None:
         """Resume at the saved cursor. Only explicit recovery can restart an exhausted pass."""
         with self._locked(wait=False):
-            self._private()
             slot = owner_slot(uid)
             document = self._document()
             passes = document.setdefault("recovery", {})
@@ -646,7 +628,6 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def _move_cursor(self, step: RecoveryStep, *, pause: bool) -> None:
         with self._locked(wait=False):
-            self._private()
             slot = owner_slot(step.uid)
             document = self._document()
             if self._step(document, step.uid) != step:
@@ -673,7 +654,6 @@ class JsonFileKeyStore(_DocumentKeyStore):
 
     def _confirm(self, step: RecoveryStep, *, recovery: bool) -> str:
         with self._locked(wait=False):
-            self._private()
             slot = owner_slot(step.uid)
             document = self._document()
             check = promotion_check.get()
@@ -705,7 +685,6 @@ class JsonFileKeyStore(_DocumentKeyStore):
         if not accept_loss_of_access:
             raise Sec2StorageError("Discarding this key may permanently lose access to the display")
         with self._locked(wait=False):
-            self._private()
             document = self._document()
             slot = owner_slot(claim.uid)
             rows = document.get("pending_claims", {}).get(slot, [])
