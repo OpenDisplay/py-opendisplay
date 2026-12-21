@@ -32,10 +32,17 @@ only its owner can write. The default path is `~/.config/opendisplay/keys.json`.
 Owner keys are plaintext. Protect the file and backups. The code is never stored.
 On exit the CLI removes any unpublished key snapshot. If the local filesystem
 hangs during removal, exit can still block until the filesystem responds.
-New claims need a clock that includes sleep and the OpenSSL 3 API through CFFI.
-Linux provides CLOCK_BOOTTIME and needs libcrypto.so.3. Python on Windows has no
-such clock, so a new claim stops there before it starts. Python cannot guarantee
-erasure of immutable temporary values.
+
+New claims require the OpenSSL 3 API through CFFI. Linux needs libcrypto.so.3.
+
+The 180-second claim deadline includes sleep. Linux uses `CLOCK_BOOTTIME`,
+Windows uses `QueryPerformanceCounter` through Python's `time.monotonic()`,
+and macOS uses `clock_gettime(CLOCK_MONOTONIC_RAW)`. If the platform clock is
+unavailable, the client stops before START.
+
+The built-in JSON store still requires POSIX ownership and permission checks
+for new claims. Windows needs a compatible custom claim store. Python cannot
+guarantee erasure of immutable temporary values.
 
 Ordinary UID-based owner login and atomic updates via `owner_update` work
 without recovery support. Custom claim stores must persist the recovery pass, cursor and revision through
