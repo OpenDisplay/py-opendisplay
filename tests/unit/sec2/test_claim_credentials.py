@@ -69,18 +69,18 @@ async def uncertain(store, peer):
 @pytest.mark.parametrize("case", [row["id"] for row in CASES["cases"]])
 async def test_store_cases(case, store, peer, monkeypatch):
     if case == "unavailable":
-        for mode in ("storage", "permissions"):
+        for mode in ("storage", "invalid-json"):
             async with opendisplay.connect(transport=peer, key_store=store) as dev:
                 flow = await dev.security.claim(selected_at=claim.claim_time())
                 with monkeypatch.context() as patch:
                     if mode == "storage":
                         patch.setattr(store, "_save", Mock(side_effect=Sec2StorageError("full")))
                     else:
-                        store.path.write_text('{"format":1,"devices":{}}')
-                        store.path.chmod(0o644)
+                        store.path.write_text("{invalid")
                     with pytest.raises(Sec2StorageError):
                         await flow.start()
         assert "start" not in peer.events
+        assert store.path.read_text() == "{invalid"
     elif case == "stage-failure":
         for operation in ("_save", "pending_claims"):
             async with opendisplay.connect(transport=peer, key_store=store) as dev:
@@ -253,6 +253,17 @@ async def test_store_cases(case, store, peer, monkeypatch):
         pytest.fail(f"Unimplemented P2 case {case}")
 
 
+async def test_existing_json_store_allows_claim_and_recovery(store, peer):
+    store.path.write_text('{"format":1,"devices":{}}')
+    if os.name == "posix":
+        store.path.parent.chmod(0o770)
+        store.path.chmod(0o644)
+    record = await uncertain(store, peer)
+    await protected(store, peer)
+    assert reopen(store).confirmed(owner_slot(peer.uid)) == record.key
+    assert not reopen(store).pending_claims(peer.uid)
+
+
 def test_full_index_in_fresh_process(store):
     for record in (A, B, C):
         store.stage_claim(record)
@@ -353,6 +364,7 @@ async def test_promotion_deadline_preserves_pending_after_worker_returns(store, 
     await protected(store, peer)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory locking")
 async def test_promotion_cannot_wait_on_another_process_lock(store, peer, monkeypatch):
     import fcntl
 
@@ -423,6 +435,7 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
     promote = store.promote_claim
 
     fsync = os.fsync
+    replace = os.replace
 
     def pause():
         entered.set()
@@ -430,15 +443,21 @@ async def test_blocked_promotion_worker_cannot_retire_pending_after_timeout(stor
 
     def sync(fd):
         fsync(fd)
-        if ("owner" if stat.S_ISREG(os.fstat(fd).st_mode) else "published") == stall:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
             pause()
+
+    def publish(*args):
+        replace(*args)
+        pause()
 
     def blocked(record):
         try:
             if stall == "entry":
                 pause()
-            else:
+            elif stall == "owner":
                 monkeypatch.setattr(os, "fsync", sync)
+            else:
+                monkeypatch.setattr(os, "replace", publish)
             promote(record)
         finally:
             finished.set()

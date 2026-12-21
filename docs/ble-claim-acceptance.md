@@ -33,8 +33,7 @@ password reduction and P-256 scalar multiplication on Python 3.13 and 3.14.
 The [platform tests](../tests/unit/sec2/test_claim_platform.py) exercise the
 host clock and simulate suspend across the deadline. A real sleep and resume
 cycle remains to be tested. Both macOS wheel architectures contain the native
-functions, with execution on a Mac still pending. The built-in JSON claim
-store requires POSIX access checks, so Windows still needs a compatible store.
+functions. The built-in JSON store supports claims on all three platforms.
 Earlier hardware testing at `815a145` confirmed login with a saved owner key.
 
 ## Installation and automated checks
@@ -53,9 +52,10 @@ Earlier hardware testing at `815a145` confirmed login with a saved owner key.
   success, cancellation or failure. Codes and keys stay out of logs.
 - [ ] Start the 180-second deadline at selection. Include time asleep and
   reject late input and callbacks after expiry, cancellation or reconnect.
-- [ ] Verify that the built-in store protects credentials with account-level
-  permissions, serializes concurrent updates and survives process restart.
-  Simulate interrupted writes and confirm recovery preserves unrelated keys.
+- [ ] Verify that the built-in JSON store can claim and recover across process
+  restarts on each OS without requiring Unix ownership or permission checks.
+  Test concurrent updates on POSIX. Simulate interrupted writes and confirm
+  recovery preserves unrelated keys.
 - [ ] Run the tests on each native runner with `uv sync --all-extras` and
   `uv run pytest`. Record skipped platform cases and their equivalent coverage.
   Run `uv run prek run --all-files` before release.

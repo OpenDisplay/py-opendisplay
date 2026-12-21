@@ -75,7 +75,8 @@ def test_the_json_store_survives_a_new_instance_and_is_private(tmp_path: Path) -
     JsonFileKeyStore(path).promote("OD4064C9", K2, uid=UID)
 
     assert JsonFileKeyStore(path).keys_to_try("OD4064C9") == [K2]
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert json.loads(path.read_text())["format"] == 1
 
 
@@ -89,15 +90,24 @@ def test_an_unreadable_json_store_is_not_overwritten(tmp_path: Path) -> None:
     assert path.read_text() == "{not json"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Creating symlinks on Windows can require privileges")
+def test_claim_preflight_replaces_a_symlink_without_changing_its_target(tmp_path: Path) -> None:
+    target = tmp_path / "original.json"
+    JsonFileKeyStore(target).promote("OD4064C9", K1, uid=UID)
+    original = target.read_bytes()
+    path = tmp_path / "keys.json"
+    path.symlink_to(target)
+    JsonFileKeyStore(path).check_claim_storage()
+    assert not path.is_symlink()
+    assert JsonFileKeyStore(path).confirmed("OD4064C9") == K1
+    assert target.read_bytes() == original
+
+
 def test_staging_fails_loudly_when_the_store_cannot_be_written(tmp_path: Path) -> None:
-    locked = tmp_path / "locked"
-    locked.mkdir()
-    locked.chmod(0o500)
-    try:
-        with pytest.raises(Sec2StorageError):
-            JsonFileKeyStore(locked / "keys.json").stage("OD4064C9", K1, "claim")
-    finally:
-        locked.chmod(0o700)
+    blocked = tmp_path / "not-a-directory"
+    blocked.touch()
+    with pytest.raises(Sec2StorageError):
+        JsonFileKeyStore(blocked / "keys.json").stage("OD4064C9", K1, "claim")
 
 
 def test_keys_are_not_in_the_repr() -> None:
