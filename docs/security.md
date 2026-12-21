@@ -23,8 +23,12 @@ update an existing owner.
 Configure the panel first. Select by address if names collide.
 Setup asks you to select the full UID before connecting to draw a code, including after a restart.
 The selection starts a single 180-second countdown before connection. When Ready
-appears, use only the newly drawn code. Type the six digits into the hidden prompt
-and press Enter. An optional space between triples is allowed. Esc cancels.
+appears, use only the newly drawn code. On Windows, Linux and macOS, both
+`claim` and `setup` show the time and attempts left at each prompt. Type all
+six digits, including leading zeroes, and press Enter. A space between triples
+is optional. Your terminal may show the code as you type. The CLI never logs it.
+Ctrl+C or end of input cancels the claim. If time runs out or the link drops,
+the command exits without waiting for Enter. Restart setup to select the display again.
 The first two mismatches allow an immediate correction on the same link and draw.
 
 The built-in JSON store supports Windows, Linux and macOS. The default path
@@ -104,7 +108,7 @@ async with connect(transport=adapter, key_store=store, claim_selected_at=selecte
         flow = await dev.security.claim(selected_at=selected)
         await flow.start()
         while True:
-            code = await hidden_input(flow.remaining)
+            code = await read_code(flow.remaining)
             try:
                 if await flow.submit(code):
                     break
