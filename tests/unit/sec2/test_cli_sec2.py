@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 from refdevice import ClaimPeer, RefDevice
@@ -52,35 +52,20 @@ def _run(tmp_path: Path, *argv: str) -> None:
 
 
 @pytest.fixture
-def terminal(monkeypatch):
-    """Exercise real private input and restore the terminal even on a failed exchange."""
-    termios = pytest.importorskip("termios")
-    master, slave = os.openpty()
-    saved = termios.tcgetattr(slave)
+def answers(monkeypatch):
+    lines = []
 
-    class Answers(list):
-        pass
+    def read():
+        if not lines:
+            raise EOFError
+        line = lines.pop(0)
+        if callable(line):
+            return line()
+        return line
 
-    answers = Answers()
-    answers.master = master
-    show = cli_claim._console.print
-
-    def prompt(text, *args, **kwargs):
-        show(text, *args, **kwargs)
-        if "Press 1" in text or "Ready." in text:
-            assert not termios.tcgetattr(slave)[3] & termios.ECHO
-            answer = answers.pop(0)
-            if callable(answer):
-                answer(master)
-            else:
-                os.write(master, answer)
-
-    monkeypatch.setattr(cli_claim._console, "print", prompt)
-    with os.fdopen(master, "rb"), os.fdopen(slave) as tty:
-        monkeypatch.setattr(sys, "stdin", tty)
-        yield answers
-        assert not answers
-        assert termios.tcgetattr(slave) == saved
+    monkeypatch.setattr("builtins.input", read)
+    yield lines
+    assert not lines
 
 
 @pytest.fixture
@@ -104,58 +89,33 @@ def _claim_peer(monkeypatch):
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-def test_hidden_claim_with_two_corrections(terminal, peer, tmp_path, capsys, argv):
-    terminal.extend([b"12\n", b"000000\n", b"000001\n", b"004 729\n"])
+def test_claim_with_two_corrections(answers, peer, tmp_path, capsys, caplog, argv):
+    answers.extend(["12", "000000", "000001", "004 729"])
     _run(tmp_path, *argv)
     assert peer.claimed and peer.attempts == 3
     assert peer.events.count("start") == peer.events.count("draw") == 1
     assert peer.handshake_starts >= 1
     assert JsonFileKeyStore(tmp_path / "keys.json").confirmed(owner_slot(peer.uid)) == peer.k_dev
-    out = capsys.readouterr().err
+    captured = capsys.readouterr()
+    out = captured.err
+    assert out.count("180s left   Attempts left:") == 4
+    for code in ("004 729", "004729", "000001"):
+        assert code not in out + captured.out + caplog.text
     assert out.count("Attempts left: 3") == 2
     assert "Attempts left: 2" in out and "Attempts left: 1" in out
     assert "004 729" not in out and "hold the display" not in out
 
 
-def test_enter_required_while_ble_loop_stays_live(terminal, peer, tmp_path, capsys):
-    before_enter = []
-
-    def type_code(master):
-        os.write(master, b"004729")
-
-        def enter():
-            before_enter.append(peer.attempts)
-            os.write(master, b"\n")
-
-        asyncio.get_running_loop().call_later(0.05, enter)
-
-    terminal.extend([type_code])
-    _run(tmp_path, "claim")
-    assert before_enter == [0] and peer.attempts == 1
-    assert peer.handshake_starts == 1
-    assert "Display claimed" in capsys.readouterr().err
-
-
-def test_backspace_corrects_hidden_input_before_submit(terminal, peer, tmp_path, capsys):
-    terminal.extend([b"004728\x7f9\n"])
-    _run(tmp_path, "claim")
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+def test_claim_reads_only_one_line(monkeypatch, peer, tmp_path, argv):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("004729\nnext answer\n"))
+    _run(tmp_path, *argv)
     assert peer.claimed and peer.attempts == 1
-    assert "00472" not in capsys.readouterr().err
+    assert input() == "next answer"
 
 
-def test_echo_failure_never_draws(monkeypatch, terminal, peer, tmp_path, capsys):
-    import termios
-    import tty
-
-    monkeypatch.setattr(tty, "setcbreak", Mock(side_effect=termios.error()))
-    with pytest.raises(SystemExit):
-        _run(tmp_path, "claim")
-    assert peer.events == []
-    assert "Cannot disable terminal echo" in capsys.readouterr().err
-
-
-def test_claim_again_verifies_existing_owner(terminal, peer, tmp_path, capsys):
-    terminal.extend([b"004729\n"])
+def test_claim_again_verifies_existing_owner(answers, peer, tmp_path, capsys):
+    answers.extend(["004729"])
     _run(tmp_path, "claim")
     capsys.readouterr()
     _run(tmp_path, "claim")
@@ -163,8 +123,8 @@ def test_claim_again_verifies_existing_owner(terminal, peer, tmp_path, capsys):
     assert "already claimed" in capsys.readouterr().err
 
 
-def test_three_mismatches(terminal, peer, tmp_path, capsys):
-    terminal.extend([b"000000\n", b"000001\n", b"000002\n"])
+def test_three_mismatches(answers, peer, tmp_path, capsys):
+    answers.extend(["000000", "000001", "000002"])
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     assert peer.attempts == 3 and not peer.claimed
@@ -172,20 +132,21 @@ def test_three_mismatches(terminal, peer, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-def test_selection_required_and_escape_cancels(terminal, peer, tmp_path, argv):
-    terminal.append(b"\x1b")
+@pytest.mark.parametrize("error", [EOFError, KeyboardInterrupt])
+def test_cancel_at_prompt(monkeypatch, peer, tmp_path, argv, error, capsys):
+    def cancel():
+        raise error
+
+    monkeypatch.setattr("builtins.input", cancel)
     with pytest.raises(SystemExit):
         _run(tmp_path, *argv)
-    assert peer.events == ["start", "draw"]
-    terminal.extend([b"004729\x1b"])
-    with pytest.raises(SystemExit):
-        _run(tmp_path, *argv)
-    assert peer.events[-1] == "draw" and peer.attempts == 0
+    assert "Claim cancelled" in capsys.readouterr().err
+    assert peer.events == ["start", "draw"] and peer.attempts == 0
 
 
-def test_restart_verifies_pending_owner_without_start(terminal, peer, tmp_path, capsys):
+def test_restart_verifies_pending_owner_without_start(answers, peer, tmp_path, capsys):
     peer.fail_auth = True
-    terminal.extend([b"004729\n"])
+    answers.extend(["004729"])
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     out = capsys.readouterr().err
@@ -274,18 +235,9 @@ def test_a_claimed_device_without_a_known_key_is_explained(
     assert "factory-reset" in " ".join(capsys.readouterr().err.split())
 
 
-def test_no_private_terminal_never_draws(monkeypatch, tmp_path):
-    device = ClaimPeer()
-    _patch(monkeypatch, device)
-    monkeypatch.setattr(sys, "stdin", None)
-    with pytest.raises(SystemExit):
-        _run(tmp_path, "claim")
-    assert device.events == []
-
-
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 @pytest.mark.parametrize("operation", ["mkstemp", "fsync", "replace"])
-def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, operation, monkeypatch):
+def test_exit_during_paused_promotion(answers, peer, tmp_path, capsys, argv, operation, monkeypatch):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     promote = JsonFileKeyStore.promote_claim
     module = tempfile if operation == "mkstemp" else os
@@ -293,9 +245,8 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, op
 
     def stalled(*args, **kwargs):
         if peer.handshake_starts and not entered.is_set():
-            peer.advance(10)
+            peer.advance(180)
             entered.set()
-            os.write(terminal.master, b"\x1b")
             assert release.wait(3)
         return original(*args, **kwargs)
 
@@ -307,17 +258,21 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, op
 
     monkeypatch.setattr(module, operation, stalled)
     monkeypatch.setattr(JsonFileKeyStore, "promote_claim", tracked)
-    terminal.append(b"004729\n")
+    answers.append("004729")
     try:
         with pytest.raises(SystemExit):
             _run(tmp_path, *argv)
         assert entered.is_set() and not finished.is_set()
-        assert list(tmp_path.iterdir()) == [tmp_path / "keys.json"]
+        # Windows keeps the temporary file locked until fsync returns.
+        # Check cleanup after release below, and recovery on both sides.
+        store = JsonFileKeyStore(tmp_path / "keys.json")
+        assert store.pending_claims(peer.uid)[0].key == peer.k_dev
+        if os.name != "nt" or operation != "fsync":
+            assert list(tmp_path.iterdir()) == [store.path]
         assert "Ownership unconfirmed" in capsys.readouterr().err
     finally:
         release.set()
     assert finished.wait(1)
-    store = JsonFileKeyStore(tmp_path / "keys.json")
     assert not store.confirmed(owner_slot(peer.uid))
     assert store.pending_claims(peer.uid)[0].key == peer.k_dev
     assert list(tmp_path.iterdir()) == [store.path]
@@ -327,20 +282,7 @@ def test_exit_during_paused_promotion(terminal, peer, tmp_path, capsys, argv, op
 def _exit_stalled(directory, operation, *argv):
     patch = pytest.MonkeyPatch()
     device = _claim_peer(patch)
-    keys = iter("004729\n")
-    entered = threading.Event()
-    ready = False
-
-    def read(flush):
-        nonlocal ready
-        if flush:
-            ready = True
-            return ""
-        if entered.is_set():
-            raise cli_claim.OpenDisplayError("Claim cancelled")
-        return next(keys, "") if ready else ""
-
-    patch.setattr(cli_claim, "_terminal", lambda: nullcontext(read))
+    patch.setattr("builtins.input", lambda: "004729")
     if operation == "discard":
         receive = device.read_response
 
@@ -382,8 +324,7 @@ def _exit_stalled(directory, operation, *argv):
         else:
             stall = device.handshake_starts and (operation != "fsync" or stat.S_ISREG(os.fstat(args[0]).st_mode))
         if stall:
-            device.advance(10)
-            entered.set()
+            device.advance(180)
             threading.Event().wait()
         return original(*args, **kwargs)
 
@@ -418,7 +359,7 @@ def test_process_exit_removes_stalled_snapshot(tmp_path, argv, operation):
     assert store.confirmed(owner_slot(uid)) is None
 
 
-def test_setup_requires_fresh_selection_after_resume(monkeypatch, terminal, peer, tmp_path):
+def test_setup_requires_fresh_selection_after_resume(monkeypatch, answers, peer, tmp_path):
     choices = iter(["yes", "no"])
     prompts = []
 
@@ -428,7 +369,6 @@ def test_setup_requires_fresh_selection_after_resume(monkeypatch, terminal, peer
 
     monkeypatch.setattr(cli_setup, "_input", select)
     args = ("setup", "--claim", "--state-file", str(tmp_path / "setup.json"))
-    terminal.append(b"\x1b")
     with pytest.raises(SystemExit):
         _run(tmp_path, *args)
     _run(tmp_path, *args)
@@ -437,32 +377,24 @@ def test_setup_requires_fresh_selection_after_resume(monkeypatch, terminal, peer
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-def test_overflow_cannot_submit_truncated_input(terminal, peer, tmp_path, argv, capsys):
-    terminal.extend([b"004 729xx\x7f\n", b"004729\n"])
+def test_overflow_cannot_submit_truncated_input(answers, peer, tmp_path, argv, capsys):
+    answers.extend(["004 729xx", "004729"])
     _run(tmp_path, *argv)
     assert peer.attempts == 1 and peer.claimed
     assert "Enter six digits" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-def test_escape_during_preparing(monkeypatch, terminal, peer, tmp_path, argv, capsys):
+def test_expiry_during_preparing(monkeypatch, answers, peer, tmp_path, argv, capsys):
     original = peer.read_response
 
     async def delay(timeout):
         if peer.written[-1][:3] == b"\0Z\x10":
-            peer.advance(1)
+            peer.advance(180)
             await asyncio.sleep(1)
         return await original(timeout)
 
     monkeypatch.setattr(peer, "read_response", delay)
-    show = cli_claim._console.print
-
-    def escape(text, *args, **kwargs):
-        show(text, *args, **kwargs)
-        if "Waiting for the display" in text:
-            os.write(terminal.master, b"\x1b")
-
-    monkeypatch.setattr(cli_claim._console, "print", escape)
     with pytest.raises(SystemExit):
         _run(tmp_path, *argv)
     assert "Preparing" in capsys.readouterr().err and not peer.is_connected
@@ -499,7 +431,7 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-def test_countdown_during_ready_and_confirming(monkeypatch, terminal, peer, tmp_path, argv, capsys):
+def test_countdown_during_ready_and_confirming(monkeypatch, answers, peer, tmp_path, argv, capsys):
     original = peer.read_response
 
     async def delay(timeout):
@@ -509,24 +441,91 @@ def test_countdown_during_ready_and_confirming(monkeypatch, terminal, peer, tmp_
         return await original(timeout)
 
     monkeypatch.setattr(peer, "read_response", delay)
-    terminal.append(b"004729\n")
+    answers.append("004729")
     _run(tmp_path, *argv)
     out = capsys.readouterr().err
     assert "179s left   Preparing" in out and "178s left   Confirming" in out
     assert peer.claimed
 
 
-async def test_overflow_survives_backspace():
-    from types import SimpleNamespace
+def _blocked_prompt(directory, event, *argv):
+    patch = pytest.MonkeyPatch()
+    peer = _claim_peer(patch)
+    # A failed claim must leave setup before it asks for any further input.
+    selections = iter(["yes"])
+    patch.setattr(cli_setup, "_input", lambda _: next(selections))
+    prompt = cli_claim._input
 
-    keys = iter("004 729xx\x7f\n")
-    flow = SimpleNamespace(remaining=60, attempts=0, check_active=lambda: None)
-    assert not await cli_claim._input(lambda flush: "" if flush else next(keys), flow)
+    async def waiting(flow):
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+
+        def interrupt():
+            if event == "expiry":
+                peer.advance(180)
+            elif event == "disconnect":
+                asyncio.create_task(peer.disconnect())
+            else:
+                task.cancel()  # asyncio.run delivers Ctrl+C to the main task this way.
+
+        def read():
+            print("daemon", threading.current_thread().daemon, file=sys.stderr, flush=True)
+            loop.call_soon_threadsafe(loop.call_later, 0.1, interrupt)
+            return real_input()
+
+        real_input = input
+        patch.setattr("builtins.input", read)
+        return await prompt(flow)
+
+    patch.setattr(cli_claim, "_input", waiting)
+    _run(Path(directory), *argv)
+
+
+@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [("expiry", b"deadline expired"), ("disconnect", b"connection changed"), ("interrupt", b"Claim cancelled")],
+)
+@pytest.mark.parametrize("terminal", [False, True] if hasattr(os, "openpty") else [False])
+def test_exit_without_enter(tmp_path, argv, event, message, terminal):
+    with ExitStack() as stack:
+        stdin, stdout = subprocess.PIPE, None
+        if terminal:
+            # Exercise CPython's interactive input path with both streams on a tty.
+            master, slave = os.openpty()
+            stack.callback(os.close, master)
+            stack.callback(os.close, slave)
+            stdin = stdout = slave
+        child = stack.enter_context(
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; from test_cli_sec2 import _blocked_prompt; _blocked_prompt(*sys.argv[1:])",
+                    str(tmp_path),
+                    event,
+                    *argv,
+                ],
+                cwd=Path(__file__).parent,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=subprocess.PIPE,
+            )
+        )
+        try:
+            child.wait(timeout=10)  # Keep stdin open until the command exits.
+        finally:
+            if child.poll() is None:
+                child.kill()
+        output = child.stderr.read()
+        assert child.returncode == 1 and b"daemon True" in output, output
+        assert message in output, output
+        assert b"Traceback" not in output and b"Confirming" not in output
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 @pytest.mark.parametrize("phase", ["preparing", "input", "finish"])
-def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, capsys, argv, phase):
+def test_cancellation_with_stalled_disconnect(answers, peer, tmp_path, monkeypatch, capsys, argv, phase):
     import time
 
     read = peer.read_response
@@ -538,9 +537,6 @@ def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, c
     handle = cli_sec2._handle_ble_error
 
     def report(exc):
-        import termios
-
-        assert termios.tcgetattr(sys.stdin.fileno())[3] & termios.ECHO
         reported.append(time.monotonic())
         asyncio.get_running_loop().call_later(0.02, release.set)
         handle(exc)
@@ -561,14 +557,13 @@ def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, c
         header = peer.written[-1][:3]
         if (phase == "preparing" and header == b"\0Z\x10") or (phase == "finish" and header == b"\0V\2"):
             deadline = time.monotonic() + 0.25
-            os.write(terminal.master, b"\x1b")
             await asyncio.sleep(2)
         return await read(timeout)
 
-    def cancel(master):
+    def cancel():
         nonlocal deadline
         deadline = time.monotonic() + 0.25
-        os.write(master, b"\x1b")
+        raise EOFError
 
     monkeypatch.setattr(peer, "read_response", delayed)
     monkeypatch.setattr(peer, "disconnect", hang)
@@ -576,9 +571,9 @@ def test_escape_with_stalled_disconnect(terminal, peer, tmp_path, monkeypatch, c
         claim, "claim_time", lambda: peer.now if deadline is None else peer.now + 180 + time.monotonic() - deadline
     )
     if phase == "finish":
-        terminal.append(b"004729\n")
+        answers.append("004729")
     elif phase == "input":
-        terminal.append(cancel)
+        answers.append(cancel)
     with pytest.raises(SystemExit):
         _run(tmp_path, *argv)
     assert stalls == [True] and reported[0] < deadline + 0.5 and not peer.is_connected
@@ -624,11 +619,12 @@ async def test_deadline_during_finish_cancellation():
             finally:
                 stopped.set()
 
-    def escape(flush):
-        raise cli_claim.OpenDisplayError("Claim cancelled")
+    def expired():
+        raise TimeoutError
 
+    flow.check_active = expired
     with pytest.raises(claim.OwnershipUnconfirmed):
-        await cli_claim._wait(finish(), escape, flow, "Confirming")
+        await cli_claim._wait(finish(), flow, "Confirming")
     await asyncio.wait_for(stopped.wait(), 1)
 
 

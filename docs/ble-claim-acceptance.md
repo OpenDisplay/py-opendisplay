@@ -47,9 +47,12 @@ Earlier hardware testing at `815a145` confirmed login with a saved owner key.
   Verify profile 02, suite 01 against the
   [OpenDisplay BLE claim specification](https://github.com/OpenDisplay/opendisplay-protocol/blob/main/docs/BLE_CLAIM.md).
   An unavailable backend fails before START with actionable guidance.
-- [ ] Exercise both CLI and API on each OS. The CLI hides input, preserves
-  leading zeroes, discards stale keystrokes and restores the terminal after
-  success, cancellation or failure. Codes and keys stay out of logs.
+- [ ] Exercise the API and both CLI claim paths on each OS. Each prompt shows
+  time and attempts left. Normal line input may echo and preserves leading
+  zeroes. Codes and keys stay out of logs. Ctrl+C and end of input cancel.
+- [ ] Leave the code prompt unanswered. Expiry or a dropped link must end
+  either command without Enter. Setup must stop on failure and leave the next
+  answer untouched after success.
 - [ ] Start the 180-second deadline at selection. Include time asleep and
   reject late input and callbacks after expiry, cancellation or reconnect.
 - [ ] Verify that the built-in JSON store can claim and recover across process
