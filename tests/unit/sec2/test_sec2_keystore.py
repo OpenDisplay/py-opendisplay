@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -103,3 +104,56 @@ def test_keys_are_not_in_the_repr() -> None:
     store.promote("OD4064C9", K1, uid=UID)
 
     assert K1.hex() not in repr(store)
+
+
+def _directories_cannot_be_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``os.open`` of a directory fail as it does on Windows, and files open as usual."""
+    real_open = os.open
+
+    def fake_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        if os.path.isdir(path):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", fake_open)
+
+
+def test_the_json_store_is_written_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "keys.json"
+    monkeypatch.setattr(sys, "platform", "win32")
+    _directories_cannot_be_opened(monkeypatch)
+
+    JsonFileKeyStore(path).stage("OD4064C9", K1, "claim")
+    JsonFileKeyStore(path).promote("OD4064C9", K1, uid=UID)
+
+    assert JsonFileKeyStore(path).keys_to_try("OD4064C9") == [K1]
+    assert not path.with_name("keys.json.tmp").exists()
+
+
+@pytest.mark.parametrize("failing", ["fsync", "replace"])
+def test_a_failed_file_write_still_fails_loudly_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    path = tmp_path / "keys.json"
+    monkeypatch.setattr(sys, "platform", "win32")
+    _directories_cannot_be_opened(monkeypatch)
+
+    def fail(*_args: object) -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(os, failing, fail)
+
+    with pytest.raises(Sec2StorageError, match="could not be written"):
+        JsonFileKeyStore(path).stage("OD4064C9", K1, "claim")
+    assert not path.exists()
+    assert not path.with_name("keys.json.tmp").exists()
+
+
+def test_a_directory_that_cannot_be_flushed_fails_loudly_off_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    _directories_cannot_be_opened(monkeypatch)
+
+    with pytest.raises(Sec2StorageError, match="could not be written"):
+        JsonFileKeyStore(tmp_path / "keys.json").stage("OD4064C9", K1, "claim")
