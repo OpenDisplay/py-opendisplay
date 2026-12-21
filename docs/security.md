@@ -10,6 +10,8 @@ Two security schemes exist:
 
 ## Claiming a display over BLE
 
+See the [cross-platform acceptance criteria](ble-claim-acceptance.md) for planned platform support.
+
 New claims require profile 02, suite 01 and a BLE connection. Any Bleak adapter
 can be used for claiming, recovery and login, including a Bluetooth proxy that
 forwards complete GATT writes and notifications. The display checks link capacity. Login
