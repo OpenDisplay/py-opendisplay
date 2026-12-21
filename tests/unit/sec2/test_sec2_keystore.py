@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -103,3 +105,63 @@ def test_keys_are_not_in_the_repr() -> None:
     store.promote("OD4064C9", K1, uid=UID)
 
     assert K1.hex() not in repr(store)
+
+
+def _simulate_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows skips the POSIX directory lock and cannot open directories."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(JsonFileKeyStore, "_locked", lambda self, **kwargs: nullcontext())
+    real_open = os.open
+
+    def fake_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        if os.path.isdir(path):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", fake_open)
+
+
+def test_the_json_store_is_written_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "keys.json"
+    _simulate_windows(monkeypatch)
+
+    JsonFileKeyStore(path).stage("OD4064C9", K1, "claim")
+    JsonFileKeyStore(path).promote("OD4064C9", K1, uid=UID)
+
+    assert JsonFileKeyStore(path).keys_to_try("OD4064C9") == [K1]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("failing", ["fsync", "replace"])
+def test_a_failed_file_write_still_fails_loudly_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    path = tmp_path / "keys.json"
+    _simulate_windows(monkeypatch)
+
+    def fail(*_args: object) -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(os, failing, fail)
+
+    with pytest.raises(Sec2StorageError, match="could not be written"):
+        JsonFileKeyStore(path).stage("OD4064C9", K1, "claim")
+    assert not path.exists()
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_directory_that_cannot_be_flushed_fails_loudly_off_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    real_fsync = os.fsync
+
+    def fail_directory_flush(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory_flush)
+
+    with pytest.raises(Sec2StorageError, match="could not be written"):
+        JsonFileKeyStore(tmp_path / "keys.json").stage("OD4064C9", K1, "claim")

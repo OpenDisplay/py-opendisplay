@@ -7,6 +7,7 @@ challenge-response scheme of firmware 2.x (``CMD_AUTHENTICATE`` 0x0050, AES-CCM 
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import time
@@ -64,6 +65,11 @@ _LOGGER = logging.getLogger(__name__)
 MAX_STRAY_AUTH_FRAMES = 4
 
 # Timeout for each handshake reply (seconds).
+# How long a command that makes the device reset, sleep or cut its power waits for its write to
+# be confirmed. The device may be gone before it confirms, and not every Bluetooth stack then
+# fails the write: CoreBluetooth leaves it pending for good.
+LAST_WRITE_TIMEOUT = 5.0
+
 TIMEOUT_AUTH = 5.0
 
 # Frames a session may discard while one answer is awaited.
@@ -364,6 +370,25 @@ class SecureChannel:
             self.configuration_generation += 1
         await self.transport.write_command(self._seal(frame), response=response)
         self._check_guard()
+
+    async def write_last(self, frame: bytes) -> None:
+        """Write a command after which the device resets, sleeps or cuts its power.
+
+        Such a device may drop the link before it confirms the write. Some Bluetooth stacks
+        report that as a failed write; others never complete it. So the write is given
+        ``LAST_WRITE_TIMEOUT`` seconds, and the caller decides what an unconfirmed write means.
+
+        Raises:
+            OpenDisplayTimeoutError: The write was not confirmed in time.
+            OpenDisplayConnectionError: The write failed.
+        """
+        try:
+            async with asyncio.timeout(LAST_WRITE_TIMEOUT):
+                await self.write(frame)
+        except TimeoutError as err:
+            raise OpenDisplayTimeoutError(
+                f"The write was not confirmed within {LAST_WRITE_TIMEOUT:g} s; the device may have dropped the link"
+            ) from err
 
     async def write_stream_frame(self, frame: bytes, *, response: bool) -> None:
         """Encrypt (no re-auth) and write a live PIPE_WRITE stream frame.

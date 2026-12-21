@@ -66,11 +66,11 @@ async def deep_sleep_short(channel: SecureChannel, duration_seconds: int | None,
         DeepSleepRefusedError: The device answered with a 0xFF53 refusal.
     """
     try:
-        await channel.write(build_deep_sleep_command(duration_seconds))
-    except OpenDisplayConnectionError as exc:
+        await channel.write_last(build_deep_sleep_command(duration_seconds))
+    except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
         # An ESP32 without a power latch tears down BLE synchronously as it enters deep sleep, so
         # the write-with-response confirmation can fail (e.g. a GATT/disconnect error over a
-        # Bluetooth proxy) even though the command was delivered.
+        # Bluetooth proxy) or never arrive, even though the command was delivered.
         _LOGGER.debug("Deep sleep write did not confirm (expected: the device sleeps first): %s", exc)
         return
     try:
@@ -90,8 +90,8 @@ async def power_off(channel: SecureChannel, *, ack_timeout: float) -> None:
         ProtocolError: The device has no power latch (0xFF52).
     """
     try:
-        await channel.write(build_power_off_command())
-    except OpenDisplayConnectionError as exc:
+        await channel.write_last(build_power_off_command())
+    except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
         _LOGGER.debug("Power off write did not confirm (expected: the device powers off first): %s", exc)
         return
     try:
@@ -113,7 +113,7 @@ async def deep_sleep_cycle(channel: SecureChannel, command: bytes, *, ack_timeou
             extended form's tail and slept the one-shot.
     """
     try:
-        await channel.write(command)
+        await channel.write_last(command)
         response = await channel.read(ack_timeout)
     except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as exc:
         raise DeepSleepCycleUnconfirmedError(

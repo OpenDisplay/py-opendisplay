@@ -23,6 +23,7 @@ import copy
 import json
 import os
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -423,6 +424,22 @@ class MemoryKeyStore(_DocumentKeyStore):
         self._data = copy.deepcopy(document)
 
 
+def _fsync_directory(path: Path) -> None:
+    """Flush ``path`` so that a rename just made in it survives a crash.
+
+    Skipped on Windows, which cannot open a directory with ``os.open`` (it fails with EACCES) and
+    has no directory fsync; the file itself has been fsynced before the replace. Elsewhere any
+    error propagates.
+    """
+    if sys.platform == "win32":
+        return
+    dir_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 class JsonFileKeyStore(_DocumentKeyStore):
     """Keys in a JSON file, mode 0600, replaced atomically and fsynced on every change."""
 
@@ -457,11 +474,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 file.flush()
                 os.fsync(file.fileno())
             snapshot.publish(self.path)
-            dir_fd = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _fsync_directory(self.path.parent)
         except OSError as err:
             raise Sec2StorageError(f"the key store {self.path} could not be written: {err}") from err
         finally:
