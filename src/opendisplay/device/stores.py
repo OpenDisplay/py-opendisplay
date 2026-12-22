@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from .. import redraw
 from ..exceptions import (
     AuthenticationError,
     ClaimModeError,
@@ -459,7 +460,10 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         return record
 
     async def display(self, ref: StoreRef, slot: int) -> None:
-        """Queue the observed image on this store. The acknowledgement does not confirm a draw."""
+        """Queue the observed image on this store. The acknowledgement does not confirm a draw.
+
+        The device answers nothing while the panel refreshes, so the next command waits for that.
+        """
         async with self._mutation():
             info = await self._require_info(ref, StoreFlag.DISPLAY)
             record = await self._slot_guard(info, ref, slot)
@@ -478,6 +482,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 build_store_display_command(ref, slot, record.digest, fingerprint),
                 lambda data: parse_store_display(data, ref, slot),
             )
+            redraw.mark_redrawing(*self._device._redraw_keys())  # pylint: disable=protected-access
 
     async def erase(self, ref: StoreRef, slot: int) -> None:
         """Logically delete the observed slot in the selected store."""

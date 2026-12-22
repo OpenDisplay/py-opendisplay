@@ -730,3 +730,83 @@ async def test_adopted_legacy_store_requires_owner_without_automatic_retry(fake_
             else:
                 await dev.flash_preload(0)
     assert fake.written == [_H(legacy["info_request"]), _H(legacy[request])]
+
+
+class _QueueLink(BLEConnection):
+    """The real notification queue and timeouts, with ``peer(frame)`` giving (delay, reply)."""
+
+    def __init__(self, peer) -> None:
+        super().__init__("AA:BB:CC:DD:EE:FF")
+        self._peer = peer
+
+    async def connect(self) -> None:
+        self._client = SimpleNamespace(mtu_size=247, is_connected=True)
+
+    async def disconnect(self) -> None:
+        self._client = None
+
+    async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
+        delay, reply = self._peer(data)
+        asyncio.get_running_loop().call_later(delay, self._notification_queue.put_nowait, reply)
+
+
+def _refreshing_peer(replies: dict[bytes, bytes], display: bytes):
+    """Acknowledge ``display`` at once, then hold every reply for a 0.2 s refresh."""
+    until = 0.0
+
+    def peer(frame: bytes) -> tuple[float, bytes]:
+        nonlocal until
+        held = max(0.0, until - time.monotonic())
+        if frame == display:
+            until = time.monotonic() + 0.2
+        return held, replies[frame]
+
+    return peer
+
+
+@pytest.mark.parametrize("ident", [None, _IDENT], ids=["unidentified", "identified"])
+async def test_legacy_command_waits_for_the_refresh_after_display(ident) -> None:
+    info, display, erase = _H("00 47"), _H("00 4B 00"), _H("00 49 00")
+    replies = {info: _H("00 47 01 02 00 10 00 00 00 20 00 00"), display: display, erase: erase}
+    async with _device(_QueueLink(_refreshing_peer(replies | {_IDENT_REQUEST: _IDENT}, display))) as dev:
+        dev.TIMEOUT_ACK = 0.05
+        if ident is not None:
+            await dev.read_ident()
+        await dev.flash_display(0)
+        await dev.flash_erase(0)
+
+
+async def test_store_that_answered_before_is_not_reported_unsupported(fake_transport) -> None:
+    fake = fake_transport([_H(VECTORS["legacy"]["raw_info"]), OpenDisplayTimeoutError])
+    async with _device(fake) as dev:
+        await dev.flash_info()
+        with pytest.raises(OpenDisplayTimeoutError):
+            await dev.flash_info()
+
+
+async def test_store_command_waits_for_the_refresh_after_display() -> None:
+    detail = _reply("slot_detail")
+    head = detail[:12] + _H("EE FC 01") + detail[15:]
+    exchanges = {_IDENT_REQUEST: _IDENT, _LIST: _INVENTORY, _PROBE: _H("FF 58 01 05")}
+    exchanges |= {_request("available_info"): _reply("available_info")}
+
+    until = 0.0
+
+    def peer(frame: bytes) -> tuple[float, bytes]:
+        nonlocal until
+        held = max(0.0, until - time.monotonic())
+        if frame in exchanges:
+            return held, exchanges[frame]
+        if frame[2] == 0x04:
+            return held, head
+        assert frame[2] == 0x09
+        until = time.monotonic() + 0.2
+        return held, _reply("display")
+
+    async with _device(_QueueLink(peer)) as dev:
+        dev.TIMEOUT_ACK = 0.05
+        await dev.stores.discover()
+        ref = (await dev.stores.info(7)).ref
+        await dev.stores.display(ref, 238)
+        assert (await dev.stores.info(7)).ref == ref
+        assert dev._conn.is_connected

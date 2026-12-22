@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -1342,7 +1343,9 @@ class Uploader:
             )
             read_timeout = self._timeouts.TIMEOUT_PIPE_TAIL_FLUSH if tail_flush else chunk_timeout
             try:
-                resp = await self._channel.read(read_timeout)
+                # The short tail wait is a probe. The START was answered, so no redraw holds replies.
+                with redraw.no_wait() if tail_flush else nullcontext():
+                    resp = await self._channel.read(read_timeout)
             except OpenDisplayTimeoutError:
                 if stored:
                     raise

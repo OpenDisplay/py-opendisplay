@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from epaper_dithering import DbsParams, DitherMode
@@ -80,6 +81,7 @@ class SlotStore:
     def __init__(self, channel: SecureChannel) -> None:
         self._channel = channel
         self.needs_disarm = False
+        self._answered = False
 
     async def info(self, ident: DeviceIdent | None, timeout: float) -> FlashInfo:
         """Probe the store with an admitted INFO exchange."""
@@ -88,16 +90,23 @@ class SlotStore:
                 f"Image slot store is not supported by protocol 2.{ident.proto_minor} (requires 2.4)"
             )
         await self._channel.write(build_flash_info_command())
+        # Firmware before unknown-opcode replies can stay silent. A display known to have the command
+        # is silent only while it is busy, so a noted redraw is waited out.
+        known = self._answered or ident is not None
         try:
-            with redraw.no_wait():  # firmware before unknown-opcode replies can stay silent
+            with nullcontext() if known else redraw.no_wait():
                 response = await self._channel.read(timeout)
         except OpenDisplayTimeoutError as err:
+            if self._answered:
+                raise
             message = "Image slot store is not supported (no FLASH_INFO reply)"
             if isinstance(err.__cause__, OpenDisplayTimeoutError):
                 # The channel wraps a timeout to report a refusal it discarded.
                 message += f": {err}"
             raise SlotStoreNotSupportedError(message) from err
-        return parse_flash_info(response)
+        info = parse_flash_info(response)
+        self._answered = True
+        return info
 
     async def list_slots(self, info: FlashInfo, timeout: float) -> list[FlashSlot]:
         """Read all slots in fixed-size pages, checking length and cursor."""
@@ -221,6 +230,8 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
 
         async def _learn_frame_layout_support(self) -> None: ...
 
+        def _redraw_keys(self) -> tuple[str, ...]: ...
+
     @serialized
     async def flash_info(self) -> FlashInfo:
         """Read image store geometry, including a normal response for an unmounted store.
@@ -269,8 +280,12 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
 
     @serialized
     async def flash_display(self, slot: int) -> None:
-        """Queue a valid slot for display and return once the device accepts it."""
+        """Queue a valid slot for display and return once the device accepts it.
+
+        The device answers nothing while the panel refreshes, so the next command waits for that.
+        """
         await self._slots.display(await self.flash_info(), slot, self.TIMEOUT_ACK)
+        redraw.mark_redrawing(*self._redraw_keys())
 
     @serialized
     async def flash_preload(self, slot: int | None) -> None:

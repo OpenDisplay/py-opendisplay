@@ -204,7 +204,8 @@ full page needs a BLE ATT MTU of at least 198 bytes in plaintext or 215 with SEC
 `store_image()` accepts the same encoding and dithering options as `upload_image()`
 and returns the processed image after the device confirms the slot commit. The
 panel keeps showing its previous image until a display command or device action
-changes it. `flash_display()` returns once the device queues the refresh.
+changes it. `flash_display()` returns once the device queues the refresh. The next
+command waits for the refresh to end, up to 60 s.
 `flash_erase()` without an index erases every slot on the legacy source.
 On adopted media, erase and PRELOAD arm requests need an authenticated session
 if the display is claimed. Firmware before protocol 4.1 also refuses them on an

@@ -20,6 +20,7 @@ from test_pipe_write import (
     start_ack,
 )
 
+from opendisplay import redraw
 from opendisplay.crypto import decrypt_response, derive_session_id, derive_session_key
 from opendisplay.device.channel import LegacySession
 from opendisplay.exceptions import BLETimeoutError, ProtocolError
@@ -672,3 +673,18 @@ async def test_encrypted_full_pipe_end_to_end_through_execute_upload() -> None:
     assert any(p[:2] == b"\x00\x81" and p[3:] == b"ABCD" for p in plaintexts)
     assert all(p[:2] != b"\x00\x82" for p in plaintexts)  # auto-complete: no explicit END
     assert all(p[:2] != b"\x00\x70" for p in plaintexts)  # never fell back to legacy
+
+
+async def test_tail_probe_is_not_stretched_by_a_noted_redraw(monkeypatch) -> None:
+    dev, conn = make_device([data_ack({0, 1}), BLETimeoutError, data_ack({0, 1, 2})], max_queue_size=4)
+    redraw.mark_redrawing("display")
+    waits = []
+    read = conn.read_response
+
+    async def record(timeout: float = 5.0) -> bytes:
+        waits.append(redraw.remaining("display") > 0)
+        return await read(timeout)
+
+    monkeypatch.setattr(conn, "read_response", record)
+    await dev._uploader.send_pipe_chunks([b"a", b"b", b"c"], _params(window=4, ack_every=2), chunk_timeout=5.0)
+    assert waits == [True, False, False]  # only the short tail reads ignore the note
