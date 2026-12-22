@@ -6,14 +6,14 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_cli_sec2 import _blocked_prompt, _claim_peer, _run
+from claim_cli import blocked_prompt, claim_peer, run_cli
 
 CLAIMS = pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 
 
 def _claim(directory, *argv):
-    _claim_peer(pytest.MonkeyPatch())
-    _run(Path(directory), *argv)
+    claim_peer(pytest.MonkeyPatch())
+    run_cli(Path(directory), *argv)
     print(input())
 
 
@@ -49,7 +49,7 @@ def _blocked_console(directory, *argv):
     # Only stderr leaves the console: stdin has to stay the one Windows opened for this process.
     sys.stderr = open(Path(directory) / "stderr.txt", "w", encoding="utf-8", buffering=1)
     assert sys.stdin.isatty()
-    _blocked_prompt(directory, *argv)
+    blocked_prompt(directory, *argv)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="POSIX terminals: test_cli_sec2.py::test_exit_without_enter")
