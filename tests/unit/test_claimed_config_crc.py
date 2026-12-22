@@ -126,13 +126,55 @@ async def test_actions_can_be_set_on_a_claimed_display(fake_transport) -> None:
     assert fake.written == [_ACTION_INFO, _READ, _SEC_STATUS, b"\x00\x41" + updated, _ACTION_INFO]
 
 
-@pytest.mark.parametrize("answer", [_status(bytes(8)), b"\x00\x54", OpenDisplayTimeoutError("silent")])
+@pytest.mark.parametrize("answer", [_status(bytes(8)), OpenDisplayTimeoutError("silent")])
 async def test_nothing_is_written_when_the_uid_does_not_explain_the_crc(fake_transport, answer) -> None:
     fake = fake_transport([_ACTION_INFO + bytes(8), _reply(_image(_CLAIMED[0])), answer])
     async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as device:
         with pytest.raises(ConfigParseError, match="does not match its CRC"):
             await device.write_action_table(parse_action_table(_TIMER))
     assert fake.written == [_ACTION_INFO, _READ, _SEC_STATUS]
+
+
+async def test_a_repeated_config_frame_ahead_of_the_uid_does_not_look_like_damage(fake_transport) -> None:
+    raw, info = _image(_CLAIMED[0]), _ACTION_INFO + bytes(8)
+    fake = fake_transport([info, _reply(raw), _reply(raw), _status(), b"\x00\x41", info])
+    async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as device:
+        await device.write_action_table(parse_action_table(_TIMER))
+    assert fake.written[2:4] == [_SEC_STATUS, _SEC_STATUS]
+
+
+_SYSTEM = b"\x00\x01" + bytes(range(22))
+_SECURITY_TAIL = _H("10 0e 00 ff") + bytes(43)
+_AS_READ = b"\x00\x27\x01" + _K_DEV + _SECURITY_TAIL
+_BEFORE_CLAIM = b"\x00\x27\x00" + bytes(16) + _SECURITY_TAIL
+
+
+def _old_crc(data: bytes) -> bytes:
+    return (zlib.crc32(data) & 0xFFFF).to_bytes(2, "little")
+
+
+@pytest.mark.parametrize("before_claim", [b"", _BEFORE_CLAIM], ids=["0x27 inserted", "0x27 filled in"])
+def test_a_claim_does_not_make_a_config_with_the_old_crc_look_damaged(before_claim: bytes) -> None:
+    head = b"\x00\x00\x01" + _SYSTEM
+    raw = head + _AS_READ + _old_crc(head + before_claim)
+    assert not config_crc_needs_uid(raw)
+    assert edit_action_table_config(raw, lambda _: None) == raw
+    with pytest.raises(ConfigParseError, match="does not match its CRC"):
+        edit_action_table_config(_flip(raw, 10), lambda _: None, uid=_UID)
+
+
+def test_a_config_read_before_the_claim_reached_storage_is_accepted() -> None:
+    head = b"\x00\x00\x01" + _SYSTEM
+    raw = head + _AS_READ + calculate_config_crc(head + _BEFORE_CLAIM).to_bytes(2, "little")
+    assert edit_action_table_config(raw, lambda _: None) == raw
+
+
+def test_damage_in_the_key_of_a_second_security_packet_is_found() -> None:
+    raw = b"\x00\x00\x01" + _AS_READ + _AS_READ
+    raw = _as_sent(raw + calculate_config_crc(raw).to_bytes(2, "little"))
+    assert edit_action_table_config(raw, lambda _: None, uid=_UID) == raw
+    with pytest.raises(ConfigParseError, match="does not match its CRC"):
+        edit_action_table_config(_flip(raw, 3 + len(_AS_READ) + 5), lambda _: None, uid=_UID)
 
 
 def _claimed_named(*, legacy: bool = False) -> tuple[bytes, bytes]:

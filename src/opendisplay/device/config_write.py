@@ -42,11 +42,15 @@ async def uid_for_config_crc(device: OpenDisplayDevice, raw: bytes) -> bytes | N
     """The display's uid if the CRC of its config cannot be checked without it, and the display tells."""
     if not config_crc_needs_uid(raw):
         return None
-    try:
-        return (await device.read_sec_status()).uid
-    except (OpenDisplayTimeoutError, InvalidResponseError) as err:  # firmware 2.x has no SEC_STATUS
-        _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
-        return None
+    for _ in range(2):  # a proxy may repeat a config frame ahead of the first answer
+        try:
+            return (await device.read_sec_status()).uid
+        except InvalidResponseError as err:
+            _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
+        except OpenDisplayTimeoutError as err:  # firmware 2.x has no SEC_STATUS
+            _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
+            break
+    return None
 
 
 async def write_action_config(

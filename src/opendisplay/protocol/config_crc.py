@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import zlib
-from collections.abc import Iterator
 from typing import Final
 
 from ..exceptions import ConfigParseError
@@ -18,50 +17,69 @@ _KEY: Final = slice(3, 19)
 _RESERVED_0: Final = 23
 
 
-def _security_packets(raw: bytes) -> list[int]:
-    """The offsets of the 0x27 packets with which a claimed display sends its key."""
-    offsets, offset = [], 3
+def _security_packets(raw: bytes) -> list[slice]:
+    """The 0x27 packets, if they are as a claimed display sends them: enabled, one key, no marker."""
+    found, offset = [], 3
     for packet_type, packet in iter_config_packets(raw[3:-2]):
         if packet_type == PACKET_TYPE_SECURITY_CONFIG:
-            # Firmware sends no marker, so a marker here is damage or another firmware's config.
-            if packet[_ENABLED] != 1 or packet[_RESERVED_0] or not any(packet[_KEY]):
-                return []
-            offsets.append(offset)
+            found.append(slice(offset, offset + len(packet)))
         offset += len(packet)
-    return offsets
+    keys = {raw[packet][_KEY] for packet in found}
+    if len(keys) != 1 or not any(next(iter(keys))) or any(raw[p][_ENABLED] != 1 or raw[p][_RESERVED_0] for p in found):
+        return []
+    return found
 
 
-def _stored_images(raw: bytes, uid: bytes | None) -> Iterator[bytes]:
-    """The forms in which a claimed display may store the config that it sent as ``raw``.
+def _with_security(raw: bytes, enabled: int, key: bytes, marker: int) -> bytes:
+    """``raw`` with these values in every 0x27 packet."""
+    image = bytearray(raw)
+    for packet in _security_packets(raw):
+        image[packet.start + _ENABLED] = enabled
+        image[packet.start + _KEY.start : packet.start + _KEY.stop] = key
+        image[packet.start + _RESERVED_0] = marker
+    return bytes(image)
+
+
+def _without_security(raw: bytes) -> bytes:
+    kept = bytearray(raw)
+    for packet in reversed(_security_packets(raw)):
+        del kept[packet]
+    return bytes(kept)
+
+
+def config_crc_matches(raw: bytes, uid: bytes | None = None) -> bool:
+    """Whether ``raw`` matches its CRC, as sent or as a claimed display with this ``uid`` stores it.
 
     A claimed display on firmware 3.x stores a derived key and a marker in 0x27, but sends the device
     key and no marker. It does not compute the CRC again (SECURITY_V3.md § 10.2), so the CRC fits only
     the stored form. A key kept from 2.x and never rotated is stored as it is and needs no ``uid``.
     """
-    offsets = _security_packets(raw)
-    if not offsets:
-        return
-    key = raw[offsets[0] :][_KEY]
-    keys = [key] if uid is None else [key, k_v1_at_rest(key, uid, legacy_unrotated=False)]
-    for stored_key in keys:
-        image = bytearray(raw)
-        for offset in offsets:
-            image[offset + _KEY.start : offset + _KEY.stop] = stored_key
-            image[offset + _RESERVED_0] = _AT_REST_SEC2
-        yield bytes(image)
-
-
-def config_crc_matches(raw: bytes, uid: bytes | None = None) -> bool:
-    """Whether ``raw`` matches its CRC, as sent or as a claimed display with this ``uid`` stores it."""
+    images = [raw]
+    if packets := _security_packets(raw):
+        key = raw[packets[0]][_KEY]
+        images.append(_with_security(raw, 1, key, _AT_REST_SEC2))
+        if uid is not None:
+            images.append(_with_security(raw, 1, k_v1_at_rest(key, uid, legacy_unrotated=False), _AT_REST_SEC2))
+        # From the claim until the display has stored 0x27 again, which it retries at every boot.
+        images.append(_with_security(raw, 0, bytes(16), 0))
     stored = int.from_bytes(raw[-2:], "little")
-    return calculate_config_crc(raw[:-2]) == stored or any(
-        calculate_config_crc(image[:-2]) == stored for image in _stored_images(raw, uid)
-    )
+    return any(calculate_config_crc(image[:-2]) == stored for image in images)
+
+
+def _old_crc_matches(raw: bytes) -> bool:
+    """Whether ``raw`` has the CRC of releases before 7.11, the low half of a CRC-32.
+
+    Firmware only warns about it, so displays still run such configs. A claim changes or inserts 0x27
+    but renews only a valid CRC, so this one still fits the config from before the claim. After a
+    rotation nothing is left to check it with.
+    """
+    images = (raw, _with_security(raw, 0, bytes(16), 0), _without_security(raw))
+    return int.from_bytes(raw[-2:], "little") in [zlib.crc32(image[:-2]) & 0xFFFF for image in images]
 
 
 def config_crc_needs_uid(raw: bytes) -> bool:
     """Whether only the display's uid can tell if ``raw`` matches its CRC."""
-    return bool(_security_packets(raw)) and not config_crc_matches(raw)
+    return bool(_security_packets(raw)) and not config_crc_matches(raw) and not _old_crc_matches(raw)
 
 
 def require_config_crc(raw: bytes, uid: bytes | None = None) -> None:
@@ -70,10 +88,7 @@ def require_config_crc(raw: bytes, uid: bytes | None = None) -> None:
     The length field is not checked: the CRC excludes it, encoders may leave it zero, and firmware
     that inserts a security packet leaves it stale. ``uid`` is needed where ``config_crc_needs_uid()``.
     """
-    # Releases before 7.11 stored the low half of a CRC-32. Firmware only warns about it, so
-    # displays still run such configs.
-    old_crc = zlib.crc32(raw[:-2]) & 0xFFFF
-    if int.from_bytes(raw[-2:], "little") != old_crc and not config_crc_matches(raw, uid):
+    if not config_crc_matches(raw, uid) and not _old_crc_matches(raw):
         raise ConfigParseError(
             "The config read from the display does not match its CRC, so it was not changed. Try again. "
             "If this keeps happening, the stored config is damaged or has an outdated CRC: "
