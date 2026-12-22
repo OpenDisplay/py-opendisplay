@@ -5,11 +5,17 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from test_cli_sec2 import _run, answers, peer  # noqa: F401 (fixtures)
+from test_cli_sec2 import answers, peer  # noqa: F401 (fixtures)
 
 import opendisplay
-from opendisplay import cli_sec2, cli_setup
+from opendisplay import cli, cli_sec2, cli_setup
 from opendisplay.exceptions import OpenDisplayTimeoutError
+
+
+def _run(tmp_path, command, *options):
+    argv = [command, "--device", "OD4064C9", "--key-store", str(tmp_path / "keys.json"), *options]
+    args = cli._build_parser().parse_args(argv)
+    args.func(args)
 
 
 def _stall(monkeypatch, peer, on_connect):  # noqa: F811
