@@ -14,7 +14,7 @@ from opendisplay.exceptions import NoStoredConfigError, OpenDisplayConnectionErr
 from opendisplay.models.profile import Generation
 from opendisplay.sec2 import errors
 from opendisplay.sec2.claim import OwnershipUnconfirmed, claim_time
-from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore, PendingClaim, owner_slot
+from opendisplay.sec2.keystore import ClaimStore, JsonFileKeyStore, MemoryKeyStore, PendingClaim, owner_slot
 from opendisplay.sec2.wire import SecState
 
 NAME = "OD4064C9"
@@ -276,11 +276,15 @@ async def test_a_refused_import_is_kept_and_the_exhausted_pass_is_not_repeated(t
     store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
     store.add_candidate(NAME, b"w" * 16, "import")
 
-    for starts in (3, 4):  # the pass and the import, then the import alone
+    for _ in range(2):
         with pytest.raises(OwnershipUnconfirmed, match="Explicit recovery"):
             await _session_opens(device, store)
-        assert device.handshake_starts == starts
+        assert device.handshake_starts == 3
     assert store.keys_to_try(NAME) == [b"w" * 16] and store.confirmed(owner_slot(device.uid)) == b"o" * 16
+
+    store.add_candidate(NAME, device.k_dev, "import")
+    await _session_opens(device, store)
+    assert device.handshake_starts == 4
 
 
 async def test_a_key_of_another_display_with_the_same_name_is_not_tried(tmp_path) -> None:
@@ -291,3 +295,40 @@ async def test_a_key_of_another_display_with_the_same_name_is_not_tried(tmp_path
     with pytest.raises(OwnershipUnconfirmed):
         await _session_opens(device, store)
     assert device.handshake_starts == 2
+
+
+@pytest.mark.parametrize("named", [True, False])
+async def test_recovery_reaches_the_oldest_saved_key_across_connections(tmp_path, named) -> None:
+    device = ClaimPeer(k_dev=b"n" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
+    slot = owner_slot(device.uid)
+    index = NAME if named else slot
+    store.stage(index, device.k_dev, "rotation")
+    for i in range(4):
+        store.add_candidate(slot, bytes([10 + i]) * 16, "import")
+        if named:
+            store.add_candidate(NAME, bytes([20 + i]) * 16, "import")
+    # Duplicates under other labels, including the active and pending keys, do not spend attempts.
+    store.add_candidate(NAME, bytes([10]) * 16, "import")
+    store.add_candidate(NAME, b"o" * 16, "import")
+    store.add_candidate(NAME, bytes([1]) * 16, "import")
+
+    for starts in [3, 6, 9] if named else [3, 6]:
+        with pytest.raises(OwnershipUnconfirmed, match="Reconnect"):
+            await _session_opens(device, store)
+        assert device.handshake_starts == starts
+    await _session_opens(device, store)
+    assert device.handshake_starts == (11 if named else 7)
+    assert store.confirmed(slot) == device.k_dev
+    assert len(store.pending_claims(device.uid)) == 1
+
+
+async def test_custom_store_exhaustion_never_retries_its_confirmed_key(tmp_path) -> None:
+    device = ClaimPeer(k_dev=b"n" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
+    for _ in range(2):
+        adapter = Mock(spec=ClaimStore, wraps=JsonFileKeyStore(store.path))
+        with pytest.raises(OwnershipUnconfirmed, match="Explicit recovery"):
+            async with opendisplay.connect(transport=device, key_store=adapter):
+                pytest.fail("exhausted recovery")
+        assert device.handshake_starts == 2

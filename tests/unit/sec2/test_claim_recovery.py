@@ -335,3 +335,55 @@ def test_pause_only_authorizes_one_cursor_position(store):
     with pytest.raises(Sec2StorageError):
         reopened.recovery_step(UID, paused_only=True)
     assert len(reopened.pending_claims(UID)) == 3
+
+
+@pytest.mark.parametrize("change", ["restage", "rebind", "forget", "other_owner"])
+def test_saved_key_selection_rejects_stale_updates(store, change):
+    store.promote(SLOT, ACTIVE, uid=UID)
+    store.stage_claim(candidate(1))
+    store.add_candidate("OD", candidate(2).key, "import")
+    for _ in range(2):
+        store.advance_recovery(store.recovery_step(UID))
+    step = store.recovery_step(UID, name="OD")
+    other = JsonFileKeyStore(store.path)
+    if change == "restage":
+        other.stage("OD", step.key, "rotation")
+    elif change == "rebind":
+        other.promote("OD", step.key, uid=b"another!")
+    elif change == "forget":
+        other.forget("OD")
+    else:
+        other.promote(SLOT, candidate(3).key, uid=UID)
+    before = store.path.read_bytes()
+    for operation in (store.confirm_recovery, store.advance_recovery, store.pause_recovery):
+        with pytest.raises(Sec2StorageError):
+            operation(step)
+    assert store.path.read_bytes() == before
+
+
+def test_saved_key_confirmation_preserves_concurrent_imports(store):
+    store.stage_claim(candidate(1))
+    store.add_candidate(SLOT, candidate(2).key, "import")
+    store.advance_recovery(store.recovery_step(UID))
+    selected = store.recovery_step(UID)
+    JsonFileKeyStore(store.path).add_candidate(SLOT, candidate(3).key, "import")
+    assert store.confirm_recovery(selected) == SLOT
+    assert store.keys_to_try(SLOT) == [selected.key, candidate(3).key]
+    assert store.pending_claims(UID) == [candidate(1)]
+
+
+def test_discarding_one_duplicate_keeps_the_other_transaction_in_the_pass(store):
+    first = store.stage_claim(candidate(1))
+    second = store.stage_claim(replace(candidate(2), key=first.key))
+    assert store.recovery_step(UID).transaction == second.transaction
+    store.discard_claim(store.pending_claims(UID)[0], accept_loss_of_access=True)
+    assert store.recovery_step(UID).transaction == first.transaction
+    assert store.pending_claims(UID) == [first]
+
+
+def test_refusing_one_duplicate_does_not_retry_or_remove_the_other_transaction(store):
+    first = store.stage_claim(candidate(1))
+    second = store.stage_claim(replace(candidate(2), key=first.key))
+    store.advance_recovery(store.recovery_step(UID))
+    assert store.recovery_step(UID) is None
+    assert store.pending_claims(UID) == [second, first]

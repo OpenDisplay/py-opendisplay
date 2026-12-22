@@ -430,6 +430,36 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
     assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
 
 
+def test_cli_try_next_skips_only_the_paused_import(peer, tmp_path):
+    from opendisplay.sec2.keystore import PendingClaim
+
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    peer.k_dev = b"x" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, b"w" * 16))
+    store.add_candidate(NAME, b"y" * 16, "import")
+    original = peer.read_response
+
+    async def ambiguous(timeout):
+        data = await original(timeout)
+        return b"\xffV\0\7" if peer.handshake_starts == 2 and data == b"\xffV\2\7" else data
+
+    peer.read_response = ambiguous
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    peer.read_response = original
+    paused = store.recovery_step(peer.uid, paused_only=True)
+    assert paused.key == b"y" * 16
+    # Reconnecting under a different label and adding a higher-priority import
+    # must leave the original pause intact until --try-next.
+    peer.device_name = "AA:BB:CC:DD:EE:FF"
+    store.add_candidate(owner_slot(peer.uid), peer.k_dev, "import")
+    assert JsonFileKeyStore(store.path).recovery_step(peer.uid, name=peer.device_name) == paused
+    _run(tmp_path, "claim", "--try-next", peer.uid.hex())
+    assert peer.handshake_starts == 3
+    assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
+    assert store.keys_to_try(NAME) == [b"y" * 16]
+
+
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 def test_countdown_during_ready_and_confirming(monkeypatch, answers, peer, tmp_path, argv, capsys):
     original = peer.read_response
