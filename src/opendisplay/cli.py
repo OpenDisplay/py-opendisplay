@@ -555,26 +555,29 @@ async def _upload(
 
                 state = _load_partial_state(state_file) if state_file else None
 
-                await device.upload_image(
-                    image,
-                    refresh_mode=refresh_mode,
-                    dither_mode=dither_mode,
-                    compress=compress,
-                    serpentine=serpentine,
-                    exposure=exposure,
-                    saturation=saturation,
-                    shadows=shadows,
-                    highlights=highlights,
-                    tone=tone,
-                    gamut=gamut,
-                    fit=fit,
-                    rotate=rotate,
-                    progress_callback=on_progress,
-                    state=state,
-                )
-
-                if state_file and state is not None:
-                    _save_partial_state(state_file, state)
+                try:
+                    await device.upload_image(
+                        image,
+                        refresh_mode=refresh_mode,
+                        dither_mode=dither_mode,
+                        compress=compress,
+                        serpentine=serpentine,
+                        exposure=exposure,
+                        saturation=saturation,
+                        shadows=shadows,
+                        highlights=highlights,
+                        tone=tone,
+                        gamut=gamut,
+                        fit=fit,
+                        rotate=rotate,
+                        progress_callback=on_progress,
+                        state=state,
+                    )
+                finally:
+                    # Also after a failure: the upload may have cleared the state, and the file must not
+                    # keep claiming the old frame.
+                    if state_file and state is not None:
+                        _save_partial_state(state_file, state)
 
             spinner_progress.update(refresh_task, visible=False)
             spinner_progress.update(upload_task, visible=True, description="[green]Done.[/green]", total=1, completed=1)
