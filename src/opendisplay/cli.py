@@ -389,6 +389,17 @@ def _save_partial_state(path: str, state: PartialState) -> None:
     os.replace(tmp, p)
 
 
+def _save_partial_state_after(failure: BaseException, path: str, state: PartialState) -> None:
+    """Save the state after a failed upload; a failed save becomes a note on ``failure``."""
+    try:
+        _save_partial_state(path, state)
+    except OSError as err:
+        failure.add_note(
+            f"The state file {path} could not be saved ({err}) and may be out of date. "
+            "Delete it before the next upload."
+        )
+
+
 def _add_upload_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = subparsers.add_parser("upload", help="Upload an image to the device")
     _add_device_options(p)
@@ -573,11 +584,14 @@ async def _upload(
                         progress_callback=on_progress,
                         state=state,
                     )
-                finally:
-                    # Also after a failure: the upload may have cleared the state, and the file must not
-                    # keep claiming the old frame.
+                except BaseException as exc:
+                    # The upload may have cleared the state, and the file must not keep claiming the old
+                    # frame. A failed save must not hide why the upload failed.
                     if state_file and state is not None:
-                        _save_partial_state(state_file, state)
+                        _save_partial_state_after(exc, state_file, state)
+                    raise
+                if state_file and state is not None:
+                    _save_partial_state(state_file, state)
 
             spinner_progress.update(refresh_task, visible=False)
             spinner_progress.update(upload_task, visible=True, description="[green]Done.[/green]", total=1, completed=1)
