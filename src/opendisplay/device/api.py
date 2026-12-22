@@ -670,20 +670,27 @@ class Device:
             remaining = self._claim_selected_at + 180 - claim_time()
             if not 0 < remaining <= 180:
                 raise OpenDisplayTimeoutError("Invalid or expired claim selection")
-            async with asyncio.timeout(remaining):
-                try:
-                    await self.legacy.__aenter__()
-                except asyncio.CancelledError:
-                    # A cancellation during notification setup can leave a live client.
-                    transport = self.legacy._connection  # pylint: disable=protected-access
-                    if transport is not None:
-                        await disconnect_link(transport, 0)
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    try:
+                        await self.legacy.__aenter__()
+                    except asyncio.CancelledError:
+                        # A cancellation during notification setup can leave a live client.
+                        transport = self.legacy._connection  # pylint: disable=protected-access
+                        if transport is not None:
+                            await disconnect_link(transport, 0)
+                        raise
+                    try:
+                        await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
+                    except BaseException:
+                        await self.__aexit__(None, None, None)
+                        raise
+            except TimeoutError as err:
+                # Only this deadline: a caller's own timeout arrives as a cancellation and passes through.
+                if not deadline.expired():
                     raise
-                try:
-                    await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
-                except BaseException:
-                    await self.__aexit__(None, None, None)
-                    raise
+                raise OpenDisplayTimeoutError("Claim timed out") from err
             return self
         await self.legacy.__aenter__()
         try:
