@@ -315,22 +315,25 @@ class BLEConnection:
         self._notify_disconnect()
         # A platform can lose its status handle before we close the client.
         live = None
-        limit = DROPPED_CLIENT_CLOSE_TIMEOUT
         try:
             live = client.is_connected
-            if live:
-                limit = LIVE_CLIENT_CLOSE_TIMEOUT
             # Stop the BlueZ watcher first, in case the ACL disconnect fails.
             if char is not None and live:
                 async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
                     await client.stop_notify(char)
         except asyncio.CancelledError:
-            limit = DROPPED_CLIENT_CLOSE_TIMEOUT  # still close, but do not hold up a loop shutdown
+            live = None  # Still close, but use the short timeout during loop shutdown.
             raise
         except Exception as err:  # noqa: BLE001 - best-effort
             _LOGGER.debug("Preparing to disconnect failed: %r", err)
         finally:
             # Even a remotely dropped link needs this to close its D-Bus connection.
+            # The link can drop while stop_notify is in flight, even when it raises.
+            if live and char is not None:
+                live = None
+                with contextlib.suppress(Exception):
+                    live = client.is_connected
+            limit = LIVE_CLIENT_CLOSE_TIMEOUT if live else DROPPED_CLIENT_CLOSE_TIMEOUT
             try:
                 async with asyncio.timeout(limit):
                     await client.disconnect()

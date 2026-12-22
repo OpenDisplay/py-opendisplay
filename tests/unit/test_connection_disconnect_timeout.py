@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from collections.abc import Coroutine
-from typing import Any
+import selectors
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
@@ -15,35 +14,25 @@ from opendisplay import cli_common
 from opendisplay.transport.connection import BLEConnection, disconnect_link
 
 
-class _VirtualClockLoop(asyncio.SelectorEventLoop):
-    """Skips every wait: the clock jumps to the next timer instead of sleeping."""
+@pytest.fixture
+def clock(monkeypatch):
+    """Advance to the next timer without sleeping, including inside the CLI runner."""
+    now = 0.0
+    selector = selectors.DefaultSelector()
+    select = selector.select
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._now = 0.0
-        select = self._selector.select
+    def skip(timeout=None):
+        nonlocal now
+        if timeout is None:
+            raise RuntimeError("Nothing left to wait for")
+        now += timeout
+        return select(0)
 
-        def skip(timeout: float | None = None) -> Any:
-            if timeout is None:
-                raise RuntimeError("Nothing left to wait for")
-            self._now += timeout
-            return select(0)
-
-        self._selector.select = skip
-
-    def time(self) -> float:
-        return self._now
-
-
-_virtual_run = functools.partial(asyncio.run, loop_factory=_VirtualClockLoop)
-
-
-def _elapsed(coro: Coroutine[Any, Any, None]) -> float:
-    async def run() -> float:
-        await coro
-        return asyncio.get_running_loop().time()
-
-    return _virtual_run(run())
+    loop = asyncio.SelectorEventLoop(selector)
+    monkeypatch.setattr(selector, "select", skip)
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(asyncio, "run", functools.partial(asyncio.run, loop_factory=lambda: loop))
+    return loop.time
 
 
 def _link(*, connected: bool, close: float, stop: float = 0.0) -> tuple[BLEConnection, MagicMock, list[float]]:
@@ -72,7 +61,7 @@ def test_unavailable_connection_status_still_closes_client() -> None:
     type(client).is_connected = PropertyMock(side_effect=OSError("status unavailable"))
     client.disconnect = AsyncMock()
 
-    _virtual_run(conn.disconnect())
+    asyncio.run(conn.disconnect())
 
     client.stop_notify.assert_not_awaited()
     client.disconnect.assert_awaited_once_with()
@@ -80,11 +69,12 @@ def test_unavailable_connection_status_still_closes_client() -> None:
 
 
 @pytest.mark.parametrize("stop", [0.0, 60.0])
-def test_slow_close_of_a_live_link_completes(caplog: pytest.LogCaptureFixture, stop: float) -> None:
+def test_slow_close_of_a_live_link_completes(clock, caplog, stop) -> None:
     """BlueZ and proxies need over 2 s; a cut-off close leaves the display connected."""
     conn, client, closed = _link(connected=True, close=2.3, stop=stop)
 
-    elapsed = _elapsed(conn.disconnect())
+    asyncio.run(conn.disconnect())
+    elapsed = clock()
 
     assert closed == [pytest.approx(elapsed)]
     assert elapsed == pytest.approx(min(stop, 2.0) + 2.3)
@@ -96,12 +86,11 @@ def test_slow_close_of_a_live_link_completes(caplog: pytest.LogCaptureFixture, s
     ("connected", "limit", "state"),
     [(True, 10, "the display may still be connected"), (False, 2, "the link had already dropped")],
 )
-def test_hanging_close_is_bounded_and_says_so(
-    caplog: pytest.LogCaptureFixture, connected: bool, limit: int, state: str
-) -> None:
+def test_hanging_close_is_bounded_and_says_so(clock, caplog, connected, limit, state) -> None:
     conn, _, closed = _link(connected=connected, close=60)
 
-    assert _elapsed(conn.disconnect()) == pytest.approx(limit)
+    asyncio.run(conn.disconnect())
+    assert clock() == pytest.approx(limit)
 
     assert not closed
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
@@ -109,22 +98,35 @@ def test_hanging_close_is_bounded_and_says_so(
     ]
 
 
+def test_link_dropped_during_stop_notify_uses_short_timeout(clock, caplog):
+    conn, client, closed = _link(connected=True, close=60)
+
+    async def drop(_char):
+        client.is_connected = False
+        raise OSError("link lost")
+
+    client.stop_notify.side_effect = drop
+    asyncio.run(conn.disconnect())
+    client.disconnect.assert_awaited_once()
+    assert not closed and clock() == pytest.approx(2)
+    assert "the link had already dropped" in caplog.text
+
+
 @pytest.mark.parametrize("budget", [0, 1.5])
-def test_foreground_budget_holds_while_the_close_continues(budget: float) -> None:
+def test_foreground_budget_holds_while_the_close_continues(clock, budget) -> None:
     conn, _, closed = _link(connected=True, close=2.3)
 
     async def run() -> None:
-        loop = asyncio.get_running_loop()
         await disconnect_link(conn, budget)
-        assert loop.time() == pytest.approx(budget)
+        assert clock() == pytest.approx(budget)
         assert not closed
         await asyncio.sleep(5)
 
-    _virtual_run(run())
+    asyncio.run(run())
     assert closed == [pytest.approx(2.3)]
 
 
-def test_cancelled_stop_notify_keeps_the_short_bound() -> None:
+def test_cancelled_stop_notify_keeps_the_short_bound(clock) -> None:
     """asyncio.run() cancels what is left at exit and then waits for it."""
     conn, client, _ = _link(connected=True, close=60, stop=60)
 
@@ -135,24 +137,14 @@ def test_cancelled_stop_notify_keeps_the_short_bound() -> None:
         await asyncio.wait([task])
         assert task.cancelled()
 
-    assert _elapsed(run()) == pytest.approx(3)
+    asyncio.run(run())
+    assert clock() == pytest.approx(3)
     client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.parametrize(("close", "exit_at"), [(2.3, 2.3), (60, 4)])
-def test_cli_exit_waits_for_a_slow_close_but_not_for_the_full_limit(
-    monkeypatch: pytest.MonkeyPatch, close: float, exit_at: float
-) -> None:
-    loops: list[_VirtualClockLoop] = []
-
-    def factory() -> _VirtualClockLoop:
-        loops.append(_VirtualClockLoop())
-        return loops[-1]
-
+def test_cli_exit_waits_for_a_slow_close_but_not_for_the_full_limit(clock, close, exit_at):
     conn, _, closed = _link(connected=True, close=close)
-    monkeypatch.setattr(asyncio, "run", functools.partial(asyncio.run, loop_factory=factory))
-
     cli_common._run(disconnect_link(conn, 0))
-
-    assert loops[0].time() == pytest.approx(exit_at)
-    assert bool(closed) is (close < exit_at + 1)
+    assert clock() == pytest.approx(exit_at)
+    assert bool(closed) == (close <= exit_at)

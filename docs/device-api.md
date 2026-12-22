@@ -206,7 +206,8 @@ full page needs a BLE ATT MTU of at least 198 bytes in plaintext or 215 with SEC
 `store_image()` accepts the same encoding and dithering options as `upload_image()`
 and returns the processed image after the device confirms the slot commit. The
 panel keeps showing its previous image until a display command or device action
-changes it. `flash_display()` returns once the device queues the refresh.
+changes it. `flash_display()` returns once the device queues the refresh. The next
+command waits for the refresh to end, up to 60 s.
 `flash_erase()` without an index erases every slot on the legacy source.
 On adopted media, erase and PRELOAD arm requests need an authenticated session
 if the display is claimed. Firmware before protocol 4.1 also refuses them on an
@@ -310,6 +311,16 @@ async with connect("OD4064C9", key_store=key_store) as dev:
             if info.ref is not None and info.supports(StoreFlag.SLOT_LIST):
                 print(await stores.list_slots(info.ref))
 ```
+
+`discover()` returns `None` when the display lacks qualified stores. On a direct
+`OpenDisplayDevice` connection, discovery reads the firmware version first if neither
+the version nor a previous IDENT reply is available. On firmware before 3.0,
+`discover()` also returns `None` if the display stays silent on READ_IDENT and
+has never answered that command.
+
+If an expected reply times out, discovery closes the connection and raises
+`OpenDisplayTimeoutError`. Reconnect and run `discover()` again. A timeout leaves
+store support unknown, so do not fall back to the legacy store.
 
 The LIST reply advertises SLIDESHOW, BINDINGS and ACTION independently.
 The optional `bench_minor_10` keyword has no effect.
