@@ -10,40 +10,20 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
-from claim_cli import NAME, claim_peer
+from claim_cli import NAME, claim_answers, claim_peer
 from claim_cli import patch_cli as _patch
 from claim_cli import run_cli as _run
 from refdevice import ClaimPeer, RefDevice
 
-from opendisplay import cli_claim, cli_sec2, cli_setup
+from opendisplay import cli_claim, cli_common, cli_sec2, cli_setup
 from opendisplay.sec2 import claim
-from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
+from opendisplay.sec2.keystore import JsonFileKeyStore, PendingClaim, owner_slot
 
-
-@pytest.fixture
-def answers(monkeypatch):
-    lines = []
-
-    def read():
-        if not lines:
-            raise EOFError
-        line = lines.pop(0)
-        if callable(line):
-            return line()
-        return line
-
-    monkeypatch.setattr("builtins.input", read)
-    yield lines
-    assert not lines
-
-
-@pytest.fixture
-def peer(monkeypatch):
-    return claim_peer(monkeypatch)
+answers = pytest.fixture(claim_answers)
+peer = pytest.fixture(claim_peer)
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
@@ -360,10 +340,21 @@ def test_expiry_during_preparing(monkeypatch, answers, peer, tmp_path, argv, cap
     assert peer.attempts == 0
 
 
+def _pause_claim(peer, tmp_path, *, handshake):
+    original = peer.read_response
+
+    async def ambiguous(timeout):
+        data = await original(timeout)
+        return b"\xffV\0\7" if peer.handshake_starts == handshake and data == b"\xffV\2\7" else data
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(peer, "read_response", ambiguous)
+        with pytest.raises(SystemExit):
+            _run(tmp_path, "claim")
+
+
 @pytest.mark.parametrize("action", ["--recover", "--try-next"])
 def test_cli_explicit_recovery(peer, tmp_path, action):
-    from opendisplay.sec2.keystore import PendingClaim
-
     store = JsonFileKeyStore(tmp_path / "keys.json")
     peer.k_dev = b"x" * 16
     store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
@@ -374,19 +365,29 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
         assert peer.handshake_starts == 0
     else:
         store.stage_claim(PendingClaim(peer.uid, b"b" * 28, b"y" * 16))
-        original = peer.read_response
-
-        async def ambiguous(timeout):
-            data = await original(timeout)
-            return b"\xffV\0\7" if data == b"\xffV\2\7" else data
-
-        peer.read_response = ambiguous
-        with pytest.raises(SystemExit):
-            _run(tmp_path, "claim")
-        peer.read_response = original
+        _pause_claim(peer, tmp_path, handshake=1)
     _run(tmp_path, "claim", action, peer.uid.hex())
     assert peer.handshake_starts == (2 if action == "--try-next" else 1) and "start" not in peer.events
     assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
+
+
+def test_cli_try_next_skips_only_the_paused_import(peer, tmp_path):
+    store = JsonFileKeyStore(tmp_path / "keys.json")
+    peer.k_dev = b"x" * 16
+    store.stage_claim(PendingClaim(peer.uid, b"a" * 28, b"w" * 16))
+    store.add_candidate(NAME, b"y" * 16, "import")
+    _pause_claim(peer, tmp_path, handshake=2)
+    paused = store.recovery_step(peer.uid, paused_only=True)
+    assert paused.key == b"y" * 16
+    # Reconnecting under a different label and adding a higher-priority import
+    # must leave the original pause intact until --try-next.
+    peer.device_name = "AA:BB:CC:DD:EE:FF"
+    store.add_candidate(owner_slot(peer.uid), peer.k_dev, "import")
+    assert JsonFileKeyStore(store.path).recovery_step(peer.uid, name=peer.device_name) == paused
+    _run(tmp_path, "claim", "--try-next", peer.uid.hex())
+    assert peer.handshake_starts == 3
+    assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
+    assert store.keys_to_try(NAME) == [b"y" * 16]
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
@@ -405,40 +406,6 @@ def test_countdown_during_ready_and_confirming(monkeypatch, answers, peer, tmp_p
     out = capsys.readouterr().err
     assert "179s left   Preparing" in out and "178s left   Confirming" in out
     assert peer.claimed
-
-
-@pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
-@pytest.mark.parametrize(
-    ("event", "message"),
-    [("expiry", b"deadline expired"), ("disconnect", b"connection changed"), ("interrupt", b"Claim cancelled")],
-)
-@pytest.mark.parametrize("terminal", [False, True] if hasattr(os, "openpty") else [False])
-def test_exit_without_enter(tmp_path, argv, event, message, terminal):
-    with ExitStack() as stack:
-        stdin, stdout = subprocess.PIPE, None
-        if terminal:
-            # Exercise CPython's interactive input path with both streams on a tty.
-            master, slave = os.openpty()
-            stack.callback(os.close, master)
-            stack.callback(os.close, slave)
-            stdin = stdout = slave
-        child = stack.enter_context(
-            subprocess.Popen(
-                [sys.executable, Path(__file__).with_name("claim_cli.py"), "blocked", tmp_path, event, *argv],
-                stdin=stdin,
-                stdout=stdout,
-                stderr=subprocess.PIPE,
-            )
-        )
-        try:
-            child.wait(timeout=10)  # Keep stdin open until the command exits.
-        finally:
-            if child.poll() is None:
-                child.kill()
-        output = child.stderr.read()
-        assert child.returncode == 1 and b"daemon True" in output, output
-        assert message in output, output
-        assert b"Traceback" not in output and b"Confirming" not in output
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
@@ -502,8 +469,6 @@ def test_cancellation_with_stalled_disconnect(answers, peer, tmp_path, monkeypat
 
 @pytest.mark.parametrize("state", ["new", "untried"])
 def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
-    from opendisplay.sec2.keystore import PendingClaim
-
     store = JsonFileKeyStore(tmp_path / "keys.json")
     peer.k_dev = b"x" * 16
     store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
@@ -546,7 +511,16 @@ async def test_deadline_during_finish_cancellation():
     await asyncio.wait_for(stopped.wait(), 1)
 
 
-def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys, interrupt):
+    async def interrupted_drain(_):
+        import signal
+
+        signal.raise_signal(signal.SIGINT)
+
+    if interrupt:
+        monkeypatch.setattr(cli_common, "drain_disconnects", interrupted_drain)
+
     async def timeout():
         raise TimeoutError
 
@@ -554,3 +528,50 @@ def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     assert "Claim timed out" in capsys.readouterr().err and not peer.written
+
+
+def test_preflight_reports_error_before_disconnect(peer, tmp_path, capsys, monkeypatch):
+    peer.direct_ble = False
+    output = []
+
+    async def stalled():
+        output.append(capsys.readouterr().err)
+        await asyncio.sleep(2)
+
+    monkeypatch.setattr(peer, "disconnect", stalled)
+    monkeypatch.setattr(cli_common, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert "Claiming requires a BLE connection" in " ".join("".join(output).split())
+
+
+def test_late_claim_cleanup_runs_during_shutdown():
+    completed = []
+
+    async def discard():
+        await asyncio.sleep(0)
+        completed.append("discard")
+
+    async def close():
+        await asyncio.sleep(0)
+        await claim.cleanup(discard())
+
+    async def command():
+        await claim.cleanup(close())
+
+    cli_common._run(command())
+    assert completed == ["discard"]
+
+
+async def test_interrupt_after_verified_claim():
+    from types import SimpleNamespace
+
+    flow = SimpleNamespace(remaining=1, phase=claim.Phase.INSTALLING)
+    waiter = asyncio.current_task()
+
+    async def finish():
+        flow.phase = claim.Phase.VERIFIED
+        waiter.cancel()
+        return True
+
+    assert await cli_claim._wait(finish(), flow, "Confirming")

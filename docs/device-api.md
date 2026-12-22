@@ -137,6 +137,8 @@ async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
 ```
 
 `import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
+It also raises `ValueError` if the `encryption_key` of packet id `39` (`security_config`) is not 16 bytes of hex (`0x` is optional);
+an absent, empty or all-zero key means no encryption.
 JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
 
 `config.system.sleep_hold_pins` holds up to eight GPIO slots in wire order. Device reads return all eight slots,
@@ -204,7 +206,8 @@ full page needs a BLE ATT MTU of at least 198 bytes in plaintext or 215 with SEC
 `store_image()` accepts the same encoding and dithering options as `upload_image()`
 and returns the processed image after the device confirms the slot commit. The
 panel keeps showing its previous image until a display command or device action
-changes it. `flash_display()` returns once the device queues the refresh.
+changes it. `flash_display()` returns once the device queues the refresh. The next
+command waits for the refresh to end, up to 60 s.
 `flash_erase()` without an index erases every slot on the legacy source.
 On adopted media, erase and PRELOAD arm requests need an authenticated session
 if the display is claimed. Firmware before protocol 4.1 also refuses them on an
@@ -249,6 +252,11 @@ pass the selected reference and installed mode
 to `dev.stores.store_drive_image()`. This replaces the single-store
 `device.store_drive_image()` call. A named upload goes through STORE WRITE_START
 and never arms PRELOAD.
+
+Multi-pass storage never rejects or stops an upload based on predicted transfer time.
+The connection and authenticated session must remain valid throughout the write.
+The client renews sessions proactively between operations. During a transfer, the device
+decides when the session expires. If it rejects the session, start a fresh attempt.
 
 ```python
 from opendisplay import StoreFlag
@@ -303,6 +311,16 @@ async with connect("OD4064C9", key_store=key_store) as dev:
             if info.ref is not None and info.supports(StoreFlag.SLOT_LIST):
                 print(await stores.list_slots(info.ref))
 ```
+
+`discover()` returns `None` when the display lacks qualified stores. On a direct
+`OpenDisplayDevice` connection, discovery reads the firmware version first if neither
+the version nor a previous IDENT reply is available. On firmware before 3.0,
+`discover()` also returns `None` if the display stays silent on READ_IDENT and
+has never answered that command.
+
+If an expected reply times out, discovery closes the connection and raises
+`OpenDisplayTimeoutError`. Reconnect and run `discover()` again. A timeout leaves
+store support unknown, so do not fall back to the legacy store.
 
 The LIST reply advertises SLIDESHOW, BINDINGS and ACTION independently.
 The optional `bench_minor_10` keyword has no effect.
@@ -442,6 +460,8 @@ first non-empty packet.
 `parse_action_table(body)` and `serialize_action_table(entries)` in
 `opendisplay.protocol.actions` convert the packet body and preserve unknown
 values. A malformed table raises `ConfigParseError` because an edit would lose bytes.
+`write_action_table()` and `set_slideshow()` also raise it, without writing anything,
+when the config read from the display does not match its CRC.
 
 For an explicit qualified action, first discover a device advertising
 `StoreCapability.ACTION`, then pass

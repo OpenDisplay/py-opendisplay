@@ -46,6 +46,7 @@ from ..sec2.keystore import (
     KeyStore,
     OwnerStore,
     PendingClaim,
+    RecoveryStep,
     owner_slot,
     prepare_owner_update,
     promotion_check,
@@ -378,18 +379,33 @@ class SecurityView:
             return
         raise Sec2KeyRequiredError(len(keys))
 
+    async def _recovery_step(
+        self, store: ClaimStore, uid: bytes, *, restart: bool = False, paused_only: bool = False
+    ) -> RecoveryStep | None:
+        # The file store can also resolve imports made under the current display name.
+        # Other stores own their selection policy through the original ClaimStore API.
+        if isinstance(store, JsonFileKeyStore):
+            return await claim_protocol.store_call(
+                store.recovery_step, uid, name=self._name(), restart=restart, paused_only=paused_only
+            )
+        return await claim_protocol.store_call(store.recovery_step, uid, restart=restart, paused_only=paused_only)
+
     async def _resume(self, store: ClaimStore, uid: bytes) -> None:
         channel = self._channel()
         identity = channel.link_identity
         tried = 0
         while tried < MAX_TRY:
-            step = await claim_protocol.store_call(store.recovery_step, uid)
+            step = await self._recovery_step(store, uid)
             if step is None:
                 break
             channel.require_link(identity)
             tried += 1
             try:
-                session = await authenticate(self._transport(), step.key, uid, require_link=promotion_check.get())
+                # BLE_CLAIM_SEC2_SPEC.md: after BUSY, "pause on this candidate" and "resume on the next
+                # authorized opportunity with ordinary rate limits". A delayed retry on the same live
+                # connection is one: it waits as any login does and does not move the cursor. If the
+                # display stays busy, the next connection resumes with the same key.
+                session = await self._authenticate(step.key, uid)
             except Sec2UncorrelatedRefusal:
                 promotion_check.get()()
                 await claim_protocol.store_call(store.pause_recovery, step)
@@ -406,7 +422,7 @@ class SecurityView:
             self._slot = index
             self._install(session, step.key, uid)
             return
-        if tried == MAX_TRY and await claim_protocol.store_call(store.recovery_step, uid) is not None:
+        if tried == MAX_TRY and await self._recovery_step(store, uid) is not None:
             raise OwnershipUnconfirmed("Ownership unconfirmed. Reconnect to continue recovery")
         raise OwnershipUnconfirmed("Ownership unconfirmed. Explicit recovery required for another pass")
 
@@ -468,8 +484,8 @@ class SecurityView:
             ):
                 raise Sec2Error("Recovery needs a claimed display and saved candidates")
             with self._live_operation():
-                step = await claim_protocol.store_call(
-                    store.recovery_step, status.uid, restart=recovery == "restart", paused_only=recovery == "next"
+                step = await self._recovery_step(
+                    store, status.uid, restart=recovery == "restart", paused_only=recovery == "next"
                 )
                 if recovery == "next":
                     if step is None:
@@ -561,8 +577,14 @@ class SecurityView:
             remaining = max(0.0, self._selected_at + 180 - claim_protocol.claim_time())
         else:
             return False
+        failed_selection = flow is None and not self.sec2_session_open
         self._channel().reset()
-        await disconnect_link(self._transport(), remaining)
+        close = disconnect_link(self._transport(), remaining)
+        if failed_selection:
+            await claim_protocol.cleanup(close)
+        else:
+            # Setup may immediately reconnect after a successful claim or recovery.
+            await close
         return True
 
     def _refuse_over_lan(self, operation: str) -> None:

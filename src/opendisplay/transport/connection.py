@@ -169,6 +169,8 @@ class BLEConnection:
         Raises:
             BLEConnectionError: If connection fails
             BLETimeoutError: If connection times out
+
+        However it fails, cancellation included, the client it opened is closed.
         """
         if self._client and self._client.is_connected:
             return  # Already connected
@@ -206,6 +208,13 @@ class BLEConnection:
                 # Clears the proxy cache AND disconnects, so the next iteration
                 # rediscovers from scratch and we never keep a stale connection.
                 await self._clear_cache_and_drop()
+            except BaseException:
+                # Cancelled (or worse) with the link up, normally in start_notify: no caller gets
+                # an __aexit__ for it, and a leaked link keeps the display from advertising. Close
+                # it in the background so a cancelled caller is not kept waiting.
+                if self._client is not None:
+                    await disconnect_link(self, 0)
+                raise
 
         # Bounded attempts exhausted: the connection was already dropped by
         # _clear_cache_and_drop() above.

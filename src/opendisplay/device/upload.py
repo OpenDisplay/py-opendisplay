@@ -373,6 +373,12 @@ class Uploader:
         be a partial one against this frame. It refreshes in the requested mode;
         PARTIAL is not a mode for a whole new frame, so that request refreshes FULL.
 
+        ``state`` is invalidated just before the first frame is sent and holds a frame again only
+        after a success. From that first frame on, a lost reply or a cancelled call says nothing
+        about what the panel shows, and a state that still named the old frame would let its next
+        upload be skipped as unchanged. A refused START is not told apart: that costs one full
+        update. An upload that fails before anything is sent leaves ``state`` as it was.
+
         Raises:
             ProtocolError: The stored config is in a form this firmware cannot draw
                 (``refuse_config_in_other_form``).
@@ -386,22 +392,23 @@ class Uploader:
             _LOGGER.info("Image upload complete")
             return
 
-        partial_outcome = await self.maybe_upload_partial(processed_image, state, progress_callback)
-        if partial_outcome == "success":
-            _LOGGER.info("Image upload complete (partial path)")
-            return
-        if partial_outcome == "no_change":
-            _LOGGER.info("No pixels changed; skipping upload")
-            return
-        _LOGGER.info("Partial path unavailable or etag mismatch; continuing with full upload")
+        with self._channel.before_next_write(state.invalidate):
+            partial_outcome = await self.maybe_upload_partial(processed_image, state, progress_callback)
+            if partial_outcome == "success":
+                _LOGGER.info("Image upload complete (partial path)")
+                return
+            if partial_outcome == "no_change":
+                _LOGGER.info("No pixels changed; skipping upload")
+                return
+            _LOGGER.info("Partial path unavailable or etag mismatch; continuing with full upload")
 
-        full_refresh_mode = RefreshMode.FULL if refresh_mode is RefreshMode.PARTIAL else refresh_mode
-        new_etag = _generate_etag()
-        etag_committed = await self.dispatch_upload(
-            image_data, full_refresh_mode, compress, compressed_data, progress_callback, new_etag=new_etag
-        )
-        _LOGGER.info("Image upload complete")
-        self.update_partial_state(state, processed_image, new_etag if etag_committed else None)
+            full_refresh_mode = RefreshMode.FULL if refresh_mode is RefreshMode.PARTIAL else refresh_mode
+            new_etag = _generate_etag()
+            etag_committed = await self.dispatch_upload(
+                image_data, full_refresh_mode, compress, compressed_data, progress_callback, new_etag=new_etag
+            )
+            _LOGGER.info("Image upload complete")
+            self.update_partial_state(state, processed_image, new_etag if etag_committed else None)
 
     async def dispatch_upload(
         self,
@@ -544,15 +551,15 @@ class Uploader:
         region = compute_partial_region(processed_image, state, config, self._color_scheme())
         if not isinstance(region, str) and config is self._partial_unavailable_config:
             _LOGGER.info("Partial updates were refused on this connection; falling back to full upload")
-            state.invalidate()
             region = "fallback_full"
         if isinstance(region, str):
             return region
 
         display = region.display
+        old_etag = state.etag  # sending the first START clears it from the state
         _LOGGER.debug(
             "Partial path diff: old_etag=0x%08x, image=%dx%d, rect=(%d,%d,%d,%d)",
-            state.etag,
+            old_etag,
             region.width,
             region.height,
             region.rx,
@@ -610,7 +617,7 @@ class Uploader:
         )
 
         new_etag = _generate_etag()
-        _LOGGER.debug("Partial upload: old_etag=0x%08x new_etag=0x%08x", state.etag, new_etag)
+        _LOGGER.debug("Partial upload: old_etag=0x%08x new_etag=0x%08x", old_etag, new_etag)
 
         # Pipe-first: ride the sliding window when PIPE_WRITE is allowed and
         # pipe-partial has not been disabled this connection. partial_update_support
@@ -619,7 +626,7 @@ class Uploader:
         if self.pipe_write_allowed(display) and self.pipe_partial_supported is not False:
             total_size = len(logical_stream)
             try:
-                params = await self.negotiate_pipe_partial(use_compression, total_size, state.etag, region)
+                params = await self.negotiate_pipe_partial(use_compression, total_size, old_etag, region)
             except _PipePartialEtagMismatch:
                 # Device already cleared its etag — a 0x76 retry would mismatch
                 # again, so skip straight to a full upload.
@@ -668,7 +675,7 @@ class Uploader:
         # with partial refresh.
         max_start = self._channel.start_payload_limit()
         start_pkt, remaining = build_direct_write_partial_start(
-            old_etag=state.etag,
+            old_etag=old_etag,
             new_etag=new_etag,
             flags=flags,
             x=region.rx,
@@ -1342,7 +1349,9 @@ class Uploader:
             )
             read_timeout = self._timeouts.TIMEOUT_PIPE_TAIL_FLUSH if tail_flush else chunk_timeout
             try:
-                resp = await self._channel.read(read_timeout)
+                # START was answered. Keep both DATA and tail timeouts short for loss recovery.
+                with redraw.no_wait():
+                    resp = await self._channel.read(read_timeout)
             except OpenDisplayTimeoutError:
                 if stored:
                     raise

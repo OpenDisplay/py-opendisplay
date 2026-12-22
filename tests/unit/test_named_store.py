@@ -7,12 +7,14 @@ import struct
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from test_device_slots import _KEY_D2H, _KEY_H2D, _sealed
 from test_drive_write import ALPHA, _config_reply
 
 from opendisplay import (
     DitherMode,
     OpenDisplayConnectionError,
     OpenDisplayDevice,
+    OpenDisplayTimeoutError,
 )
 from opendisplay.device.channel import SecureChannel
 from opendisplay.device.imaging import prepare_multipass
@@ -20,10 +22,12 @@ from opendisplay.models.panel_drive import PACKET_TYPE_DISPLAY_MODE
 from opendisplay.protocol.commands import build_write_config_command
 from opendisplay.protocol.config_serializer import serialize_config
 from opendisplay.protocol.responses import parse_read_ident
+from opendisplay.sec2.session import Sec2Session
 from opendisplay.transport import BLEConnection, TcpTransport
 
 _H = bytes.fromhex
 _IDENT = _H("00 46 0A 03 00 01 30 0C 80 00 00")
+_FIRST_CHUNK = _H("00 40 00 00 04 00 01")  # Four one-byte config chunks.
 
 
 def _detail(
@@ -136,3 +140,40 @@ async def test_retiring_an_old_link_cannot_disconnect_its_replacement(monkeypatc
     await channel.retire(original)
     disconnect.assert_not_awaited()
     assert transport.is_connected
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["write", "clear"])
+@pytest.mark.parametrize("stray", [None, _FIRST_CHUNK, _H("00 43")], ids=["gap", "duplicates", "foreign"])
+async def test_an_interrupted_config_read_does_not_answer_the_edit(fake_transport, named_config, caplog, clear, stray):
+    frames = [_FIRST_CHUNK]
+    if stray is not None:
+        frames.extend([stray] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1))
+        frames.append(_H("00 40 01 00 02"))
+    frames.extend([_H("00 40 02 00 03"), _H("00 40 03 00 04")])  # A late chunk even after a gap.
+    edited = dataclasses.replace(named_config, displays=[dataclasses.replace(named_config.displays[0], rotation=1)])
+    command, more = build_write_config_command(serialize_config(edited))
+    acks = [_H("00 45")] if clear else [_H("00 41"), *[_H("00 42")] * len(more)]
+    fake = fake_transport([*frames, OpenDisplayTimeoutError, *acks])
+    async with _device(fake, named_config) as dev:
+        dev._ident = parse_read_ident(_IDENT)
+        await (dev.clear_config() if clear else dev.write_config(edited))
+    assert fake.written == [_H("00 40"), *([_H("00 45")] if clear else [command, *more])]
+    assert "Could not compare playback settings" in caplog.text
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["write", "clear"])
+@pytest.mark.parametrize("copies", [9, 18], ids=["discard-limit", "limit-again-during-drain"])
+async def test_discarded_session_frames_leave_no_config_chunks_for_the_edit(
+    fake_transport, named_config, caplog, clear, copies
+):
+    _, more = build_write_config_command(serialize_config(named_config))
+    acks = [_H("00 45")] if clear else [_H("00 41"), *[_H("00 42")] * len(more)]
+    first, last, *sealed_acks = _sealed(_H("00 40 00 00 02 00 01"), _H("00 40 01 00 02"), *acks)
+    fake = fake_transport([first, *[first] * copies, last, OpenDisplayTimeoutError, *sealed_acks])
+    async with _device(fake, named_config) as dev:
+        dev._ident = parse_read_ident(_IDENT)
+        dev._channel.session = Sec2Session(_KEY_H2D, _KEY_D2H)
+        await (dev.clear_config() if clear else dev.write_config(named_config))
+
+    assert [frame[:2] for frame in fake.written] == [_H("00 40"), *acks]
+    assert "frames were discarded while waiting for an answer" in caplog.text

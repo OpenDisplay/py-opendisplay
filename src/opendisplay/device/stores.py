@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from .. import redraw
 from ..exceptions import (
     AuthenticationError,
     ClaimModeError,
@@ -16,6 +18,7 @@ from ..exceptions import (
     IdentNotSupportedError,
     NotPermittedError,
     OpenDisplayConnectionError,
+    OpenDisplayTimeoutError,
     ProtocolError,
     Sec2RequiredError,
     StoreDiscoveryRequiredError,
@@ -165,7 +168,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                     raise OpenDisplayConnectionError("The qualified store connection changed")
                 channel.require_link(link)
 
-            with channel.pin_session(require_link, lambda: None):
+            with channel.pin_session(require_link):
                 if mutation:
                     await self._require_mutation_access()
                 yield
@@ -234,19 +237,44 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             raise StoreDiscoveryRequiredError("Discover qualified stores on the current connection and session first")
         return self._directory
 
+    async def _can_probe_list(self) -> bool:
+        """Check the protocol level before LIST, including on a bare OpenDisplayDevice."""
+        device = self._device
+        try:
+            # A direct caller may lack both clues that distinguish legacy silence from a timeout.
+            if device._fw_version is None and device._ident is None:  # pylint: disable=protected-access
+                await device.read_firmware_version()
+            ident = await device.read_ident()
+        except (IdentNotSupportedError, OpenDisplayTimeoutError) as err:
+            if isinstance(err, IdentNotSupportedError) and (
+                not err.timed_out or not device._expects_ident  # pylint: disable=protected-access
+            ):
+                return False
+            # Like LIST, these replies have no transaction ID. A late IDENT can be
+            # taken for the next discovery's IDENT, leaving its actual reply for LIST.
+            await self._retire()
+            raise OpenDisplayTimeoutError(
+                "The display did not answer during image store discovery. Reconnect and discover again"
+            ) from err
+        except asyncio.CancelledError:
+            await self._retire()
+            raise
+        return ident.proto_minor >= STORE_MIN_PROTO_MINOR
+
     async def discover(self, *, bench_minor_10: bool = False) -> StoreDirectory | None:
         """Read IDENT and enumerate configured IDs. Return None for devices without support.
 
         The bench_minor_10 keyword is accepted for compatibility and has no effect.
+
+        Raises:
+            OpenDisplayTimeoutError: An expected reply did not arrive. Reconnect before
+                retrying discovery. Firmware before 3.0 may ignore READ_IDENT, in which
+                case discovery returns None if the device has never answered it.
         """
         del bench_minor_10
         async with self._operation():
             self._invalidate()
-            try:
-                ident = await self._device.read_ident()
-            except IdentNotSupportedError:
-                return None
-            if ident.proto_minor < STORE_MIN_PROTO_MINOR:
+            if not await self._can_probe_list():
                 return None
 
             start = 0
@@ -459,7 +487,10 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         return record
 
     async def display(self, ref: StoreRef, slot: int) -> None:
-        """Queue the observed image on this store. The acknowledgement does not confirm a draw."""
+        """Queue the observed image on this store. The acknowledgement does not confirm a draw.
+
+        The device answers nothing while the panel refreshes, so the next command waits for that.
+        """
         async with self._mutation():
             info = await self._require_info(ref, StoreFlag.DISPLAY)
             record = await self._slot_guard(info, ref, slot)
@@ -478,6 +509,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 build_store_display_command(ref, slot, record.digest, fingerprint),
                 lambda data: parse_store_display(data, ref, slot),
             )
+            redraw.mark_redrawing(*self._device._redraw_keys(), store_display=True)  # pylint: disable=protected-access
 
     async def erase(self, ref: StoreRef, slot: int) -> None:
         """Logically delete the observed slot in the selected store."""

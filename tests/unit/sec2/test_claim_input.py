@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,41 @@ def test_closed_pipe_cancels(tmp_path, argv):
     assert b"Traceback" not in result.stderr
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="POSIX terminals: test_cli_sec2.py::test_exit_without_enter")
+@CLAIMS
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [("expiry", b"deadline expired"), ("disconnect", b"connection changed"), ("interrupt", b"Claim cancelled")],
+)
+@pytest.mark.parametrize("terminal", [False, True] if hasattr(os, "openpty") else [False])
+def test_exit_without_enter(tmp_path, argv, event, message, terminal):
+    with ExitStack() as stack:
+        stdin, stdout = subprocess.PIPE, None
+        if terminal:
+            # Exercise CPython's interactive input path with both streams on a tty.
+            master, slave = os.openpty()
+            stack.callback(os.close, master)
+            stack.callback(os.close, slave)
+            stdin = stdout = slave
+        child = stack.enter_context(
+            subprocess.Popen(
+                [sys.executable, CLAIM_CLI, "blocked", tmp_path, event, *argv],
+                stdin=stdin,
+                stdout=stdout,
+                stderr=subprocess.PIPE,
+            )
+        )
+        try:
+            child.wait(timeout=10)  # Keep stdin open until the command exits.
+        finally:
+            if child.poll() is None:
+                child.kill()
+        output = child.stderr.read()
+        assert child.returncode == 1 and b"daemon True" in output, output
+        assert message in output, output
+        assert b"Traceback" not in output and b"Confirming" not in output
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="POSIX terminals: test_exit_without_enter")
 def test_exit_without_enter_on_a_windows_console(tmp_path):
     """The abandoned ReadConsole call must not keep the process alive after the deadline."""
     result = subprocess.run(

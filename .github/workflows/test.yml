@@ -38,7 +38,6 @@ jobs:
           tests/unit/sec2/test_sec2_claim.py::test_password_reduction_uses_the_full_40_bytes
           tests/unit/sec2/test_sec2_primitives.py
           tests/unit/sec2/test_claim_input.py
-          tests/unit/sec2/test_cli_sec2.py::test_exit_without_enter
 
   test:
     name: Test Suite (Python ${{ matrix.python-version }})

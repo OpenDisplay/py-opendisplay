@@ -6,6 +6,7 @@ Compatible with the Open Display Config Builder web tool format.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -72,6 +73,30 @@ def _parse_hex_bytes(value: str | int, size: int) -> bytes:
         text = "0" + text
     raw = bytes.fromhex(text) if text else b""
     return raw[:size].ljust(size, b"\x00")
+
+
+def _parse_encryption_key(value: object) -> bytes:
+    """Decode the 16-byte master key; absent, empty or zero (such as ``0x0``) means no key.
+
+    Unlike ``_parse_hex_bytes`` this never pads, truncates or falls back to zero: an all-zero key
+    turns encryption off. Spaces and colons are ignored, as in the CLI's ``--key``. The errors do
+    not repeat the value, which is a secret.
+    """
+    if value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0):
+        return bytes(16)
+    if not isinstance(value, str):
+        raise ValueError(f"security_config encryption_key must be a hex string, not {type(value).__name__}")
+    if re.fullmatch(r"\s*(?:0[xX])?0*\s*", value):
+        return bytes(16)
+    text = "".join(value.split()).replace(":", "")
+    if text[:2] in ("0x", "0X"):
+        text = text[2:]
+    if len(text) != 32:
+        raise ValueError(f"security_config encryption_key must be 32 hex characters (16 bytes), got {len(text)}")
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        raise ValueError("security_config encryption_key is not a hex string") from None
 
 
 def _system_config_from_json(fields: dict[str, Any]) -> SystemConfig:
@@ -796,14 +821,9 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
             )
 
         elif packet_id == 39:  # 0x27 = security_config
-            key_hex = fields.get("encryption_key", "")
-            try:
-                key = bytes.fromhex(key_hex) if key_hex else b"\x00" * 16
-            except ValueError:
-                key = b"\x00" * 16
             security_config = SecurityConfig(
                 encryption_enabled=_parse_int(fields.get("encryption_enabled", "0")),
-                encryption_key=key[:16].ljust(16, b"\x00"),
+                encryption_key=_parse_encryption_key(fields.get("encryption_key")),
                 session_timeout_seconds=_parse_int(fields.get("session_timeout_seconds", "0")),
                 flags=_parse_int(fields.get("flags", "0")),
                 reset_pin=_parse_int(fields.get("reset_pin", "0xff")),

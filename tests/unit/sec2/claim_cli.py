@@ -59,6 +59,22 @@ def claim_peer(monkeypatch):
     return device
 
 
+def claim_answers(monkeypatch):
+    lines = []
+
+    def read():
+        if not lines:
+            raise EOFError
+        line = lines.pop(0)
+        if callable(line):
+            return line()
+        return line
+
+    monkeypatch.setattr("builtins.input", read)
+    yield lines
+    assert not lines
+
+
 def blocked_prompt(directory, event, *argv):
     patch = pytest.MonkeyPatch()
     peer = claim_peer(patch)
