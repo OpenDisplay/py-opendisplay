@@ -17,7 +17,6 @@ from .sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, Phase
 
 _POLL = 0.05
 _GRACE = 0.2  # Let a cancelled operation report its own failure.
-_FAILED = (Phase.ENDED, Phase.UNCONFIRMED)  # The flow has retired itself and is cleaning up.
 
 
 async def _input(flow: ClaimFlow) -> str:
@@ -61,26 +60,30 @@ async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: st
             if task.done():
                 break
             flow.check_active()
+    except asyncio.CancelledError:
+        # Ctrl+C can race the wakeup after the flow has already failed or saved the key.
+        if task.done() and flow.phase in (Phase.ENDED, Phase.UNCONFIRMED, Phase.VERIFIED):
+            return task.result()
+        raise
     finally:
         print(file=sys.stderr)
-        await _settle(task, flow)
+        if not task.done():
+            await _settle(task, flow)
     return task.result()
 
 
 async def _settle(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
     """Give a cancelled operation time to retire the flow. Cleanup runs at CLI exit."""
     try:
-        if not task.done():
-            task.cancel()
-            await asyncio.wait((task,), timeout=_GRACE)
+        task.cancel()
+        await asyncio.wait((task,), timeout=_GRACE)
     finally:
         # The flow's own failure takes precedence over a timeout or Ctrl+C.
         if not task.done():
             task.cancel()
             task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
         if task.done() and not task.cancelled():
-            if flow.phase in _FAILED:
-                task.result()
+            task.result()
         elif flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
             raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
 

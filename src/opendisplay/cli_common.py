@@ -37,46 +37,45 @@ class _ClaimCleanup:
 
     def __init__(self) -> None:
         self.pending: list[Coroutine[Any, Any, None]] | None = []
-        self.tasks: set[asyncio.Task[None]] = set()
-        self.closed = False
+        self.active: set[asyncio.Task[None]] | None = None
 
     def defer(self, operation: Coroutine[Any, Any, None]) -> None:
         """Queue work until shutdown, then start any late arrivals immediately."""
-        if self.closed:
-            operation.close()
-        elif self.pending is not None:
+        if self.pending is not None:
             self.pending.append(operation)
+        elif self.active is not None:
+            self.active.add(asyncio.create_task(operation))
         else:
-            self.tasks.add(asyncio.create_task(operation))
+            operation.close()
 
     async def drain(self, limit: float) -> None:
         """Give all cleanup tasks one shared deadline."""
-        pending, self.pending = self.pending, None
+        # Claim failures have already been reported. Ctrl+C can shorten cleanup
+        # without replacing the command's exit status.
+        reported = isinstance(sys.exception(), SystemExit)
+        tasks = {asyncio.create_task(op) for op in self.pending or ()}
+        tasks.add(asyncio.create_task(drain_disconnects(limit)))
+        self.pending, self.active = None, tasks
         loop = asyncio.get_running_loop()
         deadline = loop.time() + limit
         try:
-            if not pending:
-                await drain_disconnects(limit)
-            else:
-                for operation in pending:
-                    self.defer(operation)
-                self.defer(drain_disconnects(limit))
-            while self.tasks:
+            while tasks:
                 try:
-                    done, _ = await asyncio.wait(self.tasks.copy(), timeout=deadline - loop.time())
+                    done, _ = await asyncio.wait(tuple(tasks), timeout=deadline - loop.time())
                 except asyncio.CancelledError:
-                    # Preserve the reported failure and give a running discard a short grace period.
+                    if not reported:
+                        raise
                     deadline = min(deadline, loop.time() + 0.2)
                     continue
-                self.tasks.difference_update(done)
+                tasks.difference_update(done)
                 for task in done:
                     if not task.cancelled():
                         task.exception()
                 if loop.time() >= deadline:
                     break
         finally:
-            self.closed = True
-            for task in self.tasks:
+            self.active = None
+            for task in tasks:
                 task.cancel()
 
 

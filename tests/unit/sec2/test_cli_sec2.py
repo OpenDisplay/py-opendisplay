@@ -628,7 +628,16 @@ async def test_deadline_during_finish_cancellation():
     await asyncio.wait_for(stopped.wait(), 1)
 
 
-def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys, interrupt):
+    async def interrupted_drain(_):
+        import signal
+
+        signal.raise_signal(signal.SIGINT)
+
+    if interrupt:
+        monkeypatch.setattr(cli_common, "drain_disconnects", interrupted_drain)
+
     async def timeout():
         raise TimeoutError
 
@@ -669,3 +678,17 @@ def test_late_claim_cleanup_runs_during_shutdown():
 
     cli_common._run(command())
     assert completed == ["discard"]
+
+
+async def test_interrupt_after_verified_claim():
+    from types import SimpleNamespace
+
+    flow = SimpleNamespace(remaining=1, phase=claim.Phase.INSTALLING)
+    waiter = asyncio.current_task()
+
+    async def finish():
+        flow.phase = claim.Phase.VERIFIED
+        waiter.cancel()
+        return True
+
+    assert await cli_claim._wait(finish(), flow, "Confirming")
