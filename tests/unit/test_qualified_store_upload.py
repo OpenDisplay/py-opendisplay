@@ -631,7 +631,7 @@ async def test_rendered_upload_stops_before_start_on_failure(monkeypatch, failur
             monkeypatch.setattr(qualified_upload, "prepare_multipass", lambda image, *_args, **_kw: (b"", image))
             error, match = ImageEncodingError, "renderer returned"
         elif failure == "session":
-            device._channel.session.timeout_s = 60
+            device._channel.session.established_at -= 3200
             error, match = AuthenticationRequiredError, "insufficient time"
         else:
             error, match = ProtocolError, "changed during rendering"
