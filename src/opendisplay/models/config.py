@@ -169,10 +169,11 @@ class SystemConfig:
         if not 0 <= (mask := self.sleep_hold_high) <= 0xFF:
             raise ValueError("sleep_hold_high must be a uint8 mask")
         hold = bytes(self.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask])
-        packed = (self.reserved if len(self.reserved) > 6 else hold + self.reserved)[:15].ljust(15, b"\x00")
-        if packed[:9] != hold and (mask or any(pin not in (0, 0xFF) for pin in self.sleep_hold_pins)):
+        if len(self.reserved) <= 6:
+            return hold + self.reserved.ljust(6, b"\x00")
+        if self.reserved[:9].ljust(9, b"\x00") != hold and (mask or any(pin not in (0, 0xFF) for pin in hold[:8])):
             raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
-        return packed
+        return self.reserved[:15].ljust(15, b"\x00")
 
 
 @dataclass
