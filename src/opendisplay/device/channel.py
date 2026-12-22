@@ -323,19 +323,6 @@ class SecureChannel:
         finally:
             self._guard = None
 
-    @contextmanager
-    def before_next_write(self, action: Callable[[], None]) -> Iterator[None]:
-        """Run ``action`` once, just before the first :meth:`write` in this block reaches the transport.
-
-        It does not run when nothing gets that far, such as when the re-authentication before
-        the command fails.
-        """
-        self._before_next_write = action
-        try:
-            yield
-        finally:
-            self._before_next_write = None
-
     async def prepare_session(self) -> None:
         """Renew a session if needed before beginning a pinned transaction."""
         await self._reauthenticate_if_needed()
@@ -352,6 +339,19 @@ class SecureChannel:
             raise AuthenticationRequiredError(
                 "The session has insufficient time for multi-pass image storage. Start a fresh authenticated attempt"
             )
+
+    @contextmanager
+    def before_next_write(self, action: Callable[[], None]) -> Iterator[None]:
+        """Run ``action`` once, just before the first :meth:`write` in this block reaches the transport.
+
+        It does not run when nothing gets that far, such as when the re-authentication before
+        the command fails.
+        """
+        self._before_next_write = action
+        try:
+            yield
+        finally:
+            self._before_next_write = None
 
     def _check_guard(self) -> None:
         if self._retired:
