@@ -271,6 +271,16 @@ async def test_ident_older_than_the_slot_family_is_unsupported(fake_transport) -
     assert fake.written == [_H("00 46")]
 
 
+async def test_first_flash_info_timeout_with_supported_ident(fake_transport) -> None:
+    timeout = BLETimeoutError("No FLASH_INFO reply")
+    fake = fake_transport([_ident(4), timeout])
+    async with _device(fake) as dev:
+        await dev.read_ident()
+        with pytest.raises(BLETimeoutError) as error:
+            await dev.flash_info()
+    assert error.value is timeout
+
+
 async def test_sec2_record_refusal_does_not_mark_the_store_unsupported(fake_transport) -> None:
     fake = fake_transport(_sealed(_H("ff 47 00")))
     async with _device(fake) as dev:
