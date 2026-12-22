@@ -166,7 +166,10 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
         return _usb_port(request, args)
     if isinstance(request, rq.NeedConfig):
         path = args.config or _input("A config JSON to start from (Config Builder export): ").strip()
-        return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
+        try:
+            return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
+        except ValueError as exc:
+            raise SetupError(f"Cannot read config file: {exc}") from exc
     if isinstance(request, rq.NeedClaimSelection):
         return _ask(f"Select display {request.uid} and draw a new claim code? [y/N] ")
     if isinstance(request, rq.NeedClaimCode):
