@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import math
+import time
 import zlib
 
 import pytest
 from PIL import Image
 from test_drive_write import _config_reply
 from test_qualified_store_upload import (
+    _DIRECTORY,
     _FLAGS,
     _H,
+    _IDENT,
     _commands,
     _info,
     _prepared_named,
@@ -22,12 +25,27 @@ from test_qualified_store_upload import (
 
 from opendisplay import AuthenticationRequiredError, ProtocolError
 from opendisplay.device import qualified_upload
+from opendisplay.device.channel import LegacySession
 from opendisplay.device.named_store import NamedStorePayload
 from opendisplay.encoding.multipass import SCHEME_BWRY16
 from opendisplay.models.stores import StoreFlag
 from opendisplay.protocol import ENCRYPTED_CHUNK_SIZE
 
 _LARGE = 600_000
+_PROBE_REPLY = _H("FF 58 01 05")
+
+
+class PlainLegacySession(LegacySession):
+    """A 2.x session without its encryption, so that the fake transport can answer it."""
+
+    def seal(self, frame: bytes) -> bytes:
+        return frame
+
+    def is_sealed(self, raw: bytes) -> bool:
+        return True
+
+    def open(self, raw: bytes) -> bytes:
+        return raw
 
 
 def _large_upload(monkeypatch, size: int, *, stride: int = 4096, sent: bool = False):
@@ -108,3 +126,40 @@ async def test_transfer_slower_than_planned_stops_before_the_session_expires(mon
             await _store(device, ref, progress_callback=stall)
         ble.disconnect.assert_awaited_once()
     assert sum(command[:2] == _H("00 71") for command in _commands(ble)) == 10
+
+
+@pytest.mark.parametrize(
+    ("age", "timeout", "error", "match"),
+    [
+        (0, 60, ProtocolError, "too large for the display's session"),
+        (3000, 3600, AuthenticationRequiredError, "fresh authenticated attempt"),
+    ],
+    ids=["too-short", "aged"],
+)
+async def test_legacy_session_gets_the_same_answers(monkeypatch, age, timeout, error, match) -> None:
+    config, _ = _prepared_named()
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    device, ble = _setup()
+    config_reply = _config_reply(config)
+    details = [_qualified_detail(slot) for slot in (1, 2, 3)]
+    ble.read_response.side_effect = [
+        _IDENT,
+        _DIRECTORY,
+        info,
+        _PROBE_REPLY,
+        info,
+        config_reply,
+        config_reply,
+        *details,
+    ]
+    async with device:
+        channel = device._channel
+        channel.session = PlainLegacySession(bytes(16), bytes(8), established_at=time.monotonic() - age)
+        monkeypatch.setattr(channel, "_session_timeout", lambda: timeout)
+        await device.stores.discover()
+        ref = (await device.stores.info(2)).ref
+        assert ref is not None
+        with pytest.raises(error, match=match) as failure:
+            await _store(device, ref)
+        assert type(failure.value) is error
+    assert not any(call.args[0][:3] == _H("00 58 08") for call in ble.write_command.await_args_list)

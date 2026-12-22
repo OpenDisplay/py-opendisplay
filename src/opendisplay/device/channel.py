@@ -14,6 +14,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Protocol
 
 from ..crypto import (
@@ -85,6 +86,20 @@ _CONFIG_OR_BOOT_WRITES = frozenset(
         CommandCode.REBOOT,
     )
 )
+
+
+# What a caller needs after opening a session and before START: discovery, rendering, compression.
+_SESSION_SETUP_SECONDS = 60.0
+
+
+class SessionFit(Enum):
+    """Whether work that cannot renew its session fits in it."""
+
+    FITS = "fits"
+    AGED = "aged"
+    """Too little time is left, but a new session would have enough."""
+    TOO_SHORT = "too short"
+    """Not even a new session would have enough time."""
 
 
 class Session(Protocol):
@@ -326,14 +341,29 @@ class SecureChannel:
         """Renew a session if needed before beginning a pinned transaction."""
         await self._reauthenticate_if_needed()
 
+    def _session_lifetime(self, legacy_timeout: int | None = None) -> int:
+        """Seconds the current session lives from its handshake, or 0 without a limit."""
+        lifetime: int | None = getattr(self.session, "timeout_s", None)
+        if lifetime is None:
+            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
+        return lifetime
+
+    def session_fit(self, needed: float) -> SessionFit:
+        """Compare ``needed`` seconds with the time before the proactive renewal boundary."""
+        session, lifetime = self.session, self._session_lifetime()
+        if session is None or not lifetime:
+            return SessionFit.FITS
+        usable = lifetime * 0.9
+        if session.established_at + usable - time.monotonic() > needed:
+            return SessionFit.FITS
+        return SessionFit.AGED if needed + _SESSION_SETUP_SECONDS < usable else SessionFit.TOO_SHORT
+
     def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
         """Require enough session lifetime before the proactive renewal boundary."""
         session = self.session
         if session is None:
             return
-        lifetime = getattr(session, "timeout_s", None)
-        if lifetime is None:
-            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
+        lifetime = self._session_lifetime(legacy_timeout)
         if lifetime and session.established_at + lifetime * 0.9 - time.monotonic() <= needed:
             raise AuthenticationRequiredError(
                 "The session has insufficient time for multi-pass image storage. Start a fresh authenticated attempt"

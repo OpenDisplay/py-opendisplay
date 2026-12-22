@@ -29,6 +29,8 @@ from ..protocol.slots import (
     validate_named_store_end_response,
 )
 from ..protocol.stores import STORE_PAGE_MAX, build_store_write_start_command, parse_store_write_start
+from .budget import upload_seconds
+from .channel import SessionFit
 from .imaging import prepare_multipass
 from .named_store import (
     NAMED_STORE_ACK_TIMEOUT,
@@ -54,11 +56,6 @@ if TYPE_CHECKING:
     from .channel import SecureChannel
     from .facade import OpenDisplayDevice
     from .upload import Uploader
-
-# Planning rate for one DATA write and its ACK; the 90 s ACK timeout is a worst case, not a rate.
-# The firmware's hardware log has 7,600 B sent this way in 3.6 s, about 0.1 s per chunk, which also
-# matches two 45 ms connection intervals. Doubled for proxies and retransmissions.
-_DATA_CHUNK_SECONDS = 0.2
 
 
 class QualifiedUploadCommands:
@@ -296,20 +293,13 @@ class QualifiedUploadCommands:
         start_timeout = raw_erase_timeout(info.stride_bytes, 4096)
         chunk = self._channel.direct_chunk_size(frame)
         if render_plan is not None and chunk > 0:
-            # START, DATA, one DATA stall or every later stride's erase, END, commit and verification.
-            needed = (
-                start_timeout
-                + math.ceil(len(payload) / chunk) * _DATA_CHUNK_SECONDS
-                + max(NAMED_STORE_ACK_TIMEOUT, raw_erase_timeout((identity.passes - 1) * info.stride_bytes, 4096))
-                + NAMED_STORE_ACK_TIMEOUT
-                + NAMED_STORE_COMMIT_TIMEOUT
-                + self._device.TIMEOUT_ACK
+            needed = upload_seconds(
+                len(payload), chunk, start_timeout, later_erase_bytes=(identity.passes - 1) * info.stride_bytes
             )
-            lifetime = getattr(self._channel.session, "timeout_s", 0)
-            if lifetime and needed >= lifetime * 0.9:
+            if self._channel.session_fit(needed) is SessionFit.TOO_SHORT:
                 raise ProtocolError(
                     f"The image is too large for the display's session: storing {len(payload)} bytes may take "
-                    f"{math.ceil(needed)} s, but even a new session allows only {int(lifetime * 0.9)} s. "
+                    f"{math.ceil(needed)} s, longer than even a new session has left after preparing the image. "
                     "Use a smaller image or raise session_timeout_seconds in the display's config"
                 )
             self._channel.require_session_budget(needed)
