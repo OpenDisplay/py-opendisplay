@@ -211,7 +211,7 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     assert end == _H("00 72 00")
     assert verify == _H("00 58 04") + _REF + _SLOT
     waits = [call.kwargs["timeout"] for call in ble.read_response.await_args_list[-5:-1]]
-    assert waits == pytest.approx([20.0 if restart else 38.8, 90, 90, 130])
+    assert waits == pytest.approx([20.4 if restart else 38.8, 90, 90, 130])
 
 
 @pytest.mark.parametrize(
