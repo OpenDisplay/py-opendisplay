@@ -14,7 +14,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
-from claim_cli import NAME, claim_peer, patch_cli, run_cli
+from claim_cli import NAME, claim_peer
+from claim_cli import patch_cli as _patch
+from claim_cli import run_cli as _run
 from refdevice import ClaimPeer, RefDevice
 
 from opendisplay import cli_claim, cli_sec2, cli_setup
@@ -47,7 +49,7 @@ def peer(monkeypatch):
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 def test_claim_with_two_corrections(answers, peer, tmp_path, capsys, caplog, argv):
     answers.extend(["12", "000000", "000001", "004 729"])
-    run_cli(tmp_path, *argv)
+    _run(tmp_path, *argv)
     assert peer.claimed and peer.attempts == 3
     assert peer.events.count("start") == peer.events.count("draw") == 1
     assert peer.handshake_starts >= 1
@@ -65,16 +67,16 @@ def test_claim_with_two_corrections(answers, peer, tmp_path, capsys, caplog, arg
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 def test_claim_reads_only_one_line(monkeypatch, peer, tmp_path, argv):
     monkeypatch.setattr(sys, "stdin", io.StringIO("004729\nnext answer\n"))
-    run_cli(tmp_path, *argv)
+    _run(tmp_path, *argv)
     assert peer.claimed and peer.attempts == 1
     assert input() == "next answer"
 
 
 def test_claim_again_verifies_existing_owner(answers, peer, tmp_path, capsys):
     answers.extend(["004729"])
-    run_cli(tmp_path, "claim")
+    _run(tmp_path, "claim")
     capsys.readouterr()
-    run_cli(tmp_path, "claim")
+    _run(tmp_path, "claim")
     assert peer.events.count("start") == 1 and peer.handshake_starts == 2
     assert "already claimed" in capsys.readouterr().err
 
@@ -82,7 +84,7 @@ def test_claim_again_verifies_existing_owner(answers, peer, tmp_path, capsys):
 def test_three_mismatches(answers, peer, tmp_path, capsys):
     answers.extend(["000000", "000001", "000002"])
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim")
+        _run(tmp_path, "claim")
     assert peer.attempts == 3 and not peer.claimed
     assert "No attempts left" in capsys.readouterr().err
 
@@ -95,7 +97,7 @@ def test_cancel_at_prompt(monkeypatch, peer, tmp_path, argv, error, capsys):
 
     monkeypatch.setattr("builtins.input", cancel)
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, *argv)
+        _run(tmp_path, *argv)
     assert "Claim cancelled" in capsys.readouterr().err
     assert peer.events == ["start", "draw"] and peer.attempts == 0
 
@@ -104,7 +106,7 @@ def test_restart_verifies_pending_owner_without_start(answers, peer, tmp_path, c
     peer.fail_auth = True
     answers.extend(["004729"])
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim")
+        _run(tmp_path, "claim")
     out = capsys.readouterr().err
     assert "Ownership unconfirmed" in out and "Display claimed" not in out
     assert JsonFileKeyStore(tmp_path / "keys.json").pending_claims(peer.uid)
@@ -139,9 +141,9 @@ assert not peer.events and peer.handshake_starts == 1
 def test_old_firmware_never_uses_legacy_claim(monkeypatch, tmp_path, capsys):
     device = RefDevice()
     device.direct_ble = True
-    patch_cli(monkeypatch, device)
+    _patch(monkeypatch, device)
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim")
+        _run(tmp_path, "claim")
     assert all(frame[:2] != b"\0U" for frame in device.written)
     assert not device.claimed
 
@@ -150,7 +152,7 @@ def test_old_firmware_never_uses_legacy_claim(monkeypatch, tmp_path, capsys):
 def test_direct_ble_required(peer, tmp_path, route):
     peer.direct_ble = route
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim")
+        _run(tmp_path, "claim")
     assert peer.events == []
 
 
@@ -158,9 +160,9 @@ def test_rotate_key_replaces_the_stored_key(monkeypatch: pytest.MonkeyPatch, tmp
     device = RefDevice(k_dev=b"\x01" * 16)
     store = JsonFileKeyStore(tmp_path / "keys.json")
     store.promote(NAME, device.k_dev, uid=device.uid)  # type: ignore[arg-type]
-    patch_cli(monkeypatch, device)
+    _patch(monkeypatch, device)
 
-    run_cli(tmp_path, "rotate-key")
+    _run(tmp_path, "rotate-key")
 
     assert device.k_dev != b"\x01" * 16
     assert store.keys_to_try(NAME) == [device.k_dev]
@@ -170,24 +172,24 @@ def test_unclaim_asks_first_and_forgets_the_key(monkeypatch: pytest.MonkeyPatch,
     device = RefDevice(k_dev=b"\x02" * 16)
     store = JsonFileKeyStore(tmp_path / "keys.json")
     store.promote(NAME, device.k_dev, uid=device.uid)  # type: ignore[arg-type]
-    patch_cli(monkeypatch, device)
+    _patch(monkeypatch, device)
     monkeypatch.setattr(cli_sec2, "_input", lambda prompt: "n")
 
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "unclaim")
+        _run(tmp_path, "unclaim")
     assert device.claimed
 
-    run_cli(tmp_path, "unclaim", "--yes")
+    _run(tmp_path, "unclaim", "--yes")
     assert not device.claimed and store.keys_to_try(NAME) == []
 
 
 def test_a_claimed_device_without_a_known_key_is_explained(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    patch_cli(monkeypatch, RefDevice(k_dev=b"\x03" * 16))
+    _patch(monkeypatch, RefDevice(k_dev=b"\x03" * 16))
 
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "rotate-key")
+        _run(tmp_path, "rotate-key")
 
     assert "factory-reset" in " ".join(capsys.readouterr().err.split())
 
@@ -218,7 +220,7 @@ def test_exit_during_paused_promotion(answers, peer, tmp_path, capsys, argv, ope
     answers.append("004729")
     try:
         with pytest.raises(SystemExit):
-            run_cli(tmp_path, *argv)
+            _run(tmp_path, *argv)
         assert entered.is_set() and not finished.is_set()
         # Windows keeps the temporary file locked until fsync returns.
         # Check cleanup after release below, and recovery on both sides.
@@ -256,7 +258,7 @@ def _exit_stalled(directory, operation, *argv):
 
         patch.setattr(device, "read_response", invalid)
         patch.setattr(JsonFileKeyStore, "discard_claim", stall_discard)
-        run_cli(Path(directory), *argv)
+        _run(Path(directory), *argv)
         return
 
     module = tempfile if operation == "mkstemp" else os
@@ -286,7 +288,7 @@ def _exit_stalled(directory, operation, *argv):
         return original(*args, **kwargs)
 
     patch.setattr(module, operation, pause)
-    run_cli(Path(directory), *argv)
+    _run(Path(directory), *argv)
 
 
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
@@ -327,8 +329,8 @@ def test_setup_requires_fresh_selection_after_resume(monkeypatch, answers, peer,
     monkeypatch.setattr(cli_setup, "_input", select)
     args = ("setup", "--claim", "--state-file", str(tmp_path / "setup.json"))
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, *args)
-    run_cli(tmp_path, *args)
+        _run(tmp_path, *args)
+    _run(tmp_path, *args)
     assert len(prompts) == 2 and all(peer.uid.hex() in prompt for prompt in prompts)
     assert peer.events.count("draw") == 1
 
@@ -336,7 +338,7 @@ def test_setup_requires_fresh_selection_after_resume(monkeypatch, answers, peer,
 @pytest.mark.parametrize("argv", [("claim",), ("setup", "--claim")])
 def test_overflow_cannot_submit_truncated_input(answers, peer, tmp_path, argv, capsys):
     answers.extend(["004 729xx", "004729"])
-    run_cli(tmp_path, *argv)
+    _run(tmp_path, *argv)
     assert peer.attempts == 1 and peer.claimed
     assert "Enter six digits" in capsys.readouterr().err
 
@@ -353,7 +355,7 @@ def test_expiry_during_preparing(monkeypatch, answers, peer, tmp_path, argv, cap
 
     monkeypatch.setattr(peer, "read_response", delay)
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, *argv)
+        _run(tmp_path, *argv)
     assert "Preparing" in capsys.readouterr().err and not peer.is_connected
     assert peer.attempts == 0
 
@@ -368,7 +370,7 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
     if action == "--recover":
         store.advance_recovery(store.recovery_step(peer.uid))
         with pytest.raises(SystemExit):
-            run_cli(tmp_path, "claim")
+            _run(tmp_path, "claim")
         assert peer.handshake_starts == 0
     else:
         store.stage_claim(PendingClaim(peer.uid, b"b" * 28, b"y" * 16))
@@ -380,9 +382,9 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
 
         peer.read_response = ambiguous
         with pytest.raises(SystemExit):
-            run_cli(tmp_path, "claim")
+            _run(tmp_path, "claim")
         peer.read_response = original
-    run_cli(tmp_path, "claim", action, peer.uid.hex())
+    _run(tmp_path, "claim", action, peer.uid.hex())
     assert peer.handshake_starts == (2 if action == "--try-next" else 1) and "start" not in peer.events
     assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
 
@@ -399,7 +401,7 @@ def test_countdown_during_ready_and_confirming(monkeypatch, answers, peer, tmp_p
 
     monkeypatch.setattr(peer, "read_response", delay)
     answers.append("004729")
-    run_cli(tmp_path, *argv)
+    _run(tmp_path, *argv)
     out = capsys.readouterr().err
     assert "179s left   Preparing" in out and "178s left   Confirming" in out
     assert peer.claimed
@@ -422,15 +424,7 @@ def test_exit_without_enter(tmp_path, argv, event, message, terminal):
             stdin = stdout = slave
         child = stack.enter_context(
             subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys; from claim_cli import blocked_prompt; blocked_prompt(*sys.argv[1:])",
-                    str(tmp_path),
-                    event,
-                    *argv,
-                ],
-                cwd=Path(__file__).parent,
+                [sys.executable, Path(__file__).with_name("claim_cli.py"), "blocked", tmp_path, event, *argv],
                 stdin=stdin,
                 stdout=stdout,
                 stderr=subprocess.PIPE,
@@ -499,7 +493,7 @@ def test_cancellation_with_stalled_disconnect(answers, peer, tmp_path, monkeypat
     elif phase == "input":
         answers.append(cancel)
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, *argv)
+        _run(tmp_path, *argv)
     assert stalls == [True] and reported[0] < deadline + 0.5 and not peer.is_connected
     assert ("Ownership unconfirmed" in capsys.readouterr().err) == (phase == "finish")
     store = JsonFileKeyStore(tmp_path / "keys.json")
@@ -517,14 +511,14 @@ def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
         store.recovery_step(peer.uid)
     before = store.path.read_bytes()
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim", "--try-next", peer.uid.hex())
+        _run(tmp_path, "claim", "--try-next", peer.uid.hex())
     assert store.path.read_bytes() == before and peer.handshake_starts == 0
 
 
 @pytest.mark.parametrize("uid", ["short", "0000000000000000", "current"])
 def test_invalid_recovery_never_draws(peer, tmp_path, uid):
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim", "--recover", peer.uid.hex() if uid == "current" else uid)
+        _run(tmp_path, "claim", "--recover", peer.uid.hex() if uid == "current" else uid)
     assert not peer.handshake_starts and "start" not in peer.events
 
 
@@ -558,5 +552,5 @@ def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(peer, "connect", timeout)
     with pytest.raises(SystemExit):
-        run_cli(tmp_path, "claim")
+        _run(tmp_path, "claim")
     assert "Claim timed out" in capsys.readouterr().err and not peer.written

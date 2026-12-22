@@ -1,4 +1,4 @@
-"""Run the claim commands against the reference device, also from the child processes tests start."""
+"""Run claim commands against the reference device in tests and their subprocesses."""
 
 from __future__ import annotations
 
@@ -90,3 +90,17 @@ def blocked_prompt(directory, event, *argv):
 
     patch.setattr(cli_claim, "_input", waiting)
     run_cli(Path(directory), *argv)
+
+
+if __name__ == "__main__":
+    mode, directory, *args = sys.argv[1:]
+    if mode == "pipe":
+        claim_peer(pytest.MonkeyPatch())
+        run_cli(Path(directory), *args)
+        print(input())  # The next line must still be available after the claim.
+    else:
+        if mode == "console":
+            # Keep stdin and stdout attached to the new Windows console.
+            sys.stderr = open(Path(directory) / "stderr.txt", "w", encoding="utf-8", buffering=1)
+            assert sys.stdin.isatty()
+        blocked_prompt(directory, *args)
