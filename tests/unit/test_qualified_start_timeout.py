@@ -94,3 +94,22 @@ async def test_rendered_card_upload_budgets_the_reservation_in_the_session() -> 
                 ref, 1, Image.new("RGB", (1600, 1200)), mode="colour16", dither_mode=DitherMode.NONE
             )
     assert not any(command.startswith(_START) for command in _commands(ble))
+
+
+async def test_named_card_start_counts_the_longer_multipass_header() -> None:
+    # Three 2720-byte passes: with 32 bytes added they fill two 4 KiB units exactly. The file has a
+    # 40-byte header, so its last 8 bytes need a third.
+    size = (160, 68)
+    display = replace(ALPHA.displays[0], pixel_width=size[0], pixel_height=size[1], rotation=0, transmission_modes=1)
+    frames = _frames(replace(ALPHA, displays=[display]), Image.new("RGB", size))
+    assert len(frames) + 32 == 2 * 4096
+    info = _sized_info(len(frames) // 3, StoreBackend.SD)
+    device, ble = _setup(
+        info, _config_reply(replace(ALPHA, displays=[display])), _qualified_detail(1), _LOST, info=info
+    )
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(OpenDisplayTimeoutError, match="no START reply"):
+            await device.stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16, compressed=True)
+    assert _commands(ble)[-1].startswith(_START)
+    assert ble.read_response.await_args.kwargs["timeout"] == pytest.approx(3 * 0.4 + 20)

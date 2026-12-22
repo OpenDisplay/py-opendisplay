@@ -130,7 +130,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=_start_timeout(info, len(data), info.erase_bytes),
+                start_timeout=_start_timeout(info, len(data) + _SD_STRIDE_EXTRA, info.erase_bytes),
             )
 
     async def _ordinary_guard(
@@ -299,7 +299,7 @@ class QualifiedUploadCommands:
         guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
         frame, _ = await self._frame_budget()
         # A raw marked START erases one stride. Later strides are charged to DATA or END (0x0085).
-        start_timeout = _start_timeout(info, total, 4096)
+        start_timeout = _start_timeout(info, total + _ODF2_HEADER_SIZE, 4096)
         chunk = self._channel.direct_chunk_size(frame)
         if render_plan is not None and chunk > 0:
             # Allow one second per DATA chunk plus START, a DATA stall, END, commit and verification.
@@ -469,11 +469,17 @@ async def _compress(data: bytes) -> bytes:
     return await asyncio.to_thread(compress_image_data, data, window_bits=FIRMWARE_ZLIB_WINDOW_BITS)
 
 
-def _start_timeout(info: StoreInfo, total: int, erase_bytes: int) -> float:
-    """Allow one raw stride erase, or the card file reservation for all ``total`` frame bytes."""
+# START on a card reserves the whole file, and INFO reports no stride to size it by. An ordinary
+# file counts as FLASH_INFO's stride does, frame + 32 (0x0047); a multi-pass one is its header and
+# every pass (§ 12.4). Both round up to 4 KiB.
+_SD_STRIDE_EXTRA = 32
+_ODF2_HEADER_SIZE = 40
+
+
+def _start_timeout(info: StoreInfo, sd_bytes: int, erase_bytes: int) -> float:
+    """Allow one raw stride erase, or the reservation of ``sd_bytes`` on a card."""
     if info.backend == StoreBackend.SD:
-        # INFO reports no card stride. FLASH_INFO sizes one as frame + 32 in 4 KiB units (0x0047).
-        return raw_erase_timeout(total + 32, 4096)
+        return raw_erase_timeout(sd_bytes, 4096)
     return raw_erase_timeout(info.stride_bytes, erase_bytes)
 
 
