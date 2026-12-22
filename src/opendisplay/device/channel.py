@@ -348,15 +348,18 @@ class SecureChannel:
             lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
         return lifetime
 
-    def session_fit(self, needed: float) -> SessionFit:
-        """Compare ``needed`` seconds with the time before the proactive renewal boundary."""
+    def session_fit(self, needed: float, *, setup: float = _SESSION_SETUP_SECONDS) -> SessionFit:
+        """Compare ``needed`` seconds with the time before the proactive renewal boundary.
+
+        ``setup`` is what the caller may spend in a new session before that work starts.
+        """
         session, lifetime = self.session, self._session_lifetime()
         if session is None or not lifetime:
             return SessionFit.FITS
         usable = lifetime * 0.9
         if session.established_at + usable - time.monotonic() > needed:
             return SessionFit.FITS
-        return SessionFit.AGED if needed + _SESSION_SETUP_SECONDS < usable else SessionFit.TOO_SHORT
+        return SessionFit.AGED if needed + setup < usable else SessionFit.TOO_SHORT
 
     def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
         """Require enough session lifetime before the proactive renewal boundary."""

@@ -129,6 +129,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._device = device
         self._link: tuple[SecureChannel, tuple[int, object], int] | None = None
         self._session: Session | None = None
+        self._renewed_session: Session | None = None  # Renewed for an upload that has not started yet.
         self._directory: StoreDirectory | None = None
         self._issued: WeakValueDictionary[int, StoreRef] = WeakValueDictionary()
         self._prepared: StoreInitialization | None = None
@@ -174,6 +175,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 # The pin is off again. The device's bindings end with the session.
                 self._invalidate()
                 await channel.renew_session()
+                self._renewed_session = channel.session
                 raise StoreDiscoveryRequiredError(
                     "The session had too little time left for this upload and was renewed. Nothing was stored. "
                     "Discover the stores again and repeat the upload with the new reference"

@@ -122,23 +122,24 @@ async def test_discovery_and_upload_leave_a_usable_session_alone(age: int) -> No
     assert _starts(ble) == 1
 
 
-@pytest.mark.parametrize("age", [5, 100])
-async def test_upload_longer_than_any_session_is_attempted_without_renewing(age: int) -> None:
+@pytest.mark.parametrize(("timeout_s", "age"), [(300, 5), (300, 100), (60, 5)])
+async def test_upload_longer_than_any_session_is_attempted_without_renewing(timeout_s: int, age: int) -> None:
     device, ble = _setup(*_UPLOAD)
     async with device:
         ref = await _ref(device)
-        renewed = _renewable(device._channel, age, timeout_s=300)
+        renewed = _renewable(device._channel, age, timeout_s=timeout_s)
         await device.stores.write(ref, 1, _FRAME)
     assert not renewed
     assert _starts(ble) == 1
 
 
-async def test_short_session_is_renewed_when_start_itself_would_not_fit() -> None:
-    # 300 s is too short for the full estimate at any age. 1 s before the renewal boundary, not even START fits.
+@pytest.mark.parametrize(("timeout_s", "age"), [(300, 269), (60, 53)])
+async def test_short_session_is_renewed_when_start_itself_would_not_fit(timeout_s: int, age: int) -> None:
+    # Too short for the full estimate at any age. 1 s before the renewal boundary, not even START fits.
     device, ble = _setup(*_BEFORE_START)
     async with device:
         ref = await _ref(device)
-        renewed = _renewable(device._channel, 269, timeout_s=300)
+        renewed = _renewable(device._channel, age, timeout_s=timeout_s)
         with pytest.raises(StoreDiscoveryRequiredError, match="was renewed. Nothing was stored"):
             await device.stores.write(ref, 1, _FRAME)
         assert len(renewed) == 1 and ble.is_connected
@@ -152,6 +153,31 @@ async def test_short_session_is_renewed_when_start_itself_would_not_fit() -> Non
         await device.stores.write(new_ref, 1, _FRAME)
         assert len(renewed) == 1
     assert _starts(ble) == 1
+
+
+async def test_slow_rediscovery_does_not_renew_a_short_session_again() -> None:
+    device, ble = _setup(*_BEFORE_START)
+    async with device:
+        ref = await _ref(device)
+        renewed = _renewable(device._channel, 53, timeout_s=60)
+        with pytest.raises(StoreDiscoveryRequiredError):
+            await device.stores.write(ref, 1, _FRAME)
+
+        for uploads in (1, 2):
+            # The first upload is attempted late in the renewed session. Once it has started, the next may renew.
+            ble.write_command.reset_mock()
+            ble.read_response.side_effect = [_IDENT, *_sealed(_DIRECTORY, _info(), *_UPLOAD, *_BEFORE_START)]
+            assert await device.stores.discover() is not None
+            new_ref = (await device.stores.info(2)).ref
+            assert new_ref is not None
+            device._channel.session.established_at = time.monotonic() - 40
+            await device.stores.write(new_ref, 1, _FRAME)
+            assert len(renewed) == uploads
+            assert _starts(ble) == 1
+            with pytest.raises(StoreDiscoveryRequiredError):
+                await device.stores.write(new_ref, 1, _FRAME)
+            assert len(renewed) == uploads + 1
+            assert _starts(ble) == 1
 
 
 async def test_session_that_cannot_be_renewed_still_uploads() -> None:

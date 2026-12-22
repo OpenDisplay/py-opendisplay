@@ -315,9 +315,10 @@ owner session, or changing config. If a `write()` or `write_named()` might
 outlast the current session but would fit in a new one, the library renews the
 session before the upload starts and raises `StoreDiscoveryRequiredError`.
 An upload too long for any session is still attempted, but it renews first if
-too little time is left even to start it. Nothing is stored before a renewal. Discover and inspect again, then repeat the upload with the
-new reference. If a binding becomes stale, inspect the
-new medium before choosing another operation.
+too little time is left even to start it. Nothing is stored before a renewal.
+Discover and inspect again without delay, then repeat the upload with the new
+reference. If a binding becomes stale, inspect the new medium before choosing
+another operation.
 
 A claimed display accepts store changes only from its owner, over a SEC2 BLE session or,
 on firmware with protocol 4.1 or newer, [LAN TLS](discovery-and-connection.md#wifilan-discovery-and-connections).
