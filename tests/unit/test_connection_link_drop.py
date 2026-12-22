@@ -231,3 +231,180 @@ async def test_redraw_wait_reads_only_from_original_link(monkeypatch):
 
     monkeypatch.setattr(connection_module.redraw, "remaining", delayed)
     assert await conn.read_response(0.001) == b"redrawn"
+
+
+def _subscribing_client(subscribing: asyncio.Event | None = None) -> MagicMock:
+    """A connected client; with ``subscribing``, start_notify sets it and never returns."""
+    client = _dropped_client()
+    client.is_connected = True
+    client.clear_cache = AsyncMock()
+    client.services.get_service.return_value.get_characteristic.return_value.properties = []
+
+    async def start(char, callback):
+        if subscribing is not None:
+            subscribing.set()
+            await asyncio.Event().wait()
+
+    async def close():
+        client.is_connected = False
+
+    client.start_notify = AsyncMock(side_effect=start)
+    client.disconnect.side_effect = close
+    return client
+
+
+def _establishes(monkeypatch: pytest.MonkeyPatch, *clients: object) -> AsyncMock:
+    establish = AsyncMock(side_effect=clients)
+    monkeypatch.setattr(connection_module, "establish_connection", establish)
+    return establish
+
+
+@pytest.mark.parametrize("entry", ["transport", "legacy", "device"])
+async def test_connect_timed_out_in_start_notify_closes_the_client(monkeypatch, entry):
+    """No __aexit__ runs for a cancelled __aenter__, so connect() itself must close the link."""
+    import opendisplay
+
+    client = _subscribing_client(asyncio.Event())
+    _establishes(monkeypatch, client)
+    ble_device = MagicMock()
+    link = {
+        "transport": lambda: BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=ble_device),
+        "legacy": lambda: opendisplay.OpenDisplayDevice("AA:BB:CC:DD:EE:FF", ble_device=ble_device),
+        "device": lambda: opendisplay.connect("AA:BB:CC:DD:EE:FF", ble_device=ble_device),
+    }[entry]()
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            async with link:
+                pytest.fail("connected")
+    await connection_module.drain_disconnects(1)
+
+    client.start_notify.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+
+
+async def test_cancelled_connect_does_not_wait_for_the_close_or_touch_the_next_link(monkeypatch):
+    """The close outlives the caller, and reports once; a reconnect meanwhile keeps its own link."""
+    subscribing, release = asyncio.Event(), asyncio.Event()
+    client, replacement = _subscribing_client(subscribing), _subscribing_client()
+
+    async def stop(char):
+        await release.wait()
+
+    client.stop_notify.side_effect = stop
+    _establishes(monkeypatch, client, replacement)
+    notify = MagicMock()
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock(), disconnected_callback=notify)
+    task = asyncio.create_task(conn.connect())
+    await asyncio.wait_for(subscribing.wait(), 1)
+
+    task.cancel()
+    done, _ = await asyncio.wait([task], timeout=0.5)
+    assert task in done and task.cancelled()
+    assert not conn.is_connected
+    notify.assert_called_once_with()
+
+    await conn.connect()
+    release.set()
+    await connection_module.drain_disconnects(1)
+    conn._on_disconnect(client)  # the platform's late report of the old link
+
+    client.disconnect.assert_awaited_once()
+    replacement.disconnect.assert_not_awaited()
+    assert conn._client is replacement and conn.is_connected
+    notify.assert_called_once_with()
+
+
+async def test_second_cancellation_still_closes_the_client(monkeypatch):
+    subscribing = asyncio.Event()
+    client = _subscribing_client(subscribing)
+    _establishes(monkeypatch, client)
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock())
+    task = asyncio.create_task(conn.connect())
+    await asyncio.wait_for(subscribing.wait(), 1)
+
+    task.cancel()
+    while conn.is_connected and not task.done():  # until connect() has handed the client to the background close
+        await asyncio.sleep(0)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await connection_module.drain_disconnects(1)
+
+    client.disconnect.assert_awaited_once()
+
+
+def test_loop_shutdown_after_cancelled_connect_still_closes_the_client(monkeypatch):
+    """asyncio.run() cancels the background close; the disconnect still goes out."""
+    client = _subscribing_client(asyncio.Event())
+
+    async def stalled(char):
+        await asyncio.Event().wait()
+
+    client.stop_notify.side_effect = stalled
+    _establishes(monkeypatch, client)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock()).connect()
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    client.disconnect.assert_awaited_once()
+
+
+async def test_cancelled_retry_closes_each_client_once(monkeypatch):
+    """Cancelled on the second try: the stale-cache client was already dropped, the new one is not."""
+    subscribing = asyncio.Event()
+    stale, client = _subscribing_client(), _subscribing_client(subscribing)
+    stale.start_notify.side_effect = RuntimeError("Invalid handle")
+    _establishes(monkeypatch, stale, client)
+    task = asyncio.create_task(BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock()).connect())
+    await asyncio.wait_for(subscribing.wait(), 1)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await connection_module.drain_disconnects(1)
+
+    stale.disconnect.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+
+
+async def test_cancelled_before_a_client_exists_has_nothing_to_close(monkeypatch):
+    """Until establish_connection returns, bleak owns the client and cleans it up."""
+
+    async def connecting(**kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(connection_module, "establish_connection", connecting)
+    notify = MagicMock()
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock(), disconnected_callback=notify)
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await conn.connect()
+
+    assert conn._client is None
+    notify.assert_not_called()
+
+
+@pytest.mark.parametrize("error", ["Invalid handle", "disconnected"])
+async def test_failed_connect_leaves_no_client(monkeypatch, error):
+    """An ordinary failure, retried (stale cache) or not, closes every client it opened."""
+    from opendisplay.exceptions import BLEConnectionError
+
+    clients = [_subscribing_client() for _ in range(3)]
+    for client in clients:
+        client.start_notify.side_effect = RuntimeError(error)
+    establish = _establishes(monkeypatch, *clients)
+    conn = BLEConnection("AA:BB:CC:DD:EE:FF", ble_device=MagicMock())
+
+    with pytest.raises(BLEConnectionError):
+        await conn.connect()
+
+    assert establish.await_count == (3 if error == "Invalid handle" else 1)
+    for client in clients[: establish.await_count]:
+        client.disconnect.assert_awaited_once()
+    assert conn._client is None
