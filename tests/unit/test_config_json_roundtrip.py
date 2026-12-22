@@ -302,7 +302,7 @@ def test_system_hold_pins_write_zero_pads_short_constructor_tuple(reserved: byte
 
 
 @pytest.mark.parametrize("size", [7, 15, 17])
-@pytest.mark.parametrize(("pins", "high"), [((0,), 0), ((), 0x80)], ids=["explicit-slots", "mask"])
+@pytest.mark.parametrize(("pins", "high"), [((39,), 0), ((), 0x80)], ids=["active-slot", "mask"])
 def test_system_hold_pins_reject_ambiguous_legacy_reserved(size: int, pins: tuple[int, ...], high: int) -> None:
     config = _base_config(displays=[_display()])
     config.system = replace(config.system, reserved=bytes(size), sleep_hold_pins=pins, sleep_hold_high=high)
