@@ -389,7 +389,11 @@ class SecurityView:
             channel.require_link(identity)
             tried += 1
             try:
-                session = await authenticate(self._transport(), step.key, uid, require_link=promotion_check.get())
+                # BLE_CLAIM_SEC2_SPEC.md: after BUSY, "pause on this candidate" and "resume on the next
+                # authorized opportunity with ordinary rate limits". A delayed retry on the same live
+                # connection is one: it waits as any login does and does not move the cursor. If the
+                # display stays busy, the next connection resumes with the same key.
+                session = await self._authenticate(step.key, uid)
             except Sec2UncorrelatedRefusal:
                 promotion_check.get()()
                 await claim_protocol.store_call(store.pause_recovery, step)
