@@ -6,15 +6,17 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final
 
-from ..exceptions import IdentNotSupportedError, InvalidResponseError
+from ..exceptions import IdentNotSupportedError, InvalidResponseError, OpenDisplayTimeoutError
 from ..models.config import FW_FLAG_THIRD_PARTY
 from ..models.firmware import FirmwareVersion
 from ..models.ident import IDENT_MIN_MAJOR
 from ..models.panel_drive import LENGTH_PREFIXED_MIN_TYPE
 from ..models.permissions import check_config_write, flags_for_write
 from ..protocol.actions import added_store_action_steps, edit_action_table_config
+from ..protocol.config_crc import config_crc_needs_uid
 from ..protocol.config_parser import PACKET_TYPE_MANUFACTURER, iter_config_packets
 from ..protocol.config_serializer import calculate_config_crc
+from ..sec2.wire import CMD_SEC_STATUS, parse_sec_status
 
 if TYPE_CHECKING:
     from ..models.actions import ActionEntry, ActionStep
@@ -43,6 +45,24 @@ def warn_flash_config_counts(config: GlobalConfig) -> None:
             "and may use none. Remove all but one.",
             sd_count,
         )
+
+
+async def uid_for_config_crc(device: OpenDisplayDevice, raw: bytes) -> bytes | None:
+    """The display's uid if the CRC of its config cannot be checked without it, and the display tells."""
+    if not config_crc_needs_uid(raw):
+        return None
+    conn = device._conn  # pylint: disable=protected-access
+    try:
+        # Asked once: a second answer would be taken for the reply to the config write. Read past other
+        # frames instead, since a proxy may repeat one of the config read.
+        await conn.write_command(CMD_SEC_STATUS.to_bytes(2, "big"))
+        for _ in range(device.MAX_STRAY_CONFIG_FRAMES + 1):
+            frame = await conn.read_response(timeout=device.TIMEOUT_IDENT)
+            if frame[1:2] == CMD_SEC_STATUS.to_bytes() and frame[0] in (0x00, 0xFF):
+                return parse_sec_status(frame).uid
+    except (OpenDisplayTimeoutError, InvalidResponseError) as err:  # firmware 2.x has no SEC_STATUS
+        _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
+    return None
 
 
 async def _action_config_for_write(device: OpenDisplayDevice, raw: bytes, updated: bytes) -> bytes:
@@ -100,7 +120,8 @@ async def write_action_config(
         qualified_steps = added_store_action_steps(entries or (), updated or ())
         return updated
 
-    updated = edit_action_table_config(raw, capture_qualified_steps)
+    uid = await uid_for_config_crc(device, raw)
+    updated = edit_action_table_config(raw, capture_qualified_steps, uid=uid)
     if updated != raw:
         updated = await _action_config_for_write(device, raw, updated)
         if qualified_steps:
