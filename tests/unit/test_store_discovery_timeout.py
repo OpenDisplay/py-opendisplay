@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 from queue_link import QueueLink
-from test_qualified_stores import _H, _IDENT, _IDENT_REQUEST, _INVENTORY, _LIST, _device
+from test_qualified_stores import _H, _IDENT, _IDENT_REQUEST, _INVENTORY, _LIST
 
 from opendisplay import OpenDisplayConnectionError, OpenDisplayDevice, OpenDisplayTimeoutError, redraw
 
@@ -41,10 +41,11 @@ async def test_a_previous_ident_reply_establishes_support_even_on_older_builds(f
 
 
 @pytest.mark.parametrize("version_reply", [[], [_firmware(3)]], ids=["version", "ident"])
-async def test_missing_expected_reply_requires_reconnection(fake_transport, version_reply) -> None:
-    fake = fake_transport([*version_reply, OpenDisplayTimeoutError, _IDENT, _INVENTORY])
+@pytest.mark.parametrize(("error", "match"), [(OpenDisplayTimeoutError, "Reconnect"), (asyncio.CancelledError, None)])
+async def test_missing_expected_reply_requires_reconnection(fake_transport, version_reply, error, match) -> None:
+    fake = fake_transport([*version_reply, error, _IDENT, _INVENTORY])
     async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as dev:
-        with pytest.raises(OpenDisplayTimeoutError, match="Reconnect"):
+        with pytest.raises(error, match=match):
             await dev.stores.discover()
         assert not fake.is_connected
         with pytest.raises(OpenDisplayConnectionError):
@@ -52,24 +53,17 @@ async def test_missing_expected_reply_requires_reconnection(fake_transport, vers
     assert fake.written == ([_VERSION, _IDENT_REQUEST] if version_reply else [_VERSION])
 
 
-async def test_cancelled_ident_retires_link(fake_transport) -> None:
-    fake = fake_transport([asyncio.CancelledError])
-    async with _device(fake) as dev:
-        with pytest.raises(asyncio.CancelledError):
-            await dev.stores.discover()
-        assert not fake.is_connected
-    assert fake.written == [_IDENT_REQUEST]
-
-
 @pytest.mark.parametrize("prior_ident", [False, True])
 async def test_discovery_waits_out_a_redraw_when_ident_is_expected(prior_ident) -> None:
-    replies = {_VERSION: _firmware(3), _IDENT_REQUEST: _IDENT, _LIST: _INVENTORY}
+    replies = {_IDENT_REQUEST: _IDENT, _LIST: _INVENTORY}
     delay = 0.0
     link = QueueLink(lambda frame: (delay if frame == _IDENT_REQUEST else 0.0, replies[frame]))
     async with OpenDisplayDevice(transport=link, auto_interrogate=False) as dev:
         dev.TIMEOUT_IDENT = 0.05
         if prior_ident:
             await dev.read_ident()
+        else:
+            replies[_VERSION] = _firmware(3)
         delay = 0.2
         redraw.mark_redrawing(*dev._redraw_keys(), allowance=2)
         directory = await dev.stores.discover()

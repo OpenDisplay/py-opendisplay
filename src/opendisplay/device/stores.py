@@ -240,9 +240,8 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         """Check the protocol level before LIST, including on a bare OpenDisplayDevice."""
         device = self._device
         try:
-            # connect() already read the version. A direct caller may have neither
-            # that nor a prior IDENT reply to distinguish legacy silence from a timeout.
-            if device._fw_version is None and not device._expects_ident:  # pylint: disable=protected-access
+            # A direct caller may lack both clues that distinguish legacy silence from a timeout.
+            if device._fw_version is None and device._ident is None:  # pylint: disable=protected-access
                 await device.read_firmware_version()
             ident = await device.read_ident()
         except (IdentNotSupportedError, OpenDisplayTimeoutError) as err:
