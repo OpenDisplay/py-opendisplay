@@ -203,6 +203,11 @@ automatically (unsupported panel, etag mismatch after another client wrote the
 screen, firmware NACK, no previous frame). `state` is mutated in place; persist
 it across processes with `state.to_bytes()` / `PartialState.from_bytes()`.
 
+An upload that fails or is cancelled after it started sending clears `state`, because the
+display may or may not have drawn the image; the next upload is then a full one. If you
+persist `state`, save it after a failed upload too, for example in a `finally` block. An
+upload that fails before anything is sent leaves `state` as it was.
+
 If the fitted panel refuses partial updates as unsupported, the library logs
 the fallback and skips partial STARTs for that connection. If the config
 declares a temperature restriction on partial updates, a later upload can

@@ -42,8 +42,8 @@ from ..models.slots import (
     FlashTemperatureSource,
 )
 from ..models.stores import StoreBackend, StoreInfo
+from ..protocol.config_crc import config_crc_matches
 from ..protocol.config_parser import iter_config_packets, parse_config_response
-from ..protocol.config_serializer import calculate_config_crc
 from .drive_write import mode_scheme
 from .imaging import _bwry_codes, _capabilities_from_config, _gray4_codes
 
@@ -179,12 +179,15 @@ class NamedStorePlan:
                 )
 
 
-def parse_named_store_config(raw_config: bytes) -> GlobalConfig:
-    """Require a complete stored configuration before planning a named write."""
+def parse_named_store_config(raw_config: bytes, uid: bytes | None = None) -> GlobalConfig:
+    """Require a complete stored configuration before planning a named write.
+
+    ``uid`` is the display's, needed to check the CRC of a claimed display's config.
+    """
     config = parse_config_response(raw_config)
     packets = raw_config[3:-2]
     if (
-        calculate_config_crc(raw_config[:-2]) != int.from_bytes(raw_config[-2:], "little")
+        not config_crc_matches(raw_config, uid)
         or config.unparsed_tail
         or sum(len(packet) for _, packet in iter_config_packets(packets)) != len(packets)
     ):

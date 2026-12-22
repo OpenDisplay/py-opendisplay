@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import zlib
 from dataclasses import replace
 from functools import partial
@@ -29,8 +28,7 @@ from ..protocol.slots import (
     validate_named_store_end_response,
 )
 from ..protocol.stores import STORE_PAGE_MAX, build_store_write_start_command, parse_store_write_start
-from .budget import upload_seconds
-from .channel import SessionFit
+from .config_write import uid_for_config_crc
 from .imaging import prepare_multipass
 from .named_store import (
     NAMED_STORE_ACK_TIMEOUT,
@@ -225,7 +223,7 @@ class QualifiedUploadCommands:
             if ident is None:
                 raise ProtocolError("Named writes require a current device identity")
             raw = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
-            config = parse_named_store_config(raw)
+            config = parse_named_store_config(raw, await uid_for_config_crc(self._device, raw))
             plan = NamedStorePlan.from_config(
                 config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
             )
@@ -289,20 +287,8 @@ class QualifiedUploadCommands:
     ) -> FlashSlotDetail:
         guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
         frame, _ = await self._frame_budget()
-        # Marked START erases one stride. Later strides are charged to DATA or END (0x0085).
+        # This timeout bounds the START reply only. Never use predicted transfer time to reject a write.
         start_timeout = raw_erase_timeout(info.stride_bytes, 4096)
-        chunk = self._channel.direct_chunk_size(frame)
-        if render_plan is not None and chunk > 0:
-            needed = upload_seconds(
-                len(payload), chunk, start_timeout, later_erase_bytes=(identity.passes - 1) * info.stride_bytes
-            )
-            if self._channel.session_fit(needed) is SessionFit.TOO_SHORT:
-                raise ProtocolError(
-                    f"The image is too large for the display's session: storing {len(payload)} bytes may take "
-                    f"{math.ceil(needed)} s, longer than even a new session has left after preparing the image. "
-                    "Use a smaller image or raise session_timeout_seconds in the display's config"
-                )
-            self._channel.require_session_budget(needed)
         try:
             await self._send_qualified(
                 ref,
@@ -341,7 +327,7 @@ class QualifiedUploadCommands:
         if ident is None:
             raise ProtocolError("Named writes require a current device identity")
         raw_config = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
-        config = parse_named_store_config(raw_config)
+        config = parse_named_store_config(raw_config, await uid_for_config_crc(self._device, raw_config))
         if not config.displays:
             raise ProtocolError("Named writes require an installed display")
         mode = next(

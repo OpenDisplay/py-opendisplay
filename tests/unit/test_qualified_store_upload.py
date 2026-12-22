@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 import time
 import zlib
@@ -26,11 +27,12 @@ from opendisplay import (
     ProtocolError,
 )
 from opendisplay.device import qualified_upload
-from opendisplay.device.named_store import NamedStoreVerificationError
+from opendisplay.device.named_store import NamedStorePayload, NamedStoreVerificationError
 from opendisplay.encoding.multipass import SCHEME_BWRY16
 from opendisplay.exceptions import StoreRefusedError
 from opendisplay.models.config import GlobalConfig
 from opendisplay.models.stores import StoreBackend, StoreFlag
+from opendisplay.protocol import ENCRYPTED_CHUNK_SIZE
 from opendisplay.sec2.session import Sec2Session, open_h2d
 from opendisplay.transport import BLEConnection
 
@@ -178,8 +180,8 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     )
     async with device:
         ref = await _ref(device)
-        # 90% of 410 s covers a head erase and the transfer, but not three START erases.
-        device._channel.session.timeout_s = 410
+        # Individual reply timeouts may exceed the lifetime of a fast, successful transaction.
+        device._channel.session.timeout_s = 60
         fingerprint = 0x9A02D9FC if restart else None
         if render:
             rendered = await device.stores.store_drive_image(
@@ -613,7 +615,48 @@ async def test_rendered_upload_never_overwrites_an_occupied_slot(backend, state,
     assert _commands(ble)[-1] == _H("00 58 04") + _REF + _SLOT
 
 
-@pytest.mark.parametrize("failure", ["render", "config", "session"])
+@pytest.mark.parametrize("reach_renewal_boundary", [False, True])
+async def test_large_upload_checks_elapsed_session_age_only(monkeypatch, reach_renewal_boundary):
+    config, frames = _prepared_named()
+    payload = NamedStorePayload(bytes(600_000), zlib.crc32(frames), Image.new("RGB", (8, 2)))
+    monkeypatch.setattr(qualified_upload.NamedStorePayload, "render", lambda *_args: payload)
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED, stride=64 * 4096)
+    device, ble = _setup(
+        info,
+        _config_reply(config),
+        _config_reply(config),
+        *(_qualified_detail(slot) for slot in (1, 2, 3)),
+        _start_ack(_H("00 85"), _H("01 03 7f")),
+        *[_H("00 71")] * math.ceil(600_000 / ENCRYPTED_CHUNK_SIZE),
+        _H("00 72"),
+        _H("00 73"),
+        _qualified_detail(
+            1, state=0xFC, role=1, status=0, digest=payload.digest, mode=1, passes=3, scheme=SCHEME_BWRY16
+        ),
+        info=info,
+    )
+    async with device:
+        ref = await _ref(device)
+        device._channel.session.established_at -= 3200  # 40 seconds until proactive renewal
+
+        def progress(sent: int, _total: int) -> None:
+            if reach_renewal_boundary and sent == 10 * ENCRYPTED_CHUNK_SIZE:
+                device._channel.session.established_at -= 50
+
+        upload = device.stores.store_drive_image(
+            ref, 1, Image.new("RGB", (8, 2)), mode="colour16", progress_callback=progress
+        )
+        if reach_renewal_boundary:
+            with pytest.raises(AuthenticationRequiredError, match="renewal"):
+                await upload
+            ble.disconnect.assert_awaited_once()
+        else:
+            await upload
+    sent = sum(len(cmd) - 2 for cmd in _commands(ble) if cmd[:2] == _H("00 71"))
+    assert sent == (10 * ENCRYPTED_CHUNK_SIZE if reach_renewal_boundary else 600_000)
+
+
+@pytest.mark.parametrize("failure", ["render", "config"])
 async def test_rendered_upload_stops_before_start_on_failure(monkeypatch, failure):
     config, _ = _prepared_named()
     other, _ = _prepared_named(streaming=False)
@@ -630,9 +673,6 @@ async def test_rendered_upload_stops_before_start_on_failure(monkeypatch, failur
         if failure == "render":
             monkeypatch.setattr(qualified_upload, "prepare_multipass", lambda image, *_args, **_kw: (b"", image))
             error, match = ImageEncodingError, "renderer returned"
-        elif failure == "session":
-            device._channel.session.established_at -= 3200
-            error, match = AuthenticationRequiredError, "insufficient time"
         else:
             error, match = ProtocolError, "changed during rendering"
         with pytest.raises(error, match=match):

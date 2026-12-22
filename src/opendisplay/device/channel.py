@@ -14,7 +14,6 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Protocol
 
 from ..crypto import (
@@ -86,20 +85,6 @@ _CONFIG_OR_BOOT_WRITES = frozenset(
         CommandCode.REBOOT,
     )
 )
-
-
-# What a caller needs after opening a session and before START: discovery, rendering, compression.
-_SESSION_SETUP_SECONDS = 60.0
-
-
-class SessionFit(Enum):
-    """Whether work that cannot renew its session fits in it."""
-
-    FITS = "fits"
-    AGED = "aged"
-    """Too little time is left, but a new session would have enough."""
-    TOO_SHORT = "too short"
-    """Not even a new session would have enough time."""
 
 
 class Session(Protocol):
@@ -271,6 +256,7 @@ class SecureChannel:
         # Set by whoever opens a SEC2 session: runs a fresh handshake with the same key.
         self.renew: Callable[[], Awaitable[None]] | None = None
         self._guard: Callable[[], None] | None = None
+        self._before_next_write: Callable[[], None] | None = None
         self._generation = 0
         self.configuration_generation = 0
         self._retired = False
@@ -328,7 +314,7 @@ class SecureChannel:
                 raise AuthenticationRequiredError(
                     "The session changed during multi-pass image storage. Start a fresh attempt"
                 )
-            self.require_session_budget(0, legacy_timeout=legacy_timeout())
+            self._check_session_age(legacy_timeout())
 
         check()
         self._guard = check
@@ -341,33 +327,31 @@ class SecureChannel:
         """Renew a session if needed before beginning a pinned transaction."""
         await self._reauthenticate_if_needed()
 
-    def _session_lifetime(self, legacy_timeout: int | None = None) -> int:
-        """Seconds the current session lives from its handshake, or 0 without a limit."""
-        lifetime: int | None = getattr(self.session, "timeout_s", None)
-        if lifetime is None:
-            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
-        return lifetime
-
-    def session_fit(self, needed: float) -> SessionFit:
-        """Compare ``needed`` seconds with the time before the proactive renewal boundary."""
-        session, lifetime = self.session, self._session_lifetime()
-        if session is None or not lifetime:
-            return SessionFit.FITS
-        usable = lifetime * 0.9
-        if session.established_at + usable - time.monotonic() > needed:
-            return SessionFit.FITS
-        return SessionFit.AGED if needed + _SESSION_SETUP_SECONDS < usable else SessionFit.TOO_SHORT
-
-    def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
-        """Require enough session lifetime before the proactive renewal boundary."""
+    def _check_session_age(self, legacy_timeout: int | None) -> None:
+        """Check whether the pinned session has reached its proactive renewal boundary."""
         session = self.session
         if session is None:
             return
-        lifetime = self._session_lifetime(legacy_timeout)
-        if lifetime and session.established_at + lifetime * 0.9 - time.monotonic() <= needed:
+        lifetime = getattr(session, "timeout_s", None)
+        if lifetime is None:
+            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
+        if lifetime and time.monotonic() - session.established_at >= lifetime * 0.9:
             raise AuthenticationRequiredError(
-                "The session has insufficient time for multi-pass image storage. Start a fresh authenticated attempt"
+                "The session reached its renewal threshold during multi-pass image storage. Start a fresh attempt"
             )
+
+    @contextmanager
+    def before_next_write(self, action: Callable[[], None]) -> Iterator[None]:
+        """Run ``action`` once, just before the first :meth:`write` in this block reaches the transport.
+
+        It does not run when nothing gets that far, such as when the re-authentication before
+        the command fails.
+        """
+        self._before_next_write = action
+        try:
+            yield
+        finally:
+            self._before_next_write = None
 
     def _check_guard(self) -> None:
         if self._retired:
@@ -398,7 +382,11 @@ class SecureChannel:
         if frame[:2] in _CONFIG_OR_BOOT_WRITES:
             # A lost write acknowledgement can still mean a new config or boot.
             self.configuration_generation += 1
-        await self.transport.write_command(self._seal(frame), response=response)
+        sealed = self._seal(frame)
+        if (action := self._before_next_write) is not None:
+            self._before_next_write = None
+            action()
+        await self.transport.write_command(sealed, response=response)
         self._check_guard()
 
     async def write_last(self, frame: bytes) -> None:
