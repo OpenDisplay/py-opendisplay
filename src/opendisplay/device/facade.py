@@ -660,14 +660,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     @_serialized
     async def interrogate(self) -> GlobalConfig:
-        """Read device configuration from device.
-
-        Returns:
-            GlobalConfig with complete device configuration
-
-        Raises:
-            ProtocolError: If interrogation fails
-        """
+        """Read the full display configuration, raising ProtocolError if interrogation fails."""
         _LOGGER.debug("Interrogating device %s", self.mac_address)
         tlv_data = await self._read_config_bytes()
 
@@ -687,11 +680,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     @_serialized
     async def read_firmware_version(self) -> FirmwareVersion:
-        """Read firmware version from device.
-
-        Returns:
-            FirmwareVersion dictionary with 'major', 'minor', and 'sha' fields
-        """
+        """Read the firmware major, minor, patch and SHA from the display."""
         _LOGGER.debug("Reading firmware version")
         await self._conn.write_command(build_read_fw_version_command())
         # Skip late/duplicate frames from other commands (e.g. READ_CONFIG).
@@ -712,6 +701,12 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         )
         return self._fw_version
 
+    @property
+    def _expects_ident(self) -> bool:
+        """A previous reply or the firmware version tells us READ_IDENT should answer."""
+        firmware = self._fw_version
+        return self._ident is not None or (firmware is not None and firmware["major"] >= IDENT_MIN_MAJOR)
+
     @_serialized
     async def read_ident(self) -> DeviceIdent:
         """Read the plaintext device identity (0x0046) before or after authentication.
@@ -725,7 +720,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         """
         await self._conn.write_command(build_read_ident_command())
         try:
-            with redraw.no_wait():  # older firmware answers with silence
+            with nullcontext() if self._expects_ident else redraw.no_wait():
                 response = await read_matching_echo(
                     self._conn.read_response,
                     CommandCode.READ_IDENT,

@@ -59,7 +59,9 @@ Python cannot guarantee erasure of immutable temporary values.
 Ordinary UID-based owner login and atomic updates via `owner_update` work
 without recovery support. Custom claim stores must persist the recovery pass, cursor and revision through
 `recovery_step`, `pause_recovery`, `advance_recovery` and `confirm_recovery`.
-A paused-only lookup requires an existing pause on the current record. Advance
+The store selects all eligible credentials, including saved rotations and imports.
+Login stops when the store reports exhaustion. A paused-only lookup requires
+an existing pause on the current record. Advance
 clears that pause. Confirmation retires the pass in the same save as the key and
 returns the verified record index, including any historical name still in use.
 
@@ -118,10 +120,16 @@ async with connect(transport=adapter, key_store=store, claim_selected_at=selecte
 
 After **Ownership unconfirmed**, reconnect with the same store. Never repeat
 installation FINISH. While storage is being checked, wait for a later connection.
-On a claimed display the file store resumes its saved pass through the active
-owner and newest pending credentials. Only a matching FINISH refusal advances
-the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
-to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
+On a claimed display the file store tries the active owner, then pending claims
+newest first, then saved rotations and imports. It checks the UID record and
+eligible display names, skipping names bound to another UID. Each connection
+tries at most three keys. Reconnect to continue where the previous connection
+stopped. Only a matching FINISH refusal advances the cursor automatically.
+
+After exhaustion, a newly imported key can still be tried on reconnect. Refused
+keys stay in the store and require an explicit restart to try again.
+Use `opendisplay claim --device ADDRESS --recover UID` to resume or explicitly
+restart an exhausted pass. Use `--try-next UID` instead
 after an ordinary AUTH_FAILED reply that could not be matched to FINISH. This
 requires BLE and skips only the paused credential without deleting
 it. UID is the full 16 hex digits.

@@ -87,6 +87,10 @@ _CONFIG_OR_BOOT_WRITES = frozenset(
 )
 
 
+class FrameLimitError(ProtocolError):
+    """Too many unexpected frames arrived while a response was still outstanding."""
+
+
 class Session(Protocol):
     """An established security session: how frames are wrapped and what that costs."""
 
@@ -524,7 +528,7 @@ class SecureChannel:
             _LOGGER.warning("Discarding an unsealed %d-byte frame the session does not allow", len(raw))
             if len(raw) >= 3 and raw[0] == 0xFF:
                 discarded_refusal = raw[:8]
-        raise ProtocolError(f"More than {_MAX_DISCARDED_FRAMES} frames were discarded while waiting for an answer")
+        raise FrameLimitError(f"More than {_MAX_DISCARDED_FRAMES} frames were discarded while waiting for an answer")
 
     def response_overhead(self) -> int:
         """Number of envelope bytes added to an encrypted application response."""

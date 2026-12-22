@@ -1349,7 +1349,9 @@ class Uploader:
             )
             read_timeout = self._timeouts.TIMEOUT_PIPE_TAIL_FLUSH if tail_flush else chunk_timeout
             try:
-                resp = await self._channel.read(read_timeout)
+                # START was answered. Keep both DATA and tail timeouts short for loss recovery.
+                with redraw.no_wait():
+                    resp = await self._channel.read(read_timeout)
             except OpenDisplayTimeoutError:
                 if stored:
                     raise

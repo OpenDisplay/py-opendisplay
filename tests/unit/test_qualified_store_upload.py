@@ -13,6 +13,7 @@ from PIL import Image
 from test_device_slots import _KEY_D2H, _KEY_H2D, _sealed
 from test_drive_write import ALPHA, _config_reply
 from test_named_store import _detail, _frames
+from test_qualified_stores import _device
 
 from opendisplay import (
     AuthenticationRequiredError,
@@ -78,7 +79,7 @@ def _setup(*responses: bytes | BaseException, info: bytes | None = None) -> tupl
         ble.is_connected = False
 
     ble.disconnect.side_effect = disconnect
-    return OpenDisplayDevice(transport=ble, auto_interrogate=False), ble
+    return _device(ble), ble
 
 
 async def _ref(device: OpenDisplayDevice):

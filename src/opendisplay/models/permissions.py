@@ -69,8 +69,9 @@ OPEN = Permissions(config_write=True, plain_packets_only=False, presets=True, fi
 def flags_apply(firmware: FirmwareVersion, ident: DeviceIdent | None) -> bool:
     """Whether the display's ``firmware_flags`` mean anything.
 
-    Third-party firmware always reports them; OpenDisplay firmware from 0x0043 major 3 on (2.x
-    predates the field). A third-party display's 0x0043 is its own version and is not consulted.
+    Section 11.1(13) requires third-party firmware to report major 3 or later,
+    with its own version in minor.patch. An explicit third-party identity always
+    takes precedence. OpenDisplay 2.x predates the field.
     """
     return (ident is not None and ident.third_party) or firmware["major"] >= _FLAGS_MIN_MAJOR
 
@@ -87,20 +88,12 @@ def permissions_for(firmware: FirmwareVersion, config: GlobalConfig | None, iden
 def _permissions(firmware: FirmwareVersion, stored_flags: int, ident: DeviceIdent | None) -> Permissions:
     third_party = ident is not None and ident.third_party
     read_only = flags_apply(firmware, ident) and bool(stored_flags & FW_FLAG_CONFIG_READ_ONLY)
-    if third_party:
-        return Permissions(
-            config_write=not read_only,
-            plain_packets_only=True,
-            presets=False,
-            firmware_update=False,
-            factory_reset=False,
-        )
     return Permissions(
         config_write=not read_only,
-        plain_packets_only=False,
-        presets=not read_only,
-        firmware_update=True,
-        factory_reset=True,
+        plain_packets_only=third_party,
+        presets=not third_party and not read_only,
+        firmware_update=not third_party,
+        factory_reset=not third_party,
     )
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -109,12 +110,13 @@ class PendingClaim:
 
 @dataclass(frozen=True)
 class RecoveryStep:
-    """One selection from the durable pass. A missing transaction denotes the active owner."""
+    """One selection from the durable pass. The active owner has neither a transaction nor a source."""
 
     uid: bytes
     revision: int
     key: bytes = field(repr=False)
     transaction: bytes | None = field(repr=False)
+    source: str | None = None
 
 
 def _revision(document: dict[str, Any], slot: str) -> int:
@@ -570,6 +572,39 @@ class JsonFileKeyStore(_DocumentKeyStore):
         index = self._owner_index(document, uid)
         return document["devices"][index].get("confirmed") if index else None
 
+    def _saved_keys(
+        self, document: dict[str, Any], uid: bytes, name: str | None
+    ) -> Iterator[tuple[dict[str, Any], bytes]]:
+        """Continue beyond the frozen owner and claims, including imports made after exhaustion."""
+        slot = owner_slot(uid)
+        rows = document.get("pending_claims", {}).get(slot, [])
+        if not rows:
+            return
+        covered = {row["key"] for row in rows}
+        covered.add(self._active(document, uid))
+        refused = set(document["recovery"][slot].get("refused", []))
+        devices = document["devices"]
+        # UID slot first, then legacy records bound to this UID, then an unbound label.
+        indices = [slot, *(i for i, r in devices.items() if not i.startswith("uid:") and r.get("uid") == uid.hex())]
+        if name and not name.startswith("uid:") and name not in indices:
+            indices.append(name)
+        for index in indices:
+            record = devices.get(index)
+            if not record or record.get("uid") not in (None, uid.hex()):
+                continue
+            candidates = sorted(record["candidates"], key=lambda c: c["added"], reverse=True)
+            if record.get("confirmed"):
+                candidates.insert(0, {"key": record["confirmed"], "added": None})
+            for candidate in candidates:
+                if candidate["key"] in covered:
+                    continue
+                key = bytes.fromhex(candidate["key"])
+                # Keep a stable identity across imports and aliases without retaining a
+                # copy of the key after the user forgets the source record.
+                tag = hashlib.sha256(key).hexdigest()
+                if tag not in refused:
+                    yield {"index": index, "added": candidate["added"], "tag": tag}, key
+
     def _step(self, document: dict[str, Any], uid: bytes) -> RecoveryStep | None:
         slot = owner_slot(uid)
         frozen = document.get("recovery", {}).get(slot)
@@ -579,6 +614,12 @@ class JsonFileKeyStore(_DocumentKeyStore):
         if not isinstance(cursor, int) or not 0 <= cursor <= len(ids):
             raise Sec2StorageError("Invalid recovery cursor")
         if cursor == len(ids):
+            saved = frozen.get("saved")
+            if saved:
+                # Revalidate the original source even when this link uses a different label.
+                for selection, saved_key in self._saved_keys(document, uid, saved["index"]):
+                    if selection == saved:
+                        return RecoveryStep(uid, _revision(document, slot), saved_key, None, saved["index"])
             return None
         transaction = ids[cursor]
         if transaction is None:
@@ -592,20 +633,31 @@ class JsonFileKeyStore(_DocumentKeyStore):
             uid, _revision(document, slot), bytes.fromhex(key), bytes.fromhex(transaction) if transaction else None
         )
 
-    def recovery_step(self, uid: bytes, *, restart: bool = False, paused_only: bool = False) -> RecoveryStep | None:
+    def recovery_step(
+        self, uid: bytes, *, restart: bool = False, paused_only: bool = False, name: str | None = None
+    ) -> RecoveryStep | None:
         """Resume at the saved cursor. Only explicit recovery can restart an exhausted pass."""
         with self._locked(wait=False):
             slot = owner_slot(uid)
             document = self._document()
             passes = document.setdefault("recovery", {})
-            if paused_only:
-                if passes.get(slot, {}).get("paused") is not True:
-                    raise Sec2StorageError("No paused FINISH refusal for this display")
-                return self._step(document, uid)
-            if slot in passes:
+            if slot in passes and (not paused_only or passes[slot].get("paused") is True):
                 current = self._step(document, uid)
-                if current is not None or not restart:
+                if current is not None:
                     return current
+            if paused_only:
+                raise Sec2StorageError("No paused FINISH refusal for this display")
+            if slot in passes:
+                saved = next(self._saved_keys(document, uid, name), None)
+                if saved is not None:
+                    selection, key = saved
+                    passes[slot]["saved"] = selection
+                    passes[slot].pop("paused", None)
+                    document["revisions"][slot] += 1
+                    self._save(document)
+                    return RecoveryStep(uid, _revision(document, slot), key, None, selection["index"])
+                if not restart:
+                    return None
             rows = document.get("pending_claims", {}).get(slot, [])
             ids = [row["transaction"] for row in reversed(rows)]
             if self._active(document, uid):
@@ -638,7 +690,18 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 frozen["paused"] = True
             else:
                 frozen.pop("paused", None)
-                frozen["cursor"] += 1
+                frozen.setdefault("refused", []).append(hashlib.sha256(step.key).hexdigest())
+                if step.source is not None:
+                    frozen.pop("saved")
+                else:
+                    # Keep duplicate transactions selectable until a refusal, so an
+                    # explicit discard can still leave the other copy in the pass.
+                    cursor = frozen["cursor"] + 1
+                    frozen["cursor"] = cursor
+                    rows = document.get("pending_claims", {}).get(slot, [])
+                    duplicates = {row["transaction"] for row in rows if row["key"] == step.key.hex()}
+                    ids = frozen["ids"]
+                    ids[cursor:] = [transaction for transaction in ids[cursor:] if transaction not in duplicates]
             document["revisions"][slot] += 1
             self._save(document)
 
@@ -649,7 +712,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
         )
 
     def confirm_recovery(self, step: RecoveryStep) -> str:
-        """Confirm the selected active or pending credential after ordinary authentication."""
+        """Confirm the selected owner, pending claim or saved key after ordinary authentication."""
         return self._confirm(step, recovery=True)
 
     def _confirm(self, step: RecoveryStep, *, recovery: bool) -> str:
@@ -660,6 +723,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             check()
             if step.revision != _revision(document, slot) or (recovery and self._step(document, step.uid) != step):
                 raise Sec2StorageError("Stale claim promotion")
+            devices = document["devices"]
             index = self._owner_index(document, step.uid)
             if step.transaction is not None:
                 rows = document.get("pending_claims", {}).get(slot, [])
@@ -667,13 +731,18 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 if row not in rows:
                     raise Sec2StorageError("Stale claim promotion")
                 rows.remove(row)
-                devices = document["devices"]
                 if index and index != slot:
                     devices[index]["confirmed"] = None
-                record = devices.setdefault(slot, {"name": slot, "candidates": []})
-                record.update(uid=step.uid.hex(), confirmed=step.key.hex())
                 index = slot
-            _invalidate_pass(document, slot, owner_changed=step.transaction is not None)
+            elif step.source is not None:
+                source = devices[step.source]
+                source["candidates"] = [c for c in source["candidates"] if c["key"] != step.key.hex()]
+            owner_changed = step.transaction is not None or step.source is not None
+            if owner_changed:
+                index = index or slot
+                record = devices.setdefault(index, {"name": index, "candidates": []})
+                record.update(uid=step.uid.hex(), confirmed=step.key.hex())
+            _invalidate_pass(document, slot, owner_changed=owner_changed)
             self._save(document)
             if not index or self.uid(index) != step.uid or self.confirmed(index) != step.key:
                 raise Sec2StorageError("Verified owner did not read back")

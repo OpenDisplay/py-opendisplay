@@ -36,9 +36,20 @@ def _device(fake) -> OpenDisplayDevice:  # noqa: ANN001
     return OpenDisplayDevice(transport=fake, auto_interrogate=False)
 
 
-@pytest.mark.parametrize("edit", ["set", "write", "write-empty", "off"])
-async def test_read_only_config_takes_no_action_edit(fake_transport, edit) -> None:
-    stored = _config(_packets(FW_FLAG_CONFIG_READ_ONLY) + (_table(TIMER) if edit == "off" else b""))
+@pytest.mark.parametrize(
+    ("edit", "packets"),
+    [
+        ("set", _packets(FW_FLAG_CONFIG_READ_ONLY)),
+        ("write", _packets(FW_FLAG_CONFIG_READ_ONLY)),
+        ("write-empty", _packets(FW_FLAG_CONFIG_READ_ONLY)),
+        ("off", _packets(FW_FLAG_CONFIG_READ_ONLY) + _table(TIMER)),
+        ("set", _packets(FW_FLAG_CONFIG_READ_ONLY)[24:]),
+        ("set", _packets(FW_FLAG_CONFIG_READ_ONLY)[:48]),
+    ],
+    ids=["set", "write", "write-empty", "off", "missing-system", "missing-display"],
+)
+async def test_read_only_config_takes_no_action_edit(fake_transport, edit, packets) -> None:
+    stored = _config(packets)
     fake = fake_transport([_COUNTS, _read_reply(stored)])
     async with _device(fake) as dev:
         with pytest.raises(ConfigReadOnlyError):
@@ -62,13 +73,20 @@ async def test_third_party_display_takes_no_action_table(fake_transport, known, 
     assert fake.written == ([_IDENT, INFO, READ] if known else [INFO, READ, _IDENT])
 
 
-async def test_repeated_config_before_ident_does_not_allow_a_write(fake_transport) -> None:
-    reply = _read_reply(_config(_packets(FW_FLAG_THIRD_PARTY)))
-    fake = fake_transport([_COUNTS, reply, reply, _THIRD])
+@pytest.mark.parametrize(
+    "packets",
+    [_packets(FW_FLAG_THIRD_PARTY), _packets(FW_FLAG_THIRD_PARTY)[:48]],
+    ids=["complete", "missing-display"],
+)
+@pytest.mark.parametrize("repeat", [False, True], ids=["normal", "duplicate-config-reply"])
+async def test_flagged_config_requires_ident_before_edit(fake_transport, packets, repeat) -> None:
+    reply = _read_reply(_config(packets))
+    fake = fake_transport([_version(3), _COUNTS, reply, *([reply] if repeat else []), _THIRD])
     async with _device(fake) as dev:
+        await dev.read_firmware_version()
         with pytest.raises(NotPermittedError):
             await dev.set_slideshow(_SLIDESHOW)
-    assert fake.written == [INFO, READ, _IDENT]
+    assert fake.written == [_VERSION, INFO, READ, _IDENT]
 
 
 @pytest.mark.parametrize(
@@ -171,25 +189,6 @@ async def test_clearing_the_copied_flag_keeps_every_other_byte(fake_transport) -
         await dev.read_ident()
         await dev.set_slideshow(_SLIDESHOW)
     assert fake.written[3] == _WRITE + _config(packets(0xF0) + _table(TIMER))
-
-
-@pytest.mark.parametrize("missing", [0x01, 0x04])
-async def test_incomplete_config_still_honours_read_only(fake_transport, missing) -> None:
-    packets = _packets(FW_FLAG_CONFIG_READ_ONLY)
-    raw = _config(packets[24:] if missing == 0x01 else packets[:48])
-    fake = fake_transport([_COUNTS, _read_reply(raw)])
-    async with _device(fake) as dev:
-        with pytest.raises(ConfigReadOnlyError):
-            await dev.set_slideshow(_SLIDESHOW)
-    assert fake.written == [INFO, READ]
-
-
-async def test_incomplete_config_still_identifies_a_third_party_display(fake_transport) -> None:
-    fake = fake_transport([_COUNTS, _read_reply(_config(_packets(FW_FLAG_THIRD_PARTY)[:48])), _THIRD])
-    async with _device(fake) as dev:
-        with pytest.raises(NotPermittedError):
-            await dev.set_slideshow(_SLIDESHOW)
-    assert fake.written == [INFO, READ, _IDENT]
 
 
 async def test_short_manufacturer_packet_is_not_edited(fake_transport) -> None:
