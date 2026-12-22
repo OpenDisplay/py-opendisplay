@@ -248,27 +248,22 @@ async def test_a_cut_off_rotation_is_recovered_despite_a_leftover_claim(tmp_path
     assert device.handshake_starts == 1
 
 
-@pytest.mark.parametrize("index", [NAME, None], ids=["display-name", "uid"])
-async def test_an_imported_key_is_tried_despite_a_leftover_claim(tmp_path, index) -> None:
+@pytest.mark.parametrize(
+    ("index", "claims"), [(NAME, 1), (None, 1), (NAME, 2)], ids=["display-name", "uid", "reconnect"]
+)
+async def test_imported_key_is_tried_after_pending_claims(tmp_path, index, claims) -> None:
     device = ClaimPeer(k_dev=b"n" * 16)
-    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
-    store.add_candidate(index or owner_slot(device.uid), b"n" * 16, "import")
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16, claims=claims)
+    slot = owner_slot(device.uid)
+    store.add_candidate(index or slot, device.k_dev, "import")
 
+    if claims == 2:  # The owner and two claims fill the first connection's budget.
+        with pytest.raises(OwnershipUnconfirmed, match="Reconnect"):
+            await _session_opens(device, store)
+        assert device.handshake_starts == 3
     await _session_opens(device, store)
-
-    assert store.confirmed(owner_slot(device.uid)) == b"n" * 16
-
-
-async def test_other_saved_keys_wait_for_the_next_connection_when_the_budget_is_spent(tmp_path) -> None:
-    device = ClaimPeer(k_dev=b"n" * 16)
-    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16, claims=2)
-    store.add_candidate(NAME, b"n" * 16, "import")
-
-    with pytest.raises(OwnershipUnconfirmed, match="Reconnect"):
-        await _session_opens(device, store)
-    assert device.handshake_starts == 3
-    await _session_opens(device, store)
-    assert device.handshake_starts == 4
+    assert device.handshake_starts == claims + 2
+    assert store.confirmed(slot) == device.k_dev
 
 
 async def test_a_refused_import_is_kept_and_the_exhausted_pass_is_not_repeated(tmp_path) -> None:

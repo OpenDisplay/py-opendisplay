@@ -641,16 +641,13 @@ class JsonFileKeyStore(_DocumentKeyStore):
             slot = owner_slot(uid)
             document = self._document()
             passes = document.setdefault("recovery", {})
-            if paused_only:
-                if passes.get(slot, {}).get("paused") is True:
-                    current = self._step(document, uid)
-                    if current is not None:
-                        return current
-                raise Sec2StorageError("No paused FINISH refusal for this display")
-            if slot in passes:
+            if slot in passes and (not paused_only or passes[slot].get("paused") is True):
                 current = self._step(document, uid)
                 if current is not None:
                     return current
+            if paused_only:
+                raise Sec2StorageError("No paused FINISH refusal for this display")
+            if slot in passes:
                 saved = next(self._saved_keys(document, uid, name), None)
                 if saved is not None:
                     selection, key = saved
@@ -726,6 +723,7 @@ class JsonFileKeyStore(_DocumentKeyStore):
             check()
             if step.revision != _revision(document, slot) or (recovery and self._step(document, step.uid) != step):
                 raise Sec2StorageError("Stale claim promotion")
+            devices = document["devices"]
             index = self._owner_index(document, step.uid)
             if step.transaction is not None:
                 rows = document.get("pending_claims", {}).get(slot, [])
@@ -733,20 +731,18 @@ class JsonFileKeyStore(_DocumentKeyStore):
                 if row not in rows:
                     raise Sec2StorageError("Stale claim promotion")
                 rows.remove(row)
-                devices = document["devices"]
                 if index and index != slot:
                     devices[index]["confirmed"] = None
-                record = devices.setdefault(slot, {"name": slot, "candidates": []})
-                record.update(uid=step.uid.hex(), confirmed=step.key.hex())
                 index = slot
-            if step.source is not None:
-                index = index or slot
-                devices = document["devices"]
-                record = devices.setdefault(index, {"name": index, "candidates": []})
-                record.update(uid=step.uid.hex(), confirmed=step.key.hex())
+            elif step.source is not None:
                 source = devices[step.source]
                 source["candidates"] = [c for c in source["candidates"] if c["key"] != step.key.hex()]
-            _invalidate_pass(document, slot, owner_changed=step.transaction is not None or step.source is not None)
+            owner_changed = step.transaction is not None or step.source is not None
+            if owner_changed:
+                index = index or slot
+                record = devices.setdefault(index, {"name": index, "candidates": []})
+                record.update(uid=step.uid.hex(), confirmed=step.key.hex())
+            _invalidate_pass(document, slot, owner_changed=owner_changed)
             self._save(document)
             if not index or self.uid(index) != step.uid or self.confirmed(index) != step.key:
                 raise Sec2StorageError("Verified owner did not read back")

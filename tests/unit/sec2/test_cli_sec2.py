@@ -21,7 +21,7 @@ import opendisplay
 from opendisplay import cli, cli_claim, cli_sec2, cli_setup
 from opendisplay.protocol.config_parser import parse_config_response
 from opendisplay.sec2 import claim
-from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
+from opendisplay.sec2.keystore import JsonFileKeyStore, PendingClaim, owner_slot
 
 NAME = "OD4064C9"
 
@@ -401,10 +401,21 @@ def test_expiry_during_preparing(monkeypatch, answers, peer, tmp_path, argv, cap
     assert peer.attempts == 0
 
 
+def _pause_claim(peer, tmp_path, *, handshake):
+    original = peer.read_response
+
+    async def ambiguous(timeout):
+        data = await original(timeout)
+        return b"\xffV\0\7" if peer.handshake_starts == handshake and data == b"\xffV\2\7" else data
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(peer, "read_response", ambiguous)
+        with pytest.raises(SystemExit):
+            _run(tmp_path, "claim")
+
+
 @pytest.mark.parametrize("action", ["--recover", "--try-next"])
 def test_cli_explicit_recovery(peer, tmp_path, action):
-    from opendisplay.sec2.keystore import PendingClaim
-
     store = JsonFileKeyStore(tmp_path / "keys.json")
     peer.k_dev = b"x" * 16
     store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
@@ -415,38 +426,18 @@ def test_cli_explicit_recovery(peer, tmp_path, action):
         assert peer.handshake_starts == 0
     else:
         store.stage_claim(PendingClaim(peer.uid, b"b" * 28, b"y" * 16))
-        original = peer.read_response
-
-        async def ambiguous(timeout):
-            data = await original(timeout)
-            return b"\xffV\0\7" if data == b"\xffV\2\7" else data
-
-        peer.read_response = ambiguous
-        with pytest.raises(SystemExit):
-            _run(tmp_path, "claim")
-        peer.read_response = original
+        _pause_claim(peer, tmp_path, handshake=1)
     _run(tmp_path, "claim", action, peer.uid.hex())
     assert peer.handshake_starts == (2 if action == "--try-next" else 1) and "start" not in peer.events
     assert store.confirmed(owner_slot(peer.uid)) == peer.k_dev
 
 
 def test_cli_try_next_skips_only_the_paused_import(peer, tmp_path):
-    from opendisplay.sec2.keystore import PendingClaim
-
     store = JsonFileKeyStore(tmp_path / "keys.json")
     peer.k_dev = b"x" * 16
     store.stage_claim(PendingClaim(peer.uid, b"a" * 28, b"w" * 16))
     store.add_candidate(NAME, b"y" * 16, "import")
-    original = peer.read_response
-
-    async def ambiguous(timeout):
-        data = await original(timeout)
-        return b"\xffV\0\7" if peer.handshake_starts == 2 and data == b"\xffV\2\7" else data
-
-    peer.read_response = ambiguous
-    with pytest.raises(SystemExit):
-        _run(tmp_path, "claim")
-    peer.read_response = original
+    _pause_claim(peer, tmp_path, handshake=2)
     paused = store.recovery_step(peer.uid, paused_only=True)
     assert paused.key == b"y" * 16
     # Reconnecting under a different label and adding a higher-priority import
@@ -614,8 +605,6 @@ def test_cancellation_with_stalled_disconnect(answers, peer, tmp_path, monkeypat
 
 @pytest.mark.parametrize("state", ["new", "untried"])
 def test_explicit_next_requires_live_paused_cursor(peer, tmp_path, state):
-    from opendisplay.sec2.keystore import PendingClaim
-
     store = JsonFileKeyStore(tmp_path / "keys.json")
     peer.k_dev = b"x" * 16
     store.stage_claim(PendingClaim(peer.uid, b"a" * 28, peer.k_dev))
