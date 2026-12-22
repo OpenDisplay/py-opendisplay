@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final
 from ..exceptions import InvalidResponseError, OpenDisplayTimeoutError
 from ..protocol.actions import added_store_action_steps, edit_action_table_config
 from ..protocol.config_crc import config_crc_needs_uid
+from ..sec2.wire import CMD_SEC_STATUS, parse_sec_status
 
 if TYPE_CHECKING:
     from ..models.actions import ActionEntry, ActionStep
@@ -42,14 +43,17 @@ async def uid_for_config_crc(device: OpenDisplayDevice, raw: bytes) -> bytes | N
     """The display's uid if the CRC of its config cannot be checked without it, and the display tells."""
     if not config_crc_needs_uid(raw):
         return None
-    for _ in range(2):  # a proxy may repeat a config frame ahead of the first answer
-        try:
-            return (await device.read_sec_status()).uid
-        except InvalidResponseError as err:
-            _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
-        except OpenDisplayTimeoutError as err:  # firmware 2.x has no SEC_STATUS
-            _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
-            break
+    conn = device._conn  # pylint: disable=protected-access
+    try:
+        # Asked once: a second answer would be taken for the reply to the config write. Read past other
+        # frames instead, since a proxy may repeat one of the config read.
+        await conn.write_command(CMD_SEC_STATUS.to_bytes(2, "big"))
+        for _ in range(device.MAX_STRAY_CONFIG_FRAMES + 1):
+            frame = await conn.read_response(timeout=device.TIMEOUT_IDENT)
+            if frame[1:2] == CMD_SEC_STATUS.to_bytes() and frame[0] in (0x00, 0xFF):
+                return parse_sec_status(frame).uid
+    except (OpenDisplayTimeoutError, InvalidResponseError) as err:  # firmware 2.x has no SEC_STATUS
+        _LOGGER.debug("No uid from %s: %s", device.mac_address, err)
     return None
 
 

@@ -140,7 +140,7 @@ async def test_a_repeated_config_frame_ahead_of_the_uid_does_not_look_like_damag
     fake = fake_transport([info, _reply(raw), _reply(raw), _status(), b"\x00\x41", info])
     async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as device:
         await device.write_action_table(parse_action_table(_TIMER))
-    assert fake.written[2:4] == [_SEC_STATUS, _SEC_STATUS]
+    assert [frame[:2] for frame in fake.written] == [_ACTION_INFO, _READ, _SEC_STATUS, b"\x00\x41", _ACTION_INFO]
 
 
 _SYSTEM = b"\x00\x01" + bytes(range(22))
@@ -153,14 +153,26 @@ def _old_crc(data: bytes) -> bytes:
     return (zlib.crc32(data) & 0xFFFF).to_bytes(2, "little")
 
 
-@pytest.mark.parametrize("before_claim", [b"", _BEFORE_CLAIM], ids=["0x27 inserted", "0x27 filled in"])
-def test_a_claim_does_not_make_a_config_with_the_old_crc_look_damaged(before_claim: bytes) -> None:
+def _inserted(reset_pin: int) -> bytes:
+    """The 0x27 that a claim adds to a config without one."""
+    return b"\x00\x27\x01" + _K_DEV + bytes([0, 0, 0, reset_pin]) + bytes(43)
+
+
+@pytest.mark.parametrize(
+    ("before_claim", "as_read"),
+    [(b"", _inserted(0xFF)), (b"", _inserted(0)), (_BEFORE_CLAIM, _AS_READ)],
+    ids=["0x27 inserted", "0x27 inserted, pin 0", "0x27 filled in"],
+)
+def test_a_claim_does_not_make_a_config_with_the_old_crc_look_damaged(before_claim: bytes, as_read: bytes) -> None:
     head = b"\x00\x00\x01" + _SYSTEM
-    raw = head + _AS_READ + _old_crc(head + before_claim)
+    raw = head + as_read + _old_crc(head + before_claim)
     assert not config_crc_needs_uid(raw)
     assert edit_action_table_config(raw, lambda _: None) == raw
     with pytest.raises(ConfigParseError, match="does not match its CRC"):
         edit_action_table_config(_flip(raw, 10), lambda _: None, uid=_UID)
+    for offset in range(len(head) + 19, len(raw)):  # everything behind the key, which firmware checks itself
+        with pytest.raises(ConfigParseError, match="does not match its CRC"):
+            edit_action_table_config(_flip(raw, offset), lambda _: None, uid=_UID)
 
 
 def test_a_config_read_before_the_claim_reached_storage_is_accepted() -> None:

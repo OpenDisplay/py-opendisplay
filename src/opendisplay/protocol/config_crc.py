@@ -14,6 +14,7 @@ _AT_REST_SEC2: Final = 0x02  # OD_SEC27_AT_REST_SEC2, in reserved[0]
 # Offsets in a 0x27 packet, after its number and type.
 _ENABLED: Final = 2
 _KEY: Final = slice(3, 19)
+_RESET_PIN: Final = 22
 _RESERVED_0: Final = 23
 
 
@@ -40,11 +41,15 @@ def _with_security(raw: bytes, enabled: int, key: bytes, marker: int) -> bytes:
     return bytes(image)
 
 
-def _without_security(raw: bytes) -> bytes:
-    kept = bytearray(raw)
-    for packet in reversed(_security_packets(raw)):
-        del kept[packet]
-    return bytes(kept)
+def _without_inserted_security(raw: bytes) -> bytes:
+    """``raw`` without the 0x27 that a claim inserts: zeros behind the key, but for the reset pin."""
+    packets = _security_packets(raw)
+    if len(packets) != 1:
+        return raw
+    packet = raw[packets[0]]
+    if any(packet[_KEY.stop : _RESET_PIN]) or packet[_RESET_PIN] not in (0x00, 0xFF) or any(packet[_RESERVED_0:]):
+        return raw
+    return raw[: packets[0].start] + raw[packets[0].stop :]
 
 
 def config_crc_matches(raw: bytes, uid: bytes | None = None) -> bool:
@@ -73,7 +78,7 @@ def _old_crc_matches(raw: bytes) -> bool:
     but renews only a valid CRC, so this one still fits the config from before the claim. After a
     rotation nothing is left to check it with.
     """
-    images = (raw, _with_security(raw, 0, bytes(16), 0), _without_security(raw))
+    images = (raw, _with_security(raw, 0, bytes(16), 0), _without_inserted_security(raw))
     return int.from_bytes(raw[-2:], "little") in [zlib.crc32(image[:-2]) & 0xFFFF for image in images]
 
 
