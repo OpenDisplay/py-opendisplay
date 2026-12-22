@@ -11,10 +11,16 @@ from collections.abc import Awaitable, Callable
 from typing import Final
 
 from .. import redraw
-from ..exceptions import NoStoredConfigError, OpenDisplayTimeoutError, ProtocolError, TruncatedConfigError
+from ..exceptions import (
+    NoStoredConfigError,
+    OpenDisplayError,
+    OpenDisplayTimeoutError,
+    ProtocolError,
+    TruncatedConfigError,
+)
 from ..protocol import CommandCode, build_read_config_command
 from ..protocol.responses import describe_command_code, matches_command_echo, strip_command_echo, unpack_command_code
-from .channel import SecureChannel
+from .channel import FrameLimitError, SecureChannel
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,7 +64,7 @@ async def read_matching_echo(
             len(response),
             purpose,
         )
-    raise ProtocolError(
+    raise FrameLimitError(
         f"{purpose} read aborted: more than {max_stray} frames from other "
         f"commands arrived while waiting for a {purpose} response"
     )
@@ -90,14 +96,21 @@ CONFIG_READ_ATTEMPTS: Final = 3
 _DRAIN_QUIET_S: Final = 0.5
 
 
-async def _drain(channel: SecureChannel, max_frames: int) -> None:
-    """Read and drop what is left of a cut-off read until the link is quiet."""
-    for _ in range(max_frames):
+async def _drain(channel: SecureChannel, max_reads: int) -> None:
+    """Discard responses for up to ``max_reads`` channel reads, stopping after a quiet interval.
+
+    Silence is only a heuristic. A chunk delayed beyond the interval or still queued at the
+    read limit can reach the next command.
+    """
+    for _ in range(max_reads):
         try:
             with redraw.no_wait():  # silence is the answer here, even while a redraw is noted
                 await channel.read(_DRAIN_QUIET_S)
         except OpenDisplayTimeoutError:
             return
+        except FrameLimitError:
+            # The session discarded another batch. Its limit still counts as a busy read.
+            continue
 
 
 async def read_config_blob(
@@ -108,8 +121,9 @@ async def read_config_blob(
     A read that loses a chunk or stops before the announced length is sent again, up to
     :data:`CONFIG_READ_ATTEMPTS` times: a notification lost on the way (an ESPHome proxy's queue,
     a busy Bluetooth stack) is chance, so a second read usually gets through. What is left of the
-    cut-off read is drained, after the last attempt too: the next command would otherwise take a
-    late chunk for its own reply.
+    cut-off read is drained, including when a frame limit ends the read without a retry. A final
+    read timeout already counts as a quiet interval. Frames delayed beyond either timeout can
+    still arrive during the next command.
 
     Returns:
         The config as stored: ``[length:2][version:1][packets...][crc:2]``.
@@ -120,10 +134,9 @@ async def read_config_blob(
         ProtocolError: Chunks went missing every time, or too many frames from other commands
             arrived. When every attempt fails, the first attempt's error is raised.
     """
-    first_error: ProtocolError | TruncatedConfigError | None = None
+    first_error: ProtocolError | None = None
     attempts = CONFIG_READ_ATTEMPTS if retry else 1
     for attempt in range(1, attempts + 1):
-        quiet = False  # the read ended in a timeout, so nothing more is on its way
         try:
             return await _read_once(
                 channel,
@@ -134,18 +147,24 @@ async def read_config_blob(
             )
         except NoStoredConfigError:
             raise
-        except (ConfigChunkLostError, TruncatedConfigError) as err:
+        except (ConfigChunkLostError, TruncatedConfigError, FrameLimitError) as err:
             first_error = first_error or err
             quiet = isinstance(err.__cause__, OpenDisplayTimeoutError)
         except (ProtocolError, OpenDisplayTimeoutError) as err:
-            if first_error is None:  # not a lost chunk: nothing a second read would fix
+            if first_error is None:
                 raise
             _LOGGER.debug("Config read attempt %d failed too: %s", attempt, err)
             quiet = isinstance(err, OpenDisplayTimeoutError)
-        if attempt < attempts:
-            _LOGGER.warning("Config read lost a chunk (%s); reading it again", first_error)
-        if attempt < attempts or not quiet:
-            await _drain(channel, max_stray * 8)
+        retrying = attempt < attempts and not isinstance(first_error, FrameLimitError)
+        if retrying or not quiet:
+            try:
+                await _drain(channel, max_stray * 8)
+            except OpenDisplayError as err:
+                _LOGGER.debug("Could not finish draining the interrupted config read: %s", err)
+                break
+        if not retrying:
+            break
+        _LOGGER.warning("Config read lost a chunk (%s); reading it again", first_error)
     assert first_error is not None
     raise first_error
 
@@ -175,7 +194,7 @@ async def _read_once(
             break
         _LOGGER.debug("Skipped chunk %d of an earlier config read", int.from_bytes(response[2:4], "little"))
     else:
-        raise ProtocolError(f"Config read aborted: more than {max_stray} chunks of an earlier read arrived")
+        raise FrameLimitError(f"Config read aborted: more than {max_stray} chunks of an earlier read arrived")
 
     # Firmware answers a device-with-no-config with the 4-byte error frame
     # {0xFF, 0x40, 0x00, 0x00}. Without this check the {0x00,0x00} length
@@ -213,7 +232,7 @@ async def _read_once(
         if next_response == previous:
             repeats += 1
             if repeats > max_stray:
-                raise ProtocolError(f"Config read aborted: more than {max_stray} chunks delivered twice")
+                raise FrameLimitError(f"Config read aborted: more than {max_stray} chunks delivered twice")
             _LOGGER.warning(
                 "Config chunk %d delivered twice; dropped the copy (the Bluetooth stack or a proxy "
                 "repeats notifications)",

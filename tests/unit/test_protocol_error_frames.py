@@ -9,6 +9,7 @@ import pytest
 
 from opendisplay import OpenDisplayDevice
 from opendisplay.exceptions import (
+    BLEConnectionError,
     BLETimeoutError,
     ConfigParseError,
     InvalidResponseError,
@@ -219,6 +220,37 @@ def test_a_duplicated_config_chunk_is_dropped(frames: list[bytes], caplog: pytes
 
 
 _SILENCE = BLETimeoutError("silent")
+
+
+@pytest.mark.parametrize(
+    ("frames", "error"),
+    [
+        ([_SILENCE], BLETimeoutError),
+        ([_C0, _SILENCE], TruncatedConfigError),
+        ([b"\xff\x40\x00\x00"], NoStoredConfigError),
+        ([_C0, _C1, _C2 + b"extra"], ProtocolError),
+    ],
+)
+async def test_a_quiet_or_complete_read_needs_no_drain(frames, error) -> None:
+    device = _make_device()
+    conn = _ScriptedConn([*frames, _VERSION])
+    device._attach(conn)  # type: ignore[arg-type]
+
+    with pytest.raises(error):
+        await device._read_config_bytes(retry=False)
+    assert (await device.read_firmware_version())["major"] == 2
+
+
+async def test_an_interrupted_drain_preserves_the_original_error() -> None:
+    device = _make_device()
+    repeats = [_C1] * (device.MAX_STRAY_CONFIG_FRAMES + 2)
+    conn = _ScriptedConn([_C0, *repeats, _C2, BLEConnectionError("link lost")])
+    device._attach(conn)  # type: ignore[arg-type]
+
+    with pytest.raises(ProtocolError, match="delivered twice"):
+        await device._read_config_bytes()
+    assert conn._responses == []
+    assert conn.written == [b"\x00\x40"]
 
 
 def test_a_lost_chunk_is_read_again() -> None:
