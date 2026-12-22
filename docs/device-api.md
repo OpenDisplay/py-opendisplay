@@ -304,6 +304,10 @@ async with connect("OD4064C9", key_store=key_store) as dev:
                 print(await stores.list_slots(info.ref))
 ```
 
+`discover()` returns `None` only when the display does not support qualified stores.
+A display that does not answer raises `OpenDisplayTimeoutError`. Try again rather than
+using the legacy store.
+
 The LIST reply advertises SLIDESHOW, BINDINGS and ACTION independently.
 The optional `bench_minor_10` keyword has no effect.
 

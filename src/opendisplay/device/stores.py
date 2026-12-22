@@ -16,6 +16,7 @@ from ..exceptions import (
     IdentNotSupportedError,
     NotPermittedError,
     OpenDisplayConnectionError,
+    OpenDisplayTimeoutError,
     ProtocolError,
     Sec2RequiredError,
     StoreDiscoveryRequiredError,
@@ -24,6 +25,7 @@ from ..exceptions import (
     StoreRefusedError,
 )
 from ..models.actions import ActionStep
+from ..models.ident import IDENT_MIN_MAJOR
 from ..models.slots import FlashSlot, FlashSlotAvailability, FlashSlotDetail, FlashSlotRole, FlashSlotState
 from ..models.stores import (
     SlideshowPreference,
@@ -237,6 +239,11 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
     async def discover(self, *, bench_minor_10: bool = False) -> StoreDirectory | None:
         """Read IDENT and enumerate configured IDs. Return None for devices without support.
 
+        Raises:
+            OpenDisplayTimeoutError: The display did not answer READ_IDENT, so its support is
+                unknown. Do not fall back to the legacy store. Firmware known to be older than
+                3.0 may lack the command, and its silence returns None.
+
         The bench_minor_10 keyword is accepted for compatibility and has no effect.
         """
         del bench_minor_10
@@ -244,8 +251,13 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             self._invalidate()
             try:
                 ident = await self._device.read_ident()
-            except IdentNotSupportedError:
-                return None
+            except IdentNotSupportedError as err:
+                firmware = self._device._fw_version  # pylint: disable=protected-access
+                if not err.timed_out or (firmware is not None and firmware["major"] < IDENT_MIN_MAJOR):
+                    return None
+                raise OpenDisplayTimeoutError(
+                    "The display did not answer READ_IDENT, so its image stores are unknown. Try discovery again"
+                ) from err
             if ident.proto_minor < STORE_MIN_PROTO_MINOR:
                 return None
 

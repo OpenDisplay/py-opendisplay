@@ -729,10 +729,12 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
                 Its ``timed_out`` is True for silence, which a slow link can also cause.
             InvalidResponseError: If the reply is malformed
         """
+        # A display that answered before is silent only while it is busy: wait out a noted redraw.
+        known = self._ident is not None
         self._ident_asked = True
         await self._conn.write_command(build_read_ident_command())
         try:
-            with redraw.no_wait():  # older firmware answers with silence
+            with nullcontext() if known else redraw.no_wait():  # older firmware answers with silence
                 response = await self._conn.read_response(timeout=self.TIMEOUT_IDENT)
         except OpenDisplayTimeoutError as err:
             raise IdentNotSupportedError(timed_out=True) from err
