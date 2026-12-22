@@ -102,15 +102,15 @@ async def _drain(channel: SecureChannel, max_reads: int) -> None:
     Silence is only a heuristic. A chunk delayed beyond the interval or still queued at the
     read limit can reach the next command.
     """
-    for _ in range(max_reads):
-        try:
-            with redraw.no_wait():  # silence is the answer here, even while a redraw is noted
+    with redraw.no_wait():  # silence is the answer here, even while a redraw is noted
+        for _ in range(max_reads):
+            try:
                 await channel.read(_DRAIN_QUIET_S)
-        except OpenDisplayTimeoutError:
-            return
-        except FrameLimitError:
-            # The session discarded another batch. Its limit still counts as a busy read.
-            continue
+            except OpenDisplayTimeoutError:
+                return
+            except FrameLimitError:
+                # The session discarded another batch. Its limit still counts as a busy read.
+                continue
 
 
 async def read_config_blob(

@@ -241,18 +241,6 @@ async def test_a_quiet_or_complete_read_needs_no_drain(frames, error) -> None:
     assert (await device.read_firmware_version())["major"] == 2
 
 
-async def test_an_interrupted_drain_preserves_the_original_error() -> None:
-    device = _make_device()
-    repeats = [_C1] * (device.MAX_STRAY_CONFIG_FRAMES + 2)
-    conn = _ScriptedConn([_C0, *repeats, _C2, BLEConnectionError("link lost")])
-    device._attach(conn)  # type: ignore[arg-type]
-
-    with pytest.raises(ProtocolError, match="delivered twice"):
-        await device._read_config_bytes()
-    assert conn._responses == []
-    assert conn.written == [b"\x00\x40"]
-
-
 def test_a_lost_chunk_is_read_again() -> None:
     """A notification lost on the way (a proxy's queue, a busy stack) costs a second read, not
     the setup: READ_CONFIG is sent again once the cut-off stream has gone quiet."""
@@ -298,9 +286,14 @@ def test_a_repeated_chunk_number_with_other_bytes_fails_the_read() -> None:
         asyncio.run(device._read_config_bytes())
 
 
-def test_endless_repeats_of_a_chunk_give_up() -> None:
+@pytest.mark.parametrize("tail", [[], [_C2, BLEConnectionError("link lost")]], ids=["quiet", "interrupted-drain"])
+async def test_endless_repeats_of_a_chunk_give_up(tail: list[bytes | Exception]) -> None:
     device = _make_device()
-    device._attach(_ScriptedConn([_C0] + [_C1] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 2)))  # type: ignore[arg-type]
+    repeats = [_C1] * (device.MAX_STRAY_CONFIG_FRAMES + 2)
+    conn = _ScriptedConn([_C0, *repeats, *tail])
+    device._attach(conn)  # type: ignore[arg-type]
 
     with pytest.raises(ProtocolError, match="delivered twice"):
-        asyncio.run(device._read_config_bytes())
+        await device._read_config_bytes()
+    assert conn._responses == []
+    assert conn.written == [b"\x00\x40"]

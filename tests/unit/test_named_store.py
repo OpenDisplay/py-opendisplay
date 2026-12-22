@@ -27,6 +27,7 @@ from opendisplay.transport import BLEConnection, TcpTransport
 
 _H = bytes.fromhex
 _IDENT = _H("00 46 0A 03 00 01 30 0C 80 00 00")
+_FIRST_CHUNK = _H("00 40 00 00 04 00 01")  # Four one-byte config chunks.
 
 
 def _detail(
@@ -142,24 +143,13 @@ async def test_retiring_an_old_link_cannot_disconnect_its_replacement(monkeypatc
 
 
 @pytest.mark.parametrize("clear", [False, True], ids=["write", "clear"])
-@pytest.mark.parametrize("failure", ["gap", "duplicates", "foreign"])
-async def test_an_interrupted_config_read_does_not_answer_the_edit(
-    fake_transport, named_config, caplog, clear, failure
-):
-    raw = serialize_config(named_config)
-    parts = [raw[i : i + 100] for i in range(0, len(raw), 100)]
-    first, second, *rest = [
-        _H("00 40") + i.to_bytes(2, "little") + (b"" if i else len(raw).to_bytes(2, "little")) + part
-        for i, part in enumerate(parts)
-    ]
-    assert len(rest) > 1  # chunks are still arriving when the gap is noticed
-    frames = [first]
-    if failure != "gap":
-        frames.extend(
-            [first if failure == "duplicates" else _H("00 43")] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1)
-        )
-        frames.append(second)
-    frames.extend(rest)
+@pytest.mark.parametrize("stray", [None, _FIRST_CHUNK, _H("00 43")], ids=["gap", "duplicates", "foreign"])
+async def test_an_interrupted_config_read_does_not_answer_the_edit(fake_transport, named_config, caplog, clear, stray):
+    frames = [_FIRST_CHUNK]
+    if stray is not None:
+        frames.extend([stray] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1))
+        frames.append(_H("00 40 01 00 02"))
+    frames.extend([_H("00 40 02 00 03"), _H("00 40 03 00 04")])  # A late chunk even after a gap.
     edited = dataclasses.replace(named_config, displays=[dataclasses.replace(named_config.displays[0], rotation=1)])
     command, more = build_write_config_command(serialize_config(edited))
     acks = [_H("00 45")] if clear else [_H("00 41"), *[_H("00 42")] * len(more)]
