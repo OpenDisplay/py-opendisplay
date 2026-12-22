@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from opendisplay import redraw
-from opendisplay.exceptions import BLEConnectionError, OpenDisplayError, OTAError
+from opendisplay import cli, cli_setup, redraw
+from opendisplay.exceptions import BLEConnectionError, ClaimFirstError, ClaimModeError, OpenDisplayError, OTAError
 from opendisplay.firmware import UpdateOutcome, UpdateRefusedError, smp, update, updater
 from opendisplay.models.enums import ICType
 from opendisplay.models.ident import FirmwareTarget
@@ -87,6 +88,7 @@ class _Device:
         reconnect_fails: bool = False,
         needs_migration_after: bool = False,
         reconnect_error: Exception | None = None,
+        claim_mode_after: bool = False,
     ) -> None:
         self.calls: list[str] = []
         self.legacy = _Legacy(self.calls)
@@ -97,6 +99,7 @@ class _Device:
         self.config = _Config(self.calls, SimpleNamespace(system=SimpleNamespace(ic_type=ic_type), displays=[]))
         self._versions_after = list(versions_after or [])
         self._reconnect_fails = reconnect_fails
+        self._claim_mode_after = claim_mode_after
         self.connected = True
 
     async def __aenter__(self) -> _Device:
@@ -112,6 +115,7 @@ class _Device:
                 permissions=OPEN,
                 needs_migration=self._needs_migration_after,
             )
+        self.security.status.claim_mode |= self._claim_mode_after
         self.connected = True
         return self
 
@@ -779,7 +783,6 @@ async def test_enable_ota_refuses_an_unclaimed_display_on_3_5() -> None:
 async def test_enable_ota_turns_the_claim_first_refusal_into_a_refused_update() -> None:
     """A build that reports an older version still answers [FF][51][FC] when unclaimed."""
     from opendisplay.device.api import FirmwareView
-    from opendisplay.exceptions import ClaimFirstError
 
     device = _Device(target=FirmwareTarget.EFR32BG22, ic_type=ICType.EFR32BG22)
 
@@ -873,3 +876,160 @@ async def test_a_device_without_a_config_is_left_without_one(monkeypatch: pytest
     await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
 
     assert "write_config" not in device.calls
+
+
+# ── an unclaimed display updated to 3.5, which takes updates only from its owner ─────────────
+
+
+def _before_35() -> list[Any]:
+    return [_slot(0, "3.4.0", OLD, active=True, confirmed=True)]
+
+
+_NO_SLOTS = [
+    smp.SmpError("The display offers no SMP service"),
+    smp.SmpRefusedError("group 1 command 0", 11),
+    RuntimeError("Invalid handle"),  # bleak, from a proxy's cached service table
+]
+
+
+@pytest.mark.parametrize(
+    ("target", "image", "ic_type"),
+    [
+        (FirmwareTarget.ESP32, ESP32_S3_IMAGE, ICType.ESP32_S3),
+        (FirmwareTarget.NRF52840, MCUBOOT_IMAGE, 0),
+        (FirmwareTarget.NRF54, MCUBOOT_IMAGE, 0),
+    ],
+)
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_an_unclaimed_display_updated_to_3_5_is_judged_by_its_slots_where_it_lists_them(
+    monkeypatch: pytest.MonkeyPatch, target: FirmwareTarget, image: bytes, ic_type: int, confirmed: bool
+) -> None:
+    other = _forms(monkeypatch)
+    device = _Device(target=target, ic_type=ic_type, version="3.4.0", versions_after=["3.5.0"])
+    _Smp(monkeypatch, device, [_before_35(), [_slot(0, "3.5.0", NEW, active=True, confirmed=confirmed)]])
+
+    result = await update(device, image, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert (result.version_before, result.version_after) == ("3.4.0", "3.5.0")
+    assert result.detail.startswith("The display runs 3.5.0. Its config was stored again")
+    assert device.config.written == [other]
+    assert "enter_dfu" not in device.calls
+    assert device.connected
+
+
+@pytest.mark.parametrize("error", _NO_SLOTS)
+async def test_an_unclaimed_display_updated_to_3_5_that_hides_its_slots_is_judged_by_its_version(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    other = _forms(monkeypatch)
+    device = _Device(version="3.4.0", versions_after=["3.5.0"])
+    fake = _Smp(monkeypatch, device, [_before_35()])
+    _fail_the_slot_check(monkeypatch, fake, error)
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert (result.version_before, result.version_after) == ("3.4.0", "3.5.0")
+    assert "image slots could not be read" in result.detail
+    assert device.config.written == [other]
+    assert device.connected
+
+
+def _fail_the_slot_check(monkeypatch: pytest.MonkeyPatch, fake: _Smp, error: Exception) -> None:
+    """The transfer's link works; the one after the reboot fails with ``error``."""
+    reset = smp.test_and_reset
+
+    async def test_and_reset(client: Any) -> bytes:
+        fake.session_errors.append(error)
+        return await reset(client)
+
+    monkeypatch.setattr(smp, "test_and_reset", test_and_reset)
+
+
+async def test_an_unclaimed_display_whose_slots_show_the_old_image_after_3_5_booted_is_rolled_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = _Device(version="3.4.0", versions_after=["3.5.0", "3.4.0"])
+    _Smp(monkeypatch, device, [_before_35(), _before_35()])
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.ROLLED_BACK
+    assert (result.version_before, result.version_after) == ("3.4.0", "3.4.0")
+
+
+async def test_a_display_back_on_its_old_version_without_readable_slots_is_rolled_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An ESP32 before 3.1.0 reports 3.0.0 whatever it runs (Firmware_Unified#103); SMP said 3.0.1.
+    _forms(monkeypatch)
+    device = _Device(version="3.0.0", versions_after=["3.5.0", "3.0.0"])
+    fake = _Smp(monkeypatch, device, [_before()])
+    _fail_the_slot_check(monkeypatch, fake, _NO_SLOTS[0])
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.ROLLED_BACK
+    assert (result.version_before, result.version_after) == ("3.0.1", "3.0.1")
+    assert "write_config" not in device.calls
+
+
+@pytest.mark.parametrize("refusal", [ClaimFirstError(), ClaimModeError(0x51)])
+@pytest.mark.parametrize(
+    ("version_after", "outcome"),
+    [("3.5.1", UpdateOutcome.UPDATED), ("3.5.0", UpdateOutcome.NOT_UPDATED)],  # 3.5.0: rolled back, or sent again
+)
+async def test_an_unlock_refused_after_the_reboot_does_not_refuse_the_update(
+    monkeypatch: pytest.MonkeyPatch, refusal: Exception, version_after: str, outcome: UpdateOutcome
+) -> None:
+    device = _Device(version="3.5.0", state=SecState.CLAIMED, versions_after=[version_after])
+    fake = _Smp(monkeypatch, device, [[_slot(0, "3.5.0", OLD, active=True, confirmed=True)]])
+    _fail_the_slot_check(monkeypatch, fake, _NO_SLOTS[1])
+    unlock = device.legacy.trigger_dfu_bootloader
+
+    async def refuse_after_the_reboot() -> None:
+        if "read_ident" in device.calls:
+            raise refusal
+        await unlock()
+
+    device.legacy.trigger_dfu_bootloader = refuse_after_the_reboot  # type: ignore[method-assign]
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is outcome
+    assert result.version_after == version_after
+    assert "image slots could not be read" in result.detail
+
+
+async def test_claim_mode_after_the_reboot_does_not_refuse_the_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = _Device(version="3.3.0", versions_after=["3.4.0"], claim_mode_after=True)
+    fake = _Smp(monkeypatch, device, [[_slot(0, "3.3.0", OLD, active=True, confirmed=True)]])
+    _fail_the_slot_check(monkeypatch, fake, _NO_SLOTS[1])
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert result.version_after == "3.4.0"
+
+
+async def test_the_cli_reports_an_unclaimed_display_updated_to_3_5_as_updated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from opendisplay.device.api import FirmwareView
+
+    device = _Device(version="3.4.0", versions_after=["3.5.0"])
+    _Smp(monkeypatch, device, [_before_35(), [_slot(0, "3.5.0", NEW, active=True, confirmed=True)]])
+    monkeypatch.setattr(updater, "_scan", _find_app)
+    image = tmp_path / "app.bin"
+    image.write_bytes(ESP32_S3_IMAGE)
+
+    @asynccontextmanager
+    async def connect(**_: Any) -> AsyncIterator[Any]:
+        yield SimpleNamespace(firmware=FirmwareView(device))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_setup, "connect", connect)
+
+    await cli_setup._update(cli._build_parser().parse_args(["update", "--device", "OD1", "--file", str(image)]))
+
+    assert "updated: The display runs 3.5.0." in capsys.readouterr().err

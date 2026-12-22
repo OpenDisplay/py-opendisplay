@@ -59,6 +59,9 @@ nothing on disk, `store=False`; Home Assistant does both.
   claimed display is updated. A claimed one is unlocked with a
   sealed ENTER_DFU on its session first, and again after the reboot, to read the image slots
   (the reboot locks SMP again); `dev.firmware.enable_ota()` does only that step.
+  An unclaimed display updated from before 3.5 to 3.5 or later may no longer show its image slots.
+  `update()` then judges the outcome from the version the display reports, and `detail` says so.
+  Claim the display before its next update.
 - **Confirmation**: after the reboot, `update()` reconnects and sends one command, which makes the
   new image permanent on ESP32 and nRF. Until then, a reset returns the device to its old image.
 - **Time**: an ESP32-S3 image (1.2 MB) takes about 47 s from a Mac, and the reboot and redraw

@@ -13,7 +13,8 @@
 5. Send READ_IDENT. On ESP32 and nRF the first command is what confirms the new image.
 6. Decide the outcome. SMP devices are judged by the running slot's hash, read over SMP after the
    confirm: an ESP32 release reports 3.0.0 in CMD_FIRMWARE_VERSION whatever it is
-   (Firmware_Unified#103), and SMP reports the image's own version.
+   (Firmware_Unified#103), and SMP reports the image's own version. Where the updated display keeps
+   its slots to its owner (unclaimed, now on 3.5 or later), the version it reports decides.
 
 After an update the config is stored again when the new firmware takes it in another form
 (``config_for_firmware``: colour scheme 8 becomes BWGBRY + frame_split HALVES on 3.2), so the
@@ -33,7 +34,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Final
 
 from .. import redraw
-from ..exceptions import BLEConnectionError, ClaimFirstError, OpenDisplayError, OTAError
+from ..exceptions import BLEConnectionError, ClaimFirstError, ClaimModeError, OpenDisplayError, OTAError
 from ..models.enums import ICType
 from ..models.firmware_form import config_for_firmware
 from ..models.ident import FirmwareTarget
@@ -174,13 +175,17 @@ _CLAIM_FIRST: Final = (
 )
 
 
-def _refuse_unclaimed(device: Device) -> None:
+def _needs_claim(device: Device) -> bool:
     """Firmware 3.5 takes updates only from its owner: an unclaimed one answers ENTER_DFU with FC."""
     status = device.security.status
     if status is None or status.state != SecState.UNCLAIMED:
-        return
+        return False
     firmware = device.profile.firmware
-    if (firmware["major"], firmware["minor"]) >= _CLAIM_FIRST_FIRMWARE:
+    return (firmware["major"], firmware["minor"]) >= _CLAIM_FIRST_FIRMWARE
+
+
+def _refuse_unclaimed(device: Device) -> None:
+    if _needs_claim(device):
         raise UpdateRefusedError(_CLAIM_FIRST)
 
 
@@ -365,10 +370,68 @@ async def _attempt(
             return before, None, err
 
 
+async def _running_after_reboot(device: Device, find: FindDevice) -> Any:
+    """The slot the display runs after the reboot, or ``None`` where it keeps its slots to its owner.
+
+    The image has been sent, so nothing here may refuse the update as ``enable_ota`` does. An
+    unclaimed display just updated to 3.5 needs a claim for the next update, and may or may not
+    still list its slots: ask, and take any failure for a no. The same goes for a display in claim
+    mode, or one that refuses the unlock. On any other display a failure is raised.
+    """
+    status = device.security.status
+    withheld = _needs_claim(device) or (status is not None and status.claim_mode)
+    if status is not None and status.state == SecState.CLAIMED:
+        # The reboot ended the unlock: a claimed ESP32 refuses SMP (rc 11), a claimed nRF hides it.
+        try:
+            await _send_unlock(device)
+        except (ClaimFirstError, ClaimModeError) as err:
+            _LOGGER.debug("%s refused the unlock after its update: %s", device.legacy.mac_address, err)
+            withheld = True
+    await device.__aexit__(None, None, None)
+    running: Any = None
+    try:
+        async with smp.session(await _find(find, device.legacy.mac_address)) as client:
+            running = _running(await smp.image_states(client))
+    except Exception as err:  # pylint: disable=broad-exception-caught  # bleak and asyncio alike
+        if not withheld:
+            raise
+        _LOGGER.debug("%s did not list its slots after its update: %s", device.legacy.mac_address, err)
+    await _connect(device)
+    return running
+
+
+def _judge_by_version(old: str, reported: str, booted: str, now: str) -> UpdateResult:
+    """The outcome where the slots cannot be read, from the versions the display itself reported.
+
+    ``reported`` is from before the update, ``booted`` from the first link after the reboot and
+    ``now`` from the current one. ``old`` is the SMP version, which an ESP32 before 3.1.0 does not
+    report itself (Firmware_Unified#103), so only the reported ones are compared.
+    """
+    if now != reported:
+        return UpdateResult(
+            UpdateOutcome.UPDATED,
+            old,
+            now,
+            f"The display runs {now} (the version it reports: its image slots could not be read).",
+        )
+    if booted != reported:  # it ran the new image, then went back
+        return UpdateResult(
+            UpdateOutcome.ROLLED_BACK, old, old, f"The new image did not stay and the display returned to {old}."
+        )
+    return UpdateResult(
+        UpdateOutcome.NOT_UPDATED,
+        old,
+        now,
+        f"The image was sent, but the display still reports {now} and its image slots could not be read: "
+        "it returned to its old image, or the new one has the same version.",
+    )
+
+
 async def _update_smp(
     device: Device, image: bytes, find: FindDevice, on_progress: Callable[[int, int], None] | None
 ) -> UpdateResult:
     address = device.legacy.mac_address
+    reported = _version(device.profile.firmware)
     unlock = _unlocker(device)
     before: Any = None
     new_hash: bytes | None = None
@@ -421,12 +484,10 @@ async def _update_smp(
             f"first command it serves will confirm the new image; a reset before that returns it to {old}.",
         )
     await device.legacy.read_ident()  # step 5: confirms the new image
-    # The reboot ended the unlock: a claimed ESP32 refuses SMP (rc 11), a claimed nRF hides it.
-    await enable_ota(device)
-    await device.__aexit__(None, None, None)
-    async with smp.session(await _find(find, address)) as client:
-        running = _running(await smp.image_states(client))
-    await _connect(device)
+    booted = _version(device.profile.firmware)
+    running = await _running_after_reboot(device, find)
+    if running is None:
+        return _judge_by_version(old, reported, booted, _version(device.profile.firmware))
 
     after = _slot_version(running, device)
     if bytes(running.hash) == new_hash:
