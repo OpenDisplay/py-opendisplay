@@ -38,7 +38,8 @@ def _run(coro: Coroutine[Any, Any, _T]) -> _T:
         try:
             return await coro
         finally:
-            # Allow both stop_notify and the subsequent platform disconnect to finish.
+            # Allow both stop_notify and the subsequent platform disconnect to finish,
+            # but do not hold up the exit for a live link's full close limit.
             await drain_disconnects(2 * DROPPED_CLIENT_CLOSE_TIMEOUT)
 
     return asyncio.run(run())
