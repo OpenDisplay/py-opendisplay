@@ -23,6 +23,7 @@ from opendisplay.models.config import (
     GlobalConfig,
     ManufacturerData,
     PowerOption,
+    SecurityConfig,
     SystemConfig,
     TouchController,
 )
@@ -289,6 +290,21 @@ def test_system_hold_pins_accept_legacy_reserved_blob(extra: bytes) -> None:
     assert fields["sleep_hold_pins"] == list(blob[:8])
     assert fields["sleep_hold_high"] == blob[8]
     assert serialize_system_config(config_from_json(exported).system) == expected
+
+
+@pytest.mark.parametrize("slots", [bytes(8), b"\xff" * 8, b"\x00\xff" * 4])
+@pytest.mark.parametrize("legacy", [bytes(15), _SPARSE_SYSTEM[5:20]])
+def test_legacy_reserved_replaces_unused_slots(slots: bytes, legacy: bytes) -> None:
+    config = parse_config_response(_with_system_payload(_SPARSE_SYSTEM[:5] + slots + bytes(9)))
+    config.system = replace(config.system, reserved=legacy)
+    expected = _SPARSE_SYSTEM[:5] + legacy + bytes(2)
+    assert serialize_system_config(config.system) == expected
+    assert serialize_system_config(config_from_json(config_to_json(config)).system) == expected
+
+
+def test_legacy_reserved_may_match_active_holds() -> None:
+    system = SystemConfig.from_bytes(_SPARSE_SYSTEM)
+    assert serialize_system_config(replace(system, reserved=_SPARSE_SYSTEM[5:14])) == _SPARSE_SYSTEM[:14] + bytes(8)
 
 
 @pytest.mark.parametrize("reserved", [b"", bytes(range(1, 7))], ids=["empty", "six-byte-tail"])
@@ -632,3 +648,80 @@ def test_the_new_name_wins_when_both_are_present() -> None:
 
     assert config.binary_inputs[0].input_flags == _binary_input().input_flags
     assert config.binary_inputs[0].reserved_pins == _binary_input().reserved_pins
+
+
+# ─── The encryption key (0x27) ───────────────────────────────────────────────
+
+_KEY = bytes(range(0xA0, 0xB0))
+
+
+def _exported_with_key(key: object) -> dict:
+    security = SecurityConfig(
+        encryption_enabled=1, encryption_key=_KEY, session_timeout_seconds=0, flags=0, reset_pin=0xFF
+    )
+    exported = config_to_json(replace(_base_config(displays=[_display()]), security_config=security))
+    assert _packet(exported, "39")["encryption_key"] == _KEY.hex()
+    _packet(exported, "39")["encryption_key"] = key
+    return exported
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _KEY.hex(),
+        _KEY.hex().upper(),  # the Config Builder, for a key read from a device
+        "0x" + _KEY.hex(),
+        "0X" + _KEY.hex().upper(),
+        f" {_KEY.hex(' ')}\n",  # the Config Builder keeps the field as typed
+        _KEY.hex(":"),
+    ],
+)
+def test_encryption_key_is_read_in_every_spelling(text: str) -> None:
+    security = config_from_json(_exported_with_key(text)).security_config
+
+    assert security is not None
+    assert security.encryption_key == _KEY
+    assert security.encryption_enabled_flag is True
+
+
+@pytest.mark.parametrize("value", [None, "", " ", "0x", "0", "0x0", "0x00", 0, "0" * 32, "0x" + "0" * 32])
+def test_empty_or_zero_encryption_key_means_no_key(value: object) -> None:
+    security = config_from_json(_exported_with_key(value)).security_config
+
+    assert security is not None
+    assert security.encryption_key == bytes(16)
+
+
+def test_absent_encryption_key_means_no_key() -> None:
+    exported = _exported_with_key("")
+    del _packet(exported, "39")["encryption_key"]
+
+    security = config_from_json(exported).security_config
+
+    assert security is not None
+    assert security.encryption_key == bytes(16)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("zz" + _KEY.hex()[2:], "not a hex string"),
+        (_KEY.hex()[:-2], "got 30"),
+        (_KEY.hex()[:-1], "got 31"),
+        (_KEY.hex() + "b0", "got 34"),
+        ("0x1", "got 1"),
+        (int.from_bytes(_KEY), "not int"),
+        (list(_KEY), "not list"),
+        (False, "not bool"),
+        (0.0, "not float"),
+        (":", "got 0"),
+        ("0x:", "got 0"),
+    ],
+)
+def test_malformed_encryption_key_is_rejected_without_repeating_it(value: object, message: str) -> None:
+    """It must not become the all-zero key: that turns encryption off."""
+    with pytest.raises(ValueError, match=f"encryption_key .*{message}$") as exc:
+        config_from_json(_exported_with_key(value))
+
+    assert str(value) not in str(exc.value)
+    assert exc.value.__cause__ is None

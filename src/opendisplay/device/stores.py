@@ -165,7 +165,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                     raise OpenDisplayConnectionError("The qualified store connection changed")
                 channel.require_link(link)
 
-            with channel.pin_session(require_link, lambda: None):
+            with channel.pin_session(require_link):
                 if mutation:
                     await self._require_mutation_access()
                 yield

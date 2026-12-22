@@ -75,10 +75,7 @@ def _decode_c_string(value: bytes) -> str:
 
 @dataclass
 class SystemConfig:
-    """System configuration (TLV packet type 0x01).
-
-    Size: 22 bytes (packed struct from firmware)
-    """
+    """System configuration (TLV type 0x01, 22-byte packed firmware struct)."""
 
     ic_type: int  # uint16
     communication_modes: int  # uint8 bitfield
@@ -171,9 +168,11 @@ class SystemConfig:
         hold = bytes(self.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask])
         if len(self.reserved) <= 6:
             return hold + self.reserved.ljust(6, b"\x00")
-        if self.reserved[:9].ljust(9, b"\x00") != hold and (mask or any(pin not in (0, 0xFF) for pin in hold[:8])):
+        legacy = self.reserved[:15].ljust(15, b"\x00")
+        has_settings = mask != 0 or any(pin not in (0, 0xFF) for pin in self.sleep_hold_pins)
+        if has_settings and not legacy.startswith(hold):
             raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
-        return self.reserved[:15].ljust(15, b"\x00")
+        return legacy
 
 
 @dataclass
