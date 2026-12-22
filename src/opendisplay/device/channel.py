@@ -302,10 +302,8 @@ class SecureChannel:
                 self.reset()
 
     @contextmanager
-    def pin_session(
-        self, require_owner: Callable[[], None], legacy_timeout: Callable[[], int | None]
-    ) -> Iterator[None]:
-        """Check the original owner, link and session before every exchange."""
+    def pin_session(self, require_owner: Callable[[], None]) -> Iterator[None]:
+        """Check owner, link and session identity. Only the device expires an active transfer."""
         session = self.session
 
         def check() -> None:
@@ -314,7 +312,6 @@ class SecureChannel:
                 raise AuthenticationRequiredError(
                     "The session changed during multi-pass image storage. Start a fresh attempt"
                 )
-            self.require_session_budget(0, legacy_timeout=legacy_timeout())
 
         check()
         self._guard = check
@@ -326,19 +323,6 @@ class SecureChannel:
     async def prepare_session(self) -> None:
         """Renew a session if needed before beginning a pinned transaction."""
         await self._reauthenticate_if_needed()
-
-    def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
-        """Require enough session lifetime before the proactive renewal boundary."""
-        session = self.session
-        if session is None:
-            return
-        lifetime = getattr(session, "timeout_s", None)
-        if lifetime is None:
-            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
-        if lifetime and session.established_at + lifetime * 0.9 - time.monotonic() <= needed:
-            raise AuthenticationRequiredError(
-                "The session has insufficient time for multi-pass image storage. Start a fresh authenticated attempt"
-            )
 
     @contextmanager
     def before_next_write(self, action: Callable[[], None]) -> Iterator[None]:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import zlib
 from dataclasses import replace
 from functools import partial
@@ -288,18 +287,6 @@ class QualifiedUploadCommands:
     ) -> FlashSlotDetail:
         guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
         frame, _ = await self._frame_budget()
-        # Marked START erases one stride. Later strides are charged to DATA or END (0x0085).
-        start_timeout = raw_erase_timeout(info.stride_bytes, 4096)
-        chunk = self._channel.direct_chunk_size(frame)
-        if render_plan is not None and chunk > 0:
-            # Allow one second per DATA chunk plus START, a DATA stall, END, commit and verification.
-            self._channel.require_session_budget(
-                start_timeout
-                + math.ceil(len(payload) / chunk)
-                + 2 * NAMED_STORE_ACK_TIMEOUT
-                + NAMED_STORE_COMMIT_TIMEOUT
-                + self._device.TIMEOUT_ACK
-            )
         try:
             await self._send_qualified(
                 ref,
@@ -311,7 +298,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=start_timeout,
+                start_timeout=raw_erase_timeout(info.stride_bytes, 4096),
             )
         except BaseException as err:
             if isinstance(err, OpenDisplayError):

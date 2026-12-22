@@ -252,6 +252,11 @@ to `dev.stores.store_drive_image()`. This replaces the single-store
 `device.store_drive_image()` call. A named upload goes through STORE WRITE_START
 and never arms PRELOAD.
 
+Multi-pass storage never rejects or stops an upload based on predicted transfer time.
+The connection and authenticated session must remain valid throughout the write.
+The client renews sessions proactively between operations. During a transfer, the device
+decides when the session expires. If it rejects the session, start a fresh attempt.
+
 ```python
 from opendisplay import StoreFlag
 
