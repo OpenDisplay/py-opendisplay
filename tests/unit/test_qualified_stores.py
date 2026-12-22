@@ -54,7 +54,10 @@ _INITIALIZED_REF = StoreRef(EXCHANGES["initialize"]["reply_fields"][0], _H(EXCHA
 
 
 def _device(transport) -> OpenDisplayDevice:
-    return OpenDisplayDevice(transport=transport, auto_interrogate=False)
+    """Start the scripted exchanges after the firmware read normally done by connect()."""
+    device = OpenDisplayDevice(transport=transport, auto_interrogate=False)
+    device._fw_version = {"major": 3, "minor": 0, "patch": 0, "sha": "0" * 40}
+    return device
 
 
 def _ble(monkeypatch, fake):
