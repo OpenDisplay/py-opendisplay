@@ -24,7 +24,7 @@ from test_pipe_write_sender import _make_session
 from opendisplay import OpenDisplayDevice
 from opendisplay.crypto import decrypt_response
 from opendisplay.encoding.compression import zlib_window_bits
-from opendisplay.exceptions import BLETimeoutError, RefreshTimeoutError
+from opendisplay.exceptions import BLEConnectionError, BLETimeoutError, PanelBusyError, RefreshTimeoutError
 from opendisplay.models.capabilities import DeviceCapabilities
 from opendisplay.models.config import DisplayConfig, GlobalConfig, ManufacturerData, PowerOption, SystemConfig
 from opendisplay.models.enums import ColorScheme, PartialUpdateSupport, RefreshMode
@@ -982,3 +982,159 @@ def test_pipe_partial_encrypted_0x76_fallback_respects_budget():
     assert cmd == 0x0076
     assert 2 + len(payload) <= 154  # capped at ENCRYPTED_CHUNK_SIZE
     assert any(w[:2] == b"\x00\x71" for w in conn.written)  # budget forced a follow-up chunk
+
+
+# ─── An upload whose outcome is unknown must not leave the old frame in the state ─
+
+
+def _shown(image: Image.Image) -> PartialState:
+    """The state of a display that shows ``image``."""
+    return PartialState(
+        etag=0x01020304, last_image=image.tobytes(), width=image.width, height=image.height, bytes_per_pixel=1
+    )
+
+
+# path → (transmission_modes, panel width, replies up to the END ACK). The full path is reached with
+# a frame still in the state: the change is in the trailing partial byte of a 12 px panel (#169).
+_UNKNOWN_OUTCOME_PATHS = {
+    "0x76": (0, 16, (b"\x00\x76", b"\x00\x72")),
+    "pipe-partial": (0x10, 16, (start_ack(flags=0x03), data_ack({0}), END_ACK)),
+    "full": (0, 12, (b"\x00\x70", b"\x00\x71", b"\x00\x72")),
+    "full-pipe": (0x11, 12, (start_ack(), data_ack({0}), END_ACK)),
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "lost", "error"),
+    [
+        (path, lost, error)
+        for path in _UNKNOWN_OUTCOME_PATHS
+        for lost in ("START ACK", "END ACK", "refresh")
+        for error in (BLETimeoutError, BLEConnectionError, asyncio.CancelledError)
+        # Elsewhere an unanswered START falls back to another path instead of raising.
+        if path == "full" or (lost, error) != ("START ACK", BLETimeoutError)
+    ],
+)
+async def test_unknown_outcome_forgets_the_old_frame(path, lost, error):
+    modes, width, acks = _UNKNOWN_OUTCOME_PATHS[path]
+    device = _pipe_device(_config(transmission_modes=modes, pixel_width=width), width=width, height=8)
+    old, new = _mono(width, 8), _mono(width, 8)
+    new.putpixel((width - 1, 3), 1)
+    state = _shown(old)
+    answered = {"START ACK": 0, "END ACK": len(acks) - 1, "refresh": len(acks)}[lost]
+    conn = ScriptedConn([*acks[:answered], error])
+    device._attach(conn)
+
+    with pytest.raises(error):
+        await device.upload_prepared_image((_CHANGED_FRAME, None, new), state=state)
+    assert conn.written
+
+    # The panel may show the new frame, so sending the old one again is a real, full upload,
+    # also for a caller that persisted the state after the failure.
+    state = PartialState.from_bytes(state.to_bytes())
+    device = _pipe_device(_config(pixel_width=width), width=width, height=8)
+    conn = ScriptedConn(list(_DIRECT_FULL_ACKS))
+    device._attach(conn)
+    await device.upload_prepared_image((b"\x00" * 16, None, old), state=state)
+
+    assert conn.written[0][:2] == b"\x00\x70"
+    assert state.etag == int.from_bytes(conn.written[-1][3:7], "big") != 0
+    assert state.last_image == old.tobytes()
+
+
+async def test_unanswered_partial_start_then_lost_full_refresh_forgets_the_old_frame():
+    device = _device()
+    state = _shown(_image())
+    device._attach(ScriptedConn([BLETimeoutError, *_DIRECT_FULL_ACKS[:-1], BLETimeoutError]))
+
+    with pytest.raises(BLETimeoutError):
+        await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+
+    assert state == PartialState(width=16, height=8, bytes_per_pixel=1)
+
+
+async def test_state_is_already_cleared_while_an_upload_is_in_flight():
+    """A caller that saves the state from another task, or is killed, must not keep the old frame."""
+    device = _device()
+    state = _shown(_image())
+    conn = ScriptedConn(list(_DIRECT_PARTIAL_ACKS))
+    seen: list[int] = []
+    write = conn.write_command
+
+    async def spy(data: bytes, **kwargs: bool) -> None:
+        seen.append(state.etag)
+        await write(data, **kwargs)
+
+    conn.write_command = spy
+    device._attach(conn)
+
+    await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+
+    assert seen == [0, 0]
+    assert conn.written[0][3:7] == b"\x01\x02\x03\x04"  # the START still names the frame shown
+    assert state.last_image == _image(changed=True).tobytes()
+
+
+async def test_0x76_after_a_refused_pipe_partial_still_names_the_frame_shown():
+    device = _pipe_device(_config(transmission_modes=0x10), width=16, height=8)
+    state = _shown(_image())
+    conn = ScriptedConn([start_ack(flags=0x01), *_DIRECT_PARTIAL_ACKS])
+    device._attach(conn)
+
+    await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+
+    assert conn.written[1][:2] == b"\x00\x76"
+    assert conn.written[1][3:7] == b"\x01\x02\x03\x04"
+
+
+@pytest.mark.parametrize("failure", ["config form", "capabilities", "compression", "re-authentication"])
+@pytest.mark.parametrize("refused_before", [False, True])
+async def test_failure_before_anything_is_sent_keeps_the_state(failure, refused_before, monkeypatch):
+    device = _device(_config(transmission_modes=0x01))
+    conn = ScriptedConn([])
+    device._attach(conn)
+    uploader = device._uploader
+    if refused_before:  # an earlier partial refusal on this connection sends it straight to a full upload
+        uploader._partial_unavailable_config = device.config
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("before the wire")
+
+    async def fail_async() -> None:
+        fail()
+
+    if failure == "config form":
+        monkeypatch.setattr(uploader, "refuse_config_in_other_form", fail)
+    elif failure == "capabilities":
+        monkeypatch.setattr(uploader, "_color_scheme", fail)
+    elif failure == "compression":
+        monkeypatch.setattr("opendisplay.device.upload.compress_image_data", fail)
+    else:
+        _make_session(device)
+        monkeypatch.setattr(device._channel, "_reauthenticate_if_needed", fail_async)
+    state = _shown(_image())
+
+    with pytest.raises(RuntimeError, match="before the wire"):
+        await uploader.upload_prepared(_CHANGED_FRAME, None, _image(changed=True), RefreshMode.FULL, True, None, state)
+
+    assert conn.written == []
+    assert state == _shown(_image())
+
+    # The failed upload leaves nothing behind that a later command could trigger.
+    monkeypatch.undo()
+    await device._channel.write(b"\x00\x43")
+    assert state == _shown(_image())
+
+
+async def test_a_refused_start_costs_one_full_upload():
+    """A busy panel is still finishing some refresh, so even a definite refusal clears the state."""
+    device = _device()
+    state = _shown(_image())
+    device._attach(ScriptedConn([b"\xff\x76\x09\x00", *_DIRECT_FULL_ACKS]))
+
+    with pytest.raises(PanelBusyError):
+        await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+    assert state.last_image is None
+
+    await device.upload_prepared_image((_CHANGED_FRAME, None, _image(changed=True)), state=state)
+    assert state.last_image == _image(changed=True).tobytes()
