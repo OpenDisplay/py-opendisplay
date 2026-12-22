@@ -32,6 +32,9 @@ MAX_CACHE_RETRIES = 2
 
 # Bound each teardown step even when the backend never confirms a dropped link.
 DROPPED_CLIENT_CLOSE_TIMEOUT = 2.0
+# Closing a live link takes longer: BlueZ alone holds it about 2 s, a proxy adds its
+# round trip, and giving up early leaves the display connected. Bleak waits 10 s itself.
+LIVE_CLIENT_CLOSE_TIMEOUT = 10.0
 
 
 _disconnects: set[asyncio.Task[None]] = set()
@@ -310,20 +313,39 @@ class BLEConnection:
         if client is None:
             return
         self._notify_disconnect()
+        # A platform can lose its status handle before we close the client.
+        live = None
         try:
+            live = client.is_connected
             # Stop the BlueZ watcher first, in case the ACL disconnect fails.
-            if char is not None and client.is_connected:
+            if char is not None and live:
                 async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
                     await client.stop_notify(char)
+        except asyncio.CancelledError:
+            live = None  # Still close, but use the short timeout during loop shutdown.
+            raise
         except Exception as err:  # noqa: BLE001 - best-effort
-            _LOGGER.debug("stop_notify during teardown failed: %s", err)
+            _LOGGER.debug("Preparing to disconnect failed: %r", err)
         finally:
             # Even a remotely dropped link needs this to close its D-Bus connection.
+            # The link can drop while stop_notify is in flight, even when it raises.
+            if live and char is not None:
+                live = None
+                with contextlib.suppress(Exception):
+                    live = client.is_connected
+            limit = LIVE_CLIENT_CLOSE_TIMEOUT if live else DROPPED_CLIENT_CLOSE_TIMEOUT
             try:
-                async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
+                async with asyncio.timeout(limit):
                     await client.disconnect()
+            except TimeoutError:
+                _LOGGER.warning(
+                    "Disconnecting from %s timed out (limit %g s); %s",
+                    self.mac_address,
+                    limit,
+                    "the link had already dropped" if live is False else "the display may still be connected",
+                )
             except Exception as err:  # noqa: BLE001 - best-effort
-                _LOGGER.warning("Error during disconnect: %s", err)
+                _LOGGER.warning("Error during disconnect: %r", err)
 
     async def clear_cache(self) -> bool:
         """Clear the GATT services cache for this device.
