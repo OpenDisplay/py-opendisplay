@@ -714,31 +714,34 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     @_serialized
     async def read_ident(self) -> DeviceIdent:
-        """Read the device identity (READ_IDENT 0x0046).
+        """Read the plaintext device identity (0x0046) before or after authentication.
 
-        The command is plaintext on every firmware, like the firmware-version read, so it
-        works before authentication and on a device this client holds no key for.
-
-        Returns:
-            The identity. Its tail fields are ``None`` on firmware 2.x, which answers
-            without the 3.0 tail.
+        Firmware 2.x omits the 3.0 tail, so its fields are ``None``.
 
         Raises:
-            IdentNotSupportedError: If the firmware does not implement the command. Such
-                firmware stays silent, sends the "session required" frame, or sends a NACK.
-                Its ``timed_out`` is True for silence, which a slow link can also cause.
-            InvalidResponseError: If the reply is malformed
+            IdentNotSupportedError: Refusal or silence. Only silence sets ``timed_out``.
+            InvalidResponseError: The identity reply was malformed.
+            ProtocolError: Too many replies from other commands.
         """
-        self._ident_asked = True
         await self._conn.write_command(build_read_ident_command())
         try:
             with redraw.no_wait():  # older firmware answers with silence
-                response = await self._conn.read_response(timeout=self.TIMEOUT_IDENT)
+                response = await read_matching_echo(
+                    self._conn.read_response,
+                    CommandCode.READ_IDENT,
+                    self.TIMEOUT_IDENT,
+                    self.MAX_STRAY_CONFIG_FRAMES,
+                    purpose="identity",
+                    allow_nack=True,
+                )
         except OpenDisplayTimeoutError as err:
             raise IdentNotSupportedError(timed_out=True) from err
+        # Only cache a conclusive reply. A later config edit must retry after silence or a malformed frame.
         if is_ident_unsupported_frame(response):
+            self._ident_asked = True
             raise IdentNotSupportedError()
         self._ident = parse_read_ident(response)
+        self._ident_asked = True
         return self._ident
 
     @_serialized

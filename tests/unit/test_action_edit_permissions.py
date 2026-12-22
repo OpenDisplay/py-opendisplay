@@ -62,6 +62,33 @@ async def test_third_party_display_takes_no_action_table(fake_transport, known, 
     assert fake.written == ([_IDENT, INFO, READ] if known else [INFO, READ, _IDENT])
 
 
+async def test_repeated_config_before_ident_does_not_allow_a_write(fake_transport) -> None:
+    reply = _read_reply(_config(_packets(FW_FLAG_THIRD_PARTY)))
+    fake = fake_transport([_COUNTS, reply, reply, _THIRD])
+    async with _device(fake) as dev:
+        with pytest.raises(NotPermittedError):
+            await dev.set_slideshow(_SLIDESHOW)
+    assert fake.written == [INFO, READ, _IDENT]
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        (_IDENT, opendisplay.InvalidResponseError),
+        (opendisplay.OpenDisplayTimeoutError, opendisplay.IdentNotSupportedError),
+    ],
+)
+async def test_inconclusive_ident_blocks_write_and_is_retried(fake_transport, reply, error) -> None:
+    edit = [_COUNTS, _read_reply(_config(_packets(FW_FLAG_THIRD_PARTY)))]
+    fake = fake_transport([*edit, reply, *edit, _THIRD])
+    async with _device(fake) as dev:
+        with pytest.raises(error):
+            await dev.set_slideshow(_SLIDESHOW)
+        with pytest.raises(NotPermittedError):
+            await dev.set_slideshow(_SLIDESHOW)
+    assert fake.written == [INFO, READ, _IDENT] * 2
+
+
 async def test_incomplete_third_party_config_takes_no_action_table(fake_transport) -> None:
     fake = fake_transport([_THIRD, _COUNTS, _read_reply(_config(b"\x00\x04" + bytes(30)))])
     async with _device(fake) as dev:

@@ -86,8 +86,9 @@ async def _action_config_for_write(device: OpenDisplayDevice, raw: bytes, update
     ):
         try:
             await device.read_ident()
-        except (IdentNotSupportedError, InvalidResponseError) as err:
-            _LOGGER.debug("No identity from %s: %s", device.mac_address, err)
+        except IdentNotSupportedError as err:
+            if err.timed_out:
+                raise
 
     packets = list(iter_config_packets(updated[3:-2]))
     plain = all(packet_type is None or packet_type < LENGTH_PREFIXED_MIN_TYPE for packet_type, _ in packets)
