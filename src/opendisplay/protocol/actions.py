@@ -10,8 +10,9 @@ from ..models.actions import ActionEffect, ActionEntry, ActionEntryFlags, Action
 from ..models.panel_drive import PACKET_TYPE_ACTION_TABLE, LengthPrefixedPacket
 from ..models.stores import PACKET_TYPE_STORE_BINDINGS
 from .commands import CommandCode
+from .config_crc import require_config_crc
 from .config_parser import PACKET_TYPE_WIFI_CONFIG, WIFI_CONFIG_LEGACY_SIZE, iter_config_packets
-from .config_serializer import MAX_CONFIG_SIZE, calculate_config_crc, require_config_crc
+from .config_serializer import MAX_CONFIG_SIZE, calculate_config_crc
 
 _ENTRY = Struct("<BBHBB")
 _STEP = Struct("<BBBB")
@@ -124,15 +125,20 @@ def action_table_from_config(raw: bytes) -> tuple[ActionEntry, ...] | None:
 
 
 def edit_action_table_config(
-    raw: bytes, edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None]
+    raw: bytes,
+    edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None],
+    *,
+    uid: bytes | None = None,
 ) -> bytes:
     """Edit only the singleton action-table packet of a stored config container.
+
+    ``uid`` is the display's, needed to check the CRC of a claimed display's config.
 
     Raises:
         ConfigParseError: If the config does not match its CRC or cannot be edited safely.
     """
     packets = _config_packets(raw)
-    require_config_crc(raw)
+    require_config_crc(raw, uid)
     first_table, current = _first_action_table(packets)
     entries = edit(current)
     new_packets = [packet for packet in packets if packet[1] != PACKET_TYPE_ACTION_TABLE]

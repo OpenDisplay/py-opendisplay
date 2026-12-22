@@ -29,6 +29,7 @@ from ..protocol.slots import (
     validate_named_store_end_response,
 )
 from ..protocol.stores import STORE_PAGE_MAX, build_store_write_start_command, parse_store_write_start
+from .config_write import uid_for_config_crc
 from .imaging import prepare_multipass
 from .named_store import (
     NAMED_STORE_ACK_TIMEOUT,
@@ -223,7 +224,7 @@ class QualifiedUploadCommands:
             if ident is None:
                 raise ProtocolError("Named writes require a current device identity")
             raw = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
-            config = parse_named_store_config(raw)
+            config = parse_named_store_config(raw, await uid_for_config_crc(self._device, raw))
             plan = NamedStorePlan.from_config(
                 config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
             )
@@ -337,7 +338,7 @@ class QualifiedUploadCommands:
         if ident is None:
             raise ProtocolError("Named writes require a current device identity")
         raw_config = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
-        config = parse_named_store_config(raw_config)
+        config = parse_named_store_config(raw_config, await uid_for_config_crc(self._device, raw_config))
         if not config.displays:
             raise ProtocolError("Named writes require an installed display")
         mode = next(
