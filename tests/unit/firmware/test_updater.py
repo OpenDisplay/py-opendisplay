@@ -27,8 +27,10 @@ OLD, NEW = b"\x0a" * 32, b"\x0b" * 32
 
 
 def _fw(version: str) -> dict[str, Any]:
-    major, minor, patch = (int(p) for p in version.split("."))
-    return {"major": major, "minor": minor, "patch": patch, "sha": ""}
+    """``"3.0.0"``, or ``"3.0.0+abc"`` for a build with that commit."""
+    number, _, sha = version.partition("+")
+    major, minor, patch = (int(p) for p in number.split("."))
+    return {"major": major, "minor": minor, "patch": patch, "sha": sha}
 
 
 class _Legacy:
@@ -458,6 +460,66 @@ async def test_a_device_back_on_its_old_image_is_rolled_back(monkeypatch: pytest
 
     assert result.outcome is UpdateOutcome.ROLLED_BACK
     assert (result.version_before, result.version_after) == ("3.0.1", "3.0.1")
+
+
+@pytest.mark.parametrize(
+    ("target", "image", "ic_type"),
+    [
+        (FirmwareTarget.ESP32, ESP32_S3_IMAGE, ICType.ESP32_S3),
+        (FirmwareTarget.NRF52840, MCUBOOT_IMAGE, ICType.NRF52840),
+    ],
+)
+async def test_an_unclaimed_display_that_moved_to_3_5_is_updated_although_it_gives_no_smp_any_more(
+    monkeypatch: pytest.MonkeyPatch, target: FirmwareTarget, image: bytes, ic_type: ICType
+) -> None:
+    device = _Device(target=target, version="3.4.0", ic_type=ic_type, versions_after=["3.5.0"])
+    _Smp(monkeypatch, device, [[_slot(0, "3.4.0", OLD, active=True, confirmed=True)]])
+
+    result = await update(device, image, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert (result.version_before, result.version_after) == ("3.4.0", "3.5.0")
+    assert "claim it before the next one" in result.detail
+    assert device.calls.count("smp_session:OD4064C9") == 1  # the upload; nothing asks for SMP again
+    assert device.calls[-2:] == ["connect", "read_ident"] and device.connected
+
+
+async def test_a_development_build_that_refuses_smp_is_told_by_its_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = _Device(version="3.0.0+aaa", versions_after=["3.0.0+bbb", "3.0.0+bbb"])
+    scripted = _Smp(monkeypatch, device, [_before()])
+    real_upload = smp.upload
+
+    async def upload(*args: Any, **kwargs: Any) -> None:
+        await real_upload(*args, **kwargs)
+        scripted.session_errors.append(smp.SmpRefusedError("group 1 command 0", 11))
+
+    monkeypatch.setattr(smp, "upload", upload)
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert result.version_after == "3.0.0"
+    assert device.connected
+
+
+@pytest.mark.parametrize("state", [SecState.UNCLAIMED, SecState.CLAIMED])
+async def test_a_refused_smp_link_proves_nothing_when_the_firmware_is_the_same_or_the_display_claimed(
+    monkeypatch: pytest.MonkeyPatch, state: SecState
+) -> None:
+    same = state == SecState.UNCLAIMED
+    device = _Device(version="3.0.0+aaa", state=state, versions_after=["3.0.0+aaa" if same else "3.0.0+bbb"] * 2)
+    scripted = _Smp(monkeypatch, device, [_before()])
+    real_upload = smp.upload
+
+    async def upload(*args: Any, **kwargs: Any) -> None:
+        await real_upload(*args, **kwargs)
+        scripted.session_errors.append(smp.SmpError("The display offers no SMP service"))
+
+    monkeypatch.setattr(smp, "upload", upload)
+
+    with pytest.raises(smp.SmpError, match="no SMP service"):
+        await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+    assert device.connected
 
 
 async def test_a_device_that_does_not_come_back_says_what_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
