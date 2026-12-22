@@ -81,7 +81,7 @@ from ..sec2.wire import CMD_SEC_STATUS, SecStatus, parse_sec_status
 from ..sensors import SensorReading, read_sensor_values
 from ..slideshow import SlideshowConfig, apply_slideshow
 from ..transport import BLEConnection, TcpTransport, Transport
-from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
+from .channel import MAX_STRAY_AUTH_FRAMES, FrameLimitError, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
 from .config_write import warn_flash_config_counts, write_action_config
 from .imaging import _capabilities_from_config
@@ -245,7 +245,9 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         self._fw_version: FirmwareVersion | None = None
         # The READ_IDENT answer, once asked on this object; None when not answered.
         self._ident: DeviceIdent | None = None
+        # Layout discovery probes once. Flagged edits retry until a reply or explicit refusal.
         self._ident_asked = False
+        self._ident_answered = False
 
         # Encryption session state (populated by authenticate())
         self._encryption_key = encryption_key
@@ -479,7 +481,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         if not self._ident_asked and firmware["major"] >= IDENT_MIN_MAJOR:
             try:
                 await self.read_ident()
-            except (IdentNotSupportedError, InvalidResponseError) as err:
+            except (IdentNotSupportedError, InvalidResponseError, FrameLimitError) as err:
                 _LOGGER.debug("No identity from %s: %s", self.mac_address, err)
         self._uploader.refuse_layout_not_honoured()
 
@@ -719,6 +721,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
             ProtocolError: Too many replies from other commands.
         """
         await self._conn.write_command(build_read_ident_command())
+        self._ident_asked = True
         try:
             with nullcontext() if self._expects_ident else redraw.no_wait():
                 response = await read_matching_echo(
@@ -731,12 +734,11 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
                 )
         except OpenDisplayTimeoutError as err:
             raise IdentNotSupportedError(timed_out=True) from err
-        # Only cache a conclusive reply. A later config edit must retry after silence or a malformed frame.
         if is_ident_unsupported_frame(response):
-            self._ident_asked = True
+            self._ident_answered = True
             raise IdentNotSupportedError()
         self._ident = parse_read_ident(response)
-        self._ident_asked = True
+        self._ident_answered = True
         return self._ident
 
     @_serialized

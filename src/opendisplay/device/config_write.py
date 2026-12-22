@@ -81,13 +81,15 @@ async def _apply_action_permissions(device: OpenDisplayDevice, packets: list[byt
     if (
         any(flags & FW_FLAG_THIRD_PARTY for _, flags in manufacturers)
         and firmware["major"] >= IDENT_MIN_MAJOR
-        and not device._ident_asked
+        and not device._ident_answered
     ):
         try:
             await device.read_ident()
         except IdentNotSupportedError as err:
             if err.timed_out:
-                raise
+                raise IdentNotSupportedError(
+                    "READ_IDENT timed out, so nothing was written. Retry the edit.", timed_out=True
+                ) from err
 
     plain = all(packet[1] < LENGTH_PREFIXED_MIN_TYPE for packet in packets)
     check_config_write(stored, firmware, device._ident, plain=plain)

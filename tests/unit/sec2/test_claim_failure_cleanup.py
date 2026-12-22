@@ -8,11 +8,14 @@ import threading
 import time
 
 import pytest
-from test_cli_sec2 import _run, answers, peer  # noqa: F401 - fixtures
+from claim_cli import claim_answers, claim_peer, run_cli
 
 from opendisplay import cli_common
 from opendisplay.sec2 import wire
 from opendisplay.sec2.keystore import JsonFileKeyStore
+
+answers = pytest.fixture(claim_answers)
+peer = pytest.fixture(claim_peer)
 
 SLOW = 0.15  # Three polls of the CLI countdown.
 REFUSED = "Claim refused (RATE_LIMITED, wait 60s)"
@@ -33,7 +36,7 @@ def argv(request):
 
 
 @pytest.fixture
-def fail_claim(monkeypatch, peer, answers, tmp_path, capsys, argv):  # noqa: F811
+def fail_claim(monkeypatch, peer, answers, tmp_path, capsys, argv):
     """Replace one response and capture stderr as soon as its disconnect starts."""
     read, disconnect = peer.read_response, peer.disconnect
 
@@ -60,7 +63,7 @@ def fail_claim(monkeypatch, peer, answers, tmp_path, capsys, argv):  # noqa: F81
         if step != "start":
             answers.append("004729")
         with pytest.raises(SystemExit):
-            _run(tmp_path, *argv)
+            run_cli(tmp_path, *argv)
         assert not peer.claimed or step == "finish"
         assert len(output) == 1 and expected in " ".join(output[0].split())
         error = " ".join((output[0] + capsys.readouterr().err).split())
@@ -70,7 +73,7 @@ def fail_claim(monkeypatch, peer, answers, tmp_path, capsys, argv):  # noqa: F81
     return run
 
 
-def _pending(tmp_path, peer):  # noqa: F811
+def _pending(tmp_path, peer):
     return JsonFileKeyStore(tmp_path / "keys.json").pending_claims(peer.uid)
 
 
@@ -89,7 +92,7 @@ def test_slow_cleanup_keeps_the_error(fail_claim, step, event):
 
 @pytest.mark.parametrize("clock", ["normal", "deadline", "suspend"])
 @pytest.mark.parametrize("step", FAILURES)
-def test_stalled_disconnect(fail_claim, monkeypatch, peer, step, clock):  # noqa: F811
+def test_stalled_disconnect(fail_claim, monkeypatch, peer, step, clock):
     """Shutdown stays bounded regardless of the time left on the device."""
 
     async def stall(_):
@@ -133,7 +136,7 @@ def test_bounded_cleanup_after_staging(fail_claim, monkeypatch, stalled, event):
 
 
 @pytest.mark.parametrize("first", ["link loss", "interrupt"])
-def test_interrupt_during_cleanup_after_finish(monkeypatch, peer, answers, tmp_path, capsys, argv, first):  # noqa: F811
+def test_interrupt_during_cleanup_after_finish(monkeypatch, peer, answers, tmp_path, capsys, argv, first):
     """Ctrl+C while the CLI waits for a cancelled operation cannot hide the doubtful ownership."""
     read, disconnect = peer.read_response, peer.disconnect
 
@@ -158,7 +161,7 @@ def test_interrupt_during_cleanup_after_finish(monkeypatch, peer, answers, tmp_p
     monkeypatch.setattr(peer, "read_response", lose)
     answers.append("004729")
     with pytest.raises(SystemExit):
-        _run(tmp_path, *argv)
+        run_cli(tmp_path, *argv)
     error = capsys.readouterr().err
     assert UNCONFIRMED in error and "Claim cancelled" not in error
     assert _pending(tmp_path, peer)

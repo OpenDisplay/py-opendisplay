@@ -130,7 +130,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=raw_erase_timeout(info.stride_bytes, info.erase_bytes),
+                start_timeout=_start_timeout(info, len(data) + _SD_STRIDE_EXTRA, info.erase_bytes),
             )
 
     async def _ordinary_guard(
@@ -194,7 +194,9 @@ class QualifiedUploadCommands:
             if len(frames) != plan.total:
                 raise ValueError(f"Multi-pass image has {len(frames)} bytes, expected {plan.total}")
             payload = await _compress(frames) if compressed else frames
-            return await self._commit_named(info, ref, identity, body, payload, restart_fingerprint, progress_callback)
+            return await self._commit_named(
+                info, ref, identity, body, payload, plan, restart_fingerprint, progress_callback
+            )
 
     async def store_drive_image(
         self,
@@ -255,7 +257,7 @@ class QualifiedUploadCommands:
                 uncompressed_size=plan.total if plan.compress else None,
             )
             detail = await self._commit_named(
-                info, ref, identity, body, payload.data, restart_fingerprint, progress_callback, render_plan=plan
+                info, ref, identity, body, payload.data, plan, restart_fingerprint, progress_callback, rendered=True
             )
             return NamedStoreResult(detail, payload.processed)
 
@@ -280,12 +282,13 @@ class QualifiedUploadCommands:
         identity: NamedStoreIdentity,
         body: bytes,
         payload: bytes,
+        plan: NamedStorePlan,
         restart_fingerprint: int | None,
         progress_callback: Callable[[int, int], None] | None,
         *,
-        render_plan: NamedStorePlan | None = None,
+        rendered: bool = False,
     ) -> FlashSlotDetail:
-        guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
+        guard = await self._named_guard(info, ref, identity, restart_fingerprint, plan if rendered else None)
         frame, _ = await self._frame_budget()
         try:
             await self._send_qualified(
@@ -298,7 +301,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=raw_erase_timeout(info.stride_bytes, 4096),
+                start_timeout=_start_timeout(info, plan.total + _ODF2_HEADER_SIZE, 4096),
             )
         except BaseException as err:
             if isinstance(err, OpenDisplayError):
@@ -444,6 +447,20 @@ class QualifiedUploadCommands:
 
 async def _compress(data: bytes) -> bytes:
     return await asyncio.to_thread(compress_image_data, data, window_bits=FIRMWARE_ZLIB_WINDOW_BITS)
+
+
+# START on a card reserves the whole file, and INFO reports no stride to size it by. An ordinary
+# file counts as FLASH_INFO's stride does, frame + 32 (0x0047); a multi-pass one is its header and
+# every pass (§ 12.4). Both round up to 4 KiB.
+_SD_STRIDE_EXTRA = 32
+_ODF2_HEADER_SIZE = 40
+
+
+def _start_timeout(info: StoreInfo, sd_bytes: int, erase_bytes: int) -> float:
+    """Allow one raw stride erase, or the reservation of ``sd_bytes`` on a card."""
+    if info.backend == StoreBackend.SD:
+        return raw_erase_timeout(sd_bytes, 4096)
+    return raw_erase_timeout(info.stride_bytes, erase_bytes)
 
 
 def _require_slot(info: StoreInfo, slot: int) -> None:

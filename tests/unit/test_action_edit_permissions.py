@@ -9,6 +9,7 @@ from test_actions import BOOT, INFO, READ, TIMER, _config, _read_reply, _table
 
 import opendisplay
 from opendisplay import ConfigParseError, ConfigReadOnlyError, NotPermittedError, OpenDisplayDevice, SlideshowConfig
+from opendisplay.device.channel import FrameLimitError
 from opendisplay.models.config import FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY
 from opendisplay.protocol.actions import parse_action_table
 
@@ -90,18 +91,21 @@ async def test_flagged_config_requires_ident_before_edit(fake_transport, packets
 
 
 @pytest.mark.parametrize(
-    ("reply", "error"),
+    ("replies", "error"),
     [
-        (_IDENT, opendisplay.InvalidResponseError),
-        (opendisplay.OpenDisplayTimeoutError, opendisplay.IdentNotSupportedError),
+        ([_IDENT], opendisplay.InvalidResponseError),
+        ([opendisplay.OpenDisplayTimeoutError], opendisplay.IdentNotSupportedError),
+        ([READ] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1), FrameLimitError),
     ],
 )
-async def test_inconclusive_ident_blocks_write_and_is_retried(fake_transport, reply, error) -> None:
+async def test_inconclusive_ident_blocks_write_and_is_retried(fake_transport, replies, error) -> None:
     edit = [_COUNTS, _read_reply(_config(_packets(FW_FLAG_THIRD_PARTY)))]
-    fake = fake_transport([*edit, reply, *edit, _THIRD])
+    fake = fake_transport([*edit, *replies, *edit, _THIRD])
     async with _device(fake) as dev:
-        with pytest.raises(error):
+        with pytest.raises(error) as exc:
             await dev.set_slideshow(_SLIDESHOW)
+        if error is opendisplay.IdentNotSupportedError:
+            assert exc.value.timed_out and "nothing was written" in str(exc.value)
         with pytest.raises(NotPermittedError):
             await dev.set_slideshow(_SLIDESHOW)
     assert fake.written == [INFO, READ, _IDENT] * 2

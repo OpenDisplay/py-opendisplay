@@ -50,11 +50,12 @@ def _info(
     binding: bytes = _REF[1:],
     flags: StoreFlag = _FLAGS,
     backend: StoreBackend = StoreBackend.RAW,
+    frame_bytes: int = 2,
     stride: int = 4096,
     erase: int = 4096,
 ) -> bytes:
     geometry = (stride, 6 * stride, erase) if backend == StoreBackend.RAW else (0, 0, 0)
-    return _H("00 58 02") + struct.pack("<BBBBHBIIII8s", 2, backend, 2, 4, flags, 5, 2, *geometry, binding)
+    return _H("00 58 02") + struct.pack("<BBBBHBIIII8s", 2, backend, 2, 4, flags, 5, frame_bytes, *geometry, binding)
 
 
 def _qualified_detail(slot: int, **kwargs) -> bytes:
@@ -214,7 +215,7 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     assert end == _H("00 72 00")
     assert verify == _H("00 58 04") + _REF + _SLOT
     waits = [call.kwargs["timeout"] for call in ble.read_response.await_args_list[-5:-1]]
-    assert waits == pytest.approx([20.0 if restart else 38.8, 90, 90, 130])
+    assert waits == pytest.approx([20.4 if restart else 38.8, 90, 90, 130])
 
 
 @pytest.mark.parametrize(
