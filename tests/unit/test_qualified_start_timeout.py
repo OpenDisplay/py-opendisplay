@@ -87,8 +87,8 @@ async def test_rendered_card_upload_budgets_the_reservation_in_the_session() -> 
     device, ble = _setup(info, *replies, info=info)
     async with device:
         ref = await _ref(device)
-        # 90% of 480 s covers a 20 s START and the transfer, but not reserving three passes (161 s).
-        device._channel.session.timeout_s = 480
+        # The 432 s left cover a 20 s START and the transfer, but not reserving three passes (161 s).
+        device._channel.session.established_at -= 3600 * 0.9 - 432
         with pytest.raises(AuthenticationRequiredError, match="insufficient time"):
             await device.stores.store_drive_image(
                 ref, 1, Image.new("RGB", (1600, 1200)), mode="colour16", dither_mode=DitherMode.NONE
