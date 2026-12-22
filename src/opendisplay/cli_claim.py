@@ -14,6 +14,12 @@ from typing import Any
 from .cli_common import _console
 from .exceptions import OpenDisplayError
 from .sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, Phase
+from .transport.connection import DROPPED_CLIENT_CLOSE_TIMEOUT
+
+_POLL = 0.05
+_CLEANUP_LIMIT = 2 * DROPPED_CLIENT_CLOSE_TIMEOUT  # Both teardown steps of a normal disconnect.
+_GRACE = 0.2  # A cleanup that ends at the deadline may still report its error.
+_FAILED = (Phase.ENDED, Phase.UNCONFIRMED)  # The flow has retired itself and is cleaning up.
 
 
 async def _input(flow: ClaimFlow) -> str:
@@ -53,22 +59,46 @@ async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: st
             if previous != seconds:
                 print(f"\r{seconds:3}s left   {label}", file=sys.stderr, end="", flush=True)
                 previous = seconds
-            await asyncio.wait((task,), timeout=0.05)
-            if not task.done():
+            await asyncio.wait((task,), timeout=_POLL)
+            if task.done():
+                break
+            if flow.phase not in _FAILED:
                 flow.check_active()
-        return task.result()
+            elif not flow.remaining:
+                raise TimeoutError
     finally:
         print(file=sys.stderr)
+        await _settle(task, flow)
+    return task.result()
+
+
+async def _settle(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
+    """Stop waiting for the operation, but give its cleanup a short time to finish.
+
+    Ctrl+C during that time ends it at once. An unsent key may then stay staged, which is safe.
+    """
+    try:
         if not task.done():
-            task.cancel()
-            await asyncio.wait((task,), timeout=flow.remaining)
-            if not task.done():
+            # A failed flow is already closing the link and discarding an unsent key.
+            # Cancelling it here would hide its error and leave that key staged.
+            if flow.phase not in _FAILED:
                 task.cancel()
-                task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
-                if flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
-                    raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
-            elif not task.cancelled():
-                task.result()
+            await asyncio.wait((task,), timeout=min(flow.remaining, _CLEANUP_LIMIT) + _GRACE)
+    finally:
+        _report(task, flow)
+
+
+def _report(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
+    """Raise what the flow knows. It matters more than why the wait ended, Ctrl+C included."""
+    if not task.done():
+        task.cancel()
+        task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+    elif not task.cancelled():
+        if flow.phase in _FAILED:
+            task.result()
+        return
+    if flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
+        raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
 
 
 async def claim_display(flow: ClaimFlow) -> None:
