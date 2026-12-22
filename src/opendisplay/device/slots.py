@@ -83,21 +83,21 @@ class SlotStore:
         self.needs_disarm = False
         self._answered = False
 
-    async def info(self, ident: DeviceIdent | None, timeout: float) -> FlashInfo:
+    async def info(self, ident: DeviceIdent | None, timeout: float, redraw_keys: tuple[str, ...]) -> FlashInfo:
         """Probe the store with an admitted INFO exchange."""
         if ident is not None and ident.proto_minor < FLASH_INFO_MIN_PROTO_MINOR:
             raise SlotStoreNotSupportedError(
                 f"Image slot store is not supported by protocol 2.{ident.proto_minor} (requires 2.4)"
             )
         await self._channel.write(build_flash_info_command())
-        # Firmware before unknown-opcode replies can stay silent. A display known to have the command
-        # is silent only while it is busy, so a noted redraw is waited out.
-        known = self._answered or ident is not None
+        # A store display on a previous connection can still be holding replies.
+        # Only treat silence as unsupported when there is no evidence of a store.
+        known = self._answered or ident is not None or redraw.store_redrawing(*redraw_keys)
         try:
             with nullcontext() if known else redraw.no_wait():
                 response = await self._channel.read(timeout)
         except OpenDisplayTimeoutError as err:
-            if self._answered:
+            if known:
                 raise
             message = "Image slot store is not supported (no FLASH_INFO reply)"
             if isinstance(err.__cause__, OpenDisplayTimeoutError):
@@ -238,7 +238,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
 
         Raises SlotStoreNotSupportedError if the firmware does not implement the store.
         """
-        return await self._slots.info(self._ident, self.TIMEOUT_ACK)
+        return await self._slots.info(self._ident, self.TIMEOUT_ACK, self._redraw_keys())
 
     @serialized
     async def flash_list(self) -> list[FlashSlot]:
@@ -285,7 +285,7 @@ class SlotStoreCommands(CommandLock, _ImagePreparation):  # pylint: disable=too-
         The device answers nothing while the panel refreshes, so the next command waits for that.
         """
         await self._slots.display(await self.flash_info(), slot, self.TIMEOUT_ACK)
-        redraw.mark_redrawing(*self._redraw_keys())
+        redraw.mark_redrawing(*self._redraw_keys(), store_display=True)
 
     @serialized
     async def flash_preload(self, slot: int | None) -> None:

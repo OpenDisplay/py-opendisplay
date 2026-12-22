@@ -7,6 +7,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from queue_link import QueueLink
 from test_device_slots import _KEY_D2H, _KEY_H2D, _sealed
 from test_store_protocol import EXCHANGES, VECTORS
 
@@ -24,6 +25,7 @@ from opendisplay import (
     StoreDiscoveryRequiredError,
     StoreErrorCode,
     StoreNotSupportedError,
+    redraw,
 )
 from opendisplay.device.api import Device
 from opendisplay.models.stores import StoreBackend, StoreFlag, StoreRef, StoreState
@@ -732,24 +734,6 @@ async def test_adopted_legacy_store_requires_owner_without_automatic_retry(fake_
     assert fake.written == [_H(legacy["info_request"]), _H(legacy[request])]
 
 
-class _QueueLink(BLEConnection):
-    """The real notification queue and timeouts, with ``peer(frame)`` giving (delay, reply)."""
-
-    def __init__(self, peer) -> None:
-        super().__init__("AA:BB:CC:DD:EE:FF")
-        self._peer = peer
-
-    async def connect(self) -> None:
-        self._client = SimpleNamespace(mtu_size=247, is_connected=True)
-
-    async def disconnect(self) -> None:
-        self._client = None
-
-    async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
-        delay, reply = self._peer(data)
-        asyncio.get_running_loop().call_later(delay, self._notification_queue.put_nowait, reply)
-
-
 def _refreshing_peer(replies: dict[bytes, bytes], display: bytes):
     """Acknowledge ``display`` at once, then hold every reply for a 0.2 s refresh."""
     until = 0.0
@@ -768,12 +752,38 @@ def _refreshing_peer(replies: dict[bytes, bytes], display: bytes):
 async def test_legacy_command_waits_for_the_refresh_after_display(ident) -> None:
     info, display, erase = _H("00 47"), _H("00 4B 00"), _H("00 49 00")
     replies = {info: _H("00 47 01 02 00 10 00 00 00 20 00 00"), display: display, erase: erase}
-    async with _device(_QueueLink(_refreshing_peer(replies | {_IDENT_REQUEST: _IDENT}, display))) as dev:
+    async with _device(QueueLink(_refreshing_peer(replies | {_IDENT_REQUEST: _IDENT}, display))) as dev:
         dev.TIMEOUT_ACK = 0.05
         if ident is not None:
             await dev.read_ident()
         await dev.flash_display(0)
         await dev.flash_erase(0)
+
+
+async def test_unidentified_store_refresh_survives_a_new_device_on_the_same_address() -> None:
+    info, display, erase = _H("00 47"), _H("00 4B 00"), _H("00 49 00")
+    peer = _refreshing_peer({info: _H(VECTORS["legacy"]["raw_info"]), display: display, erase: erase}, display)
+    async with _device(QueueLink(peer)) as dev:
+        await dev.flash_display(0)
+    async with _device(QueueLink(peer)) as reconnected:
+        reconnected.TIMEOUT_ACK = 0.05
+        await reconnected.flash_erase(0)
+
+
+async def test_unrelated_redraw_does_not_extend_an_unidentified_store_probe(fake_transport, monkeypatch) -> None:
+    address = "AA:BB:CC:DD:EE:FF"
+    redraw.mark_redrawing(address)
+    fake = fake_transport()
+    fake.mac_address = address
+
+    async def silent(timeout: float) -> bytes:
+        assert redraw.remaining(address) == 0
+        raise OpenDisplayTimeoutError
+
+    monkeypatch.setattr(fake, "read_response", silent)
+    async with _device(fake) as dev:
+        with pytest.raises(SlotStoreNotSupportedError):
+            await dev.flash_info()
 
 
 async def test_store_that_answered_before_is_not_reported_unsupported(fake_transport) -> None:
@@ -803,10 +813,11 @@ async def test_store_command_waits_for_the_refresh_after_display() -> None:
         until = time.monotonic() + 0.2
         return held, _reply("display")
 
-    async with _device(_QueueLink(peer)) as dev:
+    async with _device(QueueLink(peer)) as dev:
         dev.TIMEOUT_ACK = 0.05
         await dev.stores.discover()
         ref = (await dev.stores.info(7)).ref
         await dev.stores.display(ref, 238)
+        assert redraw.store_redrawing(*dev._redraw_keys())
         assert (await dev.stores.info(7)).ref == ref
         assert dev._conn.is_connected

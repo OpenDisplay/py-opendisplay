@@ -482,7 +482,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                 build_store_display_command(ref, slot, record.digest, fingerprint),
                 lambda data: parse_store_display(data, ref, slot),
             )
-            redraw.mark_redrawing(*self._device._redraw_keys())  # pylint: disable=protected-access
+            redraw.mark_redrawing(*self._device._redraw_keys(), store_display=True)  # pylint: disable=protected-access
 
     async def erase(self, ref: StoreRef, slot: int) -> None:
         """Logically delete the observed slot in the selected store."""

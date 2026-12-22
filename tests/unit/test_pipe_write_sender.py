@@ -675,16 +675,18 @@ async def test_encrypted_full_pipe_end_to_end_through_execute_upload() -> None:
     assert all(p[:2] != b"\x00\x70" for p in plaintexts)  # never fell back to legacy
 
 
-async def test_tail_probe_is_not_stretched_by_a_noted_redraw(monkeypatch) -> None:
-    dev, conn = make_device([data_ack({0, 1}), BLETimeoutError, data_ack({0, 1, 2})], max_queue_size=4)
+async def test_pipe_data_and_tail_probes_keep_their_timeouts_during_a_noted_redraw(monkeypatch) -> None:
+    responses = [BLETimeoutError, data_ack({0, 1}), BLETimeoutError, data_ack({0, 1, 2})]
+    dev, conn = make_device(responses, max_queue_size=4)
     redraw.mark_redrawing("display")
-    waits = []
     read = conn.read_response
 
-    async def record(timeout: float = 5.0) -> bytes:
-        waits.append(redraw.remaining("display") > 0)
+    async def check_timeout(timeout: float) -> bytes:
+        assert redraw.remaining("display") == 0
         return await read(timeout)
 
-    monkeypatch.setattr(conn, "read_response", record)
+    monkeypatch.setattr(conn, "read_response", check_timeout)
     await dev._uploader.send_pipe_chunks([b"a", b"b", b"c"], _params(window=4, ack_every=2), chunk_timeout=5.0)
-    assert waits == [True, False, False]  # only the short tail reads ignore the note
+    assert conn.timeouts == [5.0, 5.0, dev.TIMEOUT_PIPE_TAIL_FLUSH, dev.TIMEOUT_PIPE_TAIL_FLUSH]
+    assert _seqs(conn) == [0, 1, 2, 0, 2]
+    assert redraw.remaining("display") > 0
