@@ -7,7 +7,7 @@ import struct
 import time
 import zlib
 from dataclasses import replace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from PIL import Image
@@ -615,8 +615,7 @@ async def test_rendered_upload_never_overwrites_an_occupied_slot(backend, state,
     assert _commands(ble)[-1] == _H("00 58 04") + _REF + _SLOT
 
 
-@pytest.mark.parametrize("reach_renewal_boundary", [False, True])
-async def test_large_upload_checks_elapsed_session_age_only(monkeypatch, reach_renewal_boundary):
+async def test_large_upload_finishes_before_session_renewal(monkeypatch):
     config, frames = _prepared_named()
     payload = NamedStorePayload(bytes(600_000), zlib.crc32(frames), Image.new("RGB", (8, 2)))
     monkeypatch.setattr(qualified_upload.NamedStorePayload, "render", lambda *_args: payload)
@@ -637,23 +636,39 @@ async def test_large_upload_checks_elapsed_session_age_only(monkeypatch, reach_r
     )
     async with device:
         ref = await _ref(device)
-        device._channel.session.established_at -= 3200  # 40 seconds until proactive renewal
+        channel = device._channel
+        session = channel.session
+        session.timeout_s = 60
+        session.established_at -= 50
+        renew = AsyncMock()
+        channel.renew = renew
 
         def progress(sent: int, _total: int) -> None:
-            if reach_renewal_boundary and sent == 10 * ENCRYPTED_CHUNK_SIZE:
-                device._channel.session.established_at -= 50
+            if sent == 10 * ENCRYPTED_CHUNK_SIZE:
+                session.established_at -= 11  # Past the reported lifetime, but the device still accepts DATA.
 
-        upload = device.stores.store_drive_image(
+        result = await device.stores.store_drive_image(
             ref, 1, Image.new("RGB", (8, 2)), mode="colour16", progress_callback=progress
         )
-        if reach_renewal_boundary:
-            with pytest.raises(AuthenticationRequiredError, match="renewal"):
-                await upload
-            ble.disconnect.assert_awaited_once()
-        else:
-            await upload
+        assert result.detail.digest == payload.digest
+        assert channel.session is session
+        renew.assert_not_awaited()
+        await channel.prepare_session()
+        renew.assert_awaited_once_with()
     sent = sum(len(cmd) - 2 for cmd in _commands(ble) if cmd[:2] == _H("00 71"))
-    assert sent == (10 * ENCRYPTED_CHUNK_SIZE if reach_renewal_boundary else 600_000)
+    assert sent == 600_000
+
+
+async def test_active_upload_stops_on_device_session_expiration():
+    device, ble = _setup(_info(), _qualified_detail(1), _start_ack(_H("00 70")))
+    # The device reports SESSION_REQUIRED in plaintext instead of acknowledging DATA.
+    ble.read_response.side_effect = [*ble.read_response.side_effect, _H("00 71 FE")]
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(AuthenticationRequiredError):
+            await device.stores.write(ref, 1, _FRAME)
+        ble.disconnect.assert_awaited_once()
+    assert _commands(ble)[-1][:2] == _H("00 71")
 
 
 @pytest.mark.parametrize("failure", ["render", "config"])

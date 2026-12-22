@@ -254,7 +254,8 @@ and never arms PRELOAD.
 
 Multi-pass storage never rejects or stops an upload based on predicted transfer time.
 The connection and authenticated session must remain valid throughout the write.
-If the session reaches its renewal threshold (90% of its lifetime), start a fresh attempt.
+The client renews sessions proactively between operations. During a transfer, the device
+decides when the session expires. If it rejects the session, start a fresh attempt.
 
 ```python
 from opendisplay import StoreFlag
