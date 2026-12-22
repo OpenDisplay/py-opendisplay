@@ -227,6 +227,18 @@ async def enable_ota(device: Device) -> None:
         raise UpdateRefusedError(_CLAIM_FIRST) from err
 
 
+def _is_nordic(device: Device) -> bool:
+    return _target(device) in (FirmwareTarget.NRF52840, FirmwareTarget.NRF54)
+
+
+async def _clear_gatt_cache(device: Device) -> None:
+    """Make the next link discover the service table again; a failed clear is ignored."""
+    try:
+        await device.legacy.clear_gatt_cache()
+    except OpenDisplayError as err:
+        _LOGGER.debug("No GATT cache cleared for %s: %s", device.legacy.mac_address, err)
+
+
 async def _send_unlock(device: Device) -> None:
     """Send the sealed ENTER_DFU; on an nRF, also make sure the next link finds SMP.
 
@@ -239,12 +251,9 @@ async def _send_unlock(device: Device) -> None:
     opened before that finds no SMP either: with a cached table the first SMP write fails with
     "Invalid handle". So keep this link until the display drops it.
     """
-    nordic = _target(device) in (FirmwareTarget.NRF52840, FirmwareTarget.NRF54)
+    nordic = _is_nordic(device)
     if nordic:
-        try:
-            await device.legacy.clear_gatt_cache()
-        except OpenDisplayError as err:
-            _LOGGER.debug("No GATT cache cleared for %s: %s", device.legacy.mac_address, err)
+        await _clear_gatt_cache(device)
     await device.legacy.trigger_dfu_bootloader()
     if not nordic:
         return
@@ -396,6 +405,10 @@ async def _running_after_reboot(device: Device, find: FindDevice, replaced: Firm
         except (ClaimFirstError, ClaimModeError) as err:
             _LOGGER.debug("%s refused the unlock after its update: %s", device.legacy.mac_address, err)
             withheld = True
+    elif withheld and _is_nordic(device):
+        # The new image may hide SMP where the old one showed it. A proxy that still has the old table
+        # would report "Invalid handle" or nothing at all, not a missing service.
+        await _clear_gatt_cache(device)
     await device.__aexit__(None, None, None)
     running: Any = None
     try:

@@ -938,6 +938,28 @@ async def test_an_unclaimed_display_updated_to_3_5_that_hides_its_slots_is_judge
     assert device.connected
 
 
+@pytest.mark.parametrize("target", [FirmwareTarget.NRF52840, FirmwareTarget.NRF54])
+@pytest.mark.parametrize("clear_error", [None, BLEConnectionError("not connected")])
+async def test_an_unclaimed_nrf_updated_to_3_5_is_not_checked_through_a_cached_service_table(
+    monkeypatch: pytest.MonkeyPatch, target: FirmwareTarget, clear_error: Exception | None
+) -> None:
+    """A proxy with the old table finds SMP on a display that now hides it, and gets no answer from it."""
+    _forms(monkeypatch)
+    device = _Device(target=target, ic_type=0, version="3.4.0", versions_after=["3.5.0"])
+    device.legacy.clear_error = clear_error
+    fake = _Smp(monkeypatch, device, [_before_35()])
+    _fail_the_slot_check(monkeypatch, fake, smp.SmpNoServiceError("The display offers no SMP service"))
+
+    result = await update(device, MCUBOOT_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    # Once, on the link after the reboot, so that the slot check discovers the table again.
+    assert device.calls.count("clear_gatt_cache") == 1
+    cleared = device.calls.index("clear_gatt_cache")
+    assert "connect" in device.calls[:cleared]
+    assert device.calls[cleared + 1] == "disconnect"
+
+
 def _fail_the_slot_check(monkeypatch: pytest.MonkeyPatch, fake: _Smp, error: Exception) -> None:
     """The transfer's link works; the one after the reboot fails with ``error``."""
     reset = smp.test_and_reset
