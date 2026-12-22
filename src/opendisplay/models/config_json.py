@@ -6,6 +6,7 @@ Compatible with the Open Display Config Builder web tool format.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -81,15 +82,15 @@ def _parse_encryption_key(value: object) -> bytes:
     turns encryption off. Spaces and colons are ignored, as in the CLI's ``--key``. The errors do
     not repeat the value, which is a secret.
     """
-    if value is None or value == 0:
+    if value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0):
         return bytes(16)
     if not isinstance(value, str):
         raise ValueError(f"security_config encryption_key must be a hex string, not {type(value).__name__}")
-    text = "".join(value.split()).replace(":", "")
-    if text.lower().startswith("0x"):
-        text = text[2:]
-    if not text.strip("0"):
+    if re.fullmatch(r"\s*(?:0[xX])?0*\s*", value):
         return bytes(16)
+    text = "".join(value.split()).replace(":", "")
+    if text[:2] in ("0x", "0X"):
+        text = text[2:]
     if len(text) != 32:
         raise ValueError(f"security_config encryption_key must be 32 hex characters (16 bytes), got {len(text)}")
     try:

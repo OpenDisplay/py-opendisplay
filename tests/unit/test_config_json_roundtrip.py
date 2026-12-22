@@ -697,6 +697,10 @@ def test_absent_encryption_key_means_no_key() -> None:
         ("0x1", "got 1"),
         (int.from_bytes(_KEY), "not int"),
         (list(_KEY), "not list"),
+        (False, "not bool"),
+        (0.0, "not float"),
+        (":", "got 0"),
+        ("0x:", "got 0"),
     ],
 )
 def test_malformed_encryption_key_is_rejected_without_repeating_it(value: object, message: str) -> None:
