@@ -137,6 +137,8 @@ async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
 ```
 
 `import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
+It also raises `ValueError` if the `encryption_key` of packet id `39` (`security_config`) is not 16 bytes of hex (`0x` is optional);
+an absent, empty or all-zero key means no encryption.
 JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
 
 `config.system.sleep_hold_pins` holds up to eight GPIO slots in wire order. Device reads return all eight slots,
