@@ -6,7 +6,7 @@ import struct
 import time
 import zlib
 from dataclasses import replace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from PIL import Image
@@ -143,10 +143,12 @@ async def test_qualified_ordinary_replacement_sends_observed_exact_guard() -> No
     assert start == _H("00 58 08") + _REF + _SLOT + b"\x01" + struct.pack("<II", digest, 0) + _H("00 70")
 
 
-def _prepared_named(*, streaming: bool = True) -> tuple[GlobalConfig, bytes]:
-    display = replace(ALPHA.displays[0], pixel_width=8, pixel_height=2, rotation=0, transmission_modes=int(streaming))
+def _prepared_named(*, streaming: bool = True, height: int = 2) -> tuple[GlobalConfig, bytes]:
+    display = replace(
+        ALPHA.displays[0], pixel_width=8, pixel_height=height, rotation=0, transmission_modes=int(streaming)
+    )
     config = replace(ALPHA, displays=[display])
-    return config, _frames(config, Image.new("RGB", (8, 2)))
+    return config, _frames(config, Image.new("RGB", (8, height)))
 
 
 @pytest.mark.parametrize("render", [False, True])
@@ -178,8 +180,8 @@ async def test_qualified_named_write_validates_config_and_verifies_commit(
     )
     async with device:
         ref = await _ref(device)
-        # 90% of 410 s covers a head erase and the transfer, but not three START erases.
-        device._channel.session.timeout_s = 410
+        # Individual reply timeouts may exceed the lifetime of a fast, successful transaction.
+        device._channel.session.timeout_s = 60
         fingerprint = 0x9A02D9FC if restart else None
         if render:
             rendered = await device.stores.store_drive_image(
@@ -613,7 +615,60 @@ async def test_rendered_upload_never_overwrites_an_occupied_slot(backend, state,
     assert _commands(ble)[-1] == _H("00 58 04") + _REF + _SLOT
 
 
-@pytest.mark.parametrize("failure", ["render", "config", "session"])
+async def test_named_upload_finishes_before_session_renewal():
+    config, frames = _prepared_named(height=32)  # 192 bytes span two encrypted DATA chunks.
+    info = _info(flags=_FLAGS | StoreFlag.WRITE_NAMED)
+    mode = dict(mode=1, passes=3, scheme=SCHEME_BWRY16)
+    device, ble = _setup(
+        info,
+        _config_reply(config),
+        _config_reply(config),
+        *(_qualified_detail(slot) for slot in (1, 2, 3)),
+        _start_ack(_H("00 85"), _H("01 03 7f")),
+        _H("00 71"),
+        *_DATA_END_COMPLETE,
+        _qualified_detail(1, state=0xFC, role=1, status=0, digest=zlib.crc32(frames), **mode),
+        info=info,
+    )
+    async with device:
+        ref = await _ref(device)
+        channel = device._channel
+        session = channel.session
+        channel.renew = AsyncMock()
+
+        def progress(sent: int, total: int) -> None:
+            if sent < total:
+                session.established_at -= session.timeout_s + 1
+
+        await device.stores.store_drive_image(
+            ref,
+            1,
+            Image.new("RGB", (8, 32)),
+            mode="colour16",
+            dither_mode=DitherMode.NONE,
+            compress=False,
+            progress_callback=progress,
+        )
+        assert channel.session is session
+        channel.renew.assert_not_awaited()
+        await channel.prepare_session()
+        channel.renew.assert_awaited_once_with()
+    assert b"".join(cmd[2:] for cmd in _commands(ble) if cmd[:2] == _H("00 71")) == frames
+
+
+async def test_active_upload_stops_on_device_session_expiration():
+    device, ble = _setup(_info(), _qualified_detail(1), _start_ack(_H("00 70")))
+    # The device reports SESSION_REQUIRED in plaintext instead of acknowledging DATA.
+    ble.read_response.side_effect = [*ble.read_response.side_effect, _H("00 71 FE")]
+    async with device:
+        ref = await _ref(device)
+        with pytest.raises(AuthenticationRequiredError):
+            await device.stores.write(ref, 1, _FRAME)
+        ble.disconnect.assert_awaited_once()
+    assert _commands(ble)[-1][:2] == _H("00 71")
+
+
+@pytest.mark.parametrize("failure", ["render", "config"])
 async def test_rendered_upload_stops_before_start_on_failure(monkeypatch, failure):
     config, _ = _prepared_named()
     other, _ = _prepared_named(streaming=False)
@@ -630,9 +685,6 @@ async def test_rendered_upload_stops_before_start_on_failure(monkeypatch, failur
         if failure == "render":
             monkeypatch.setattr(qualified_upload, "prepare_multipass", lambda image, *_args, **_kw: (b"", image))
             error, match = ImageEncodingError, "renderer returned"
-        elif failure == "session":
-            device._channel.session.timeout_s = 60
-            error, match = AuthenticationRequiredError, "insufficient time"
         else:
             error, match = ProtocolError, "changed during rendering"
         with pytest.raises(error, match=match):

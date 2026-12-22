@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import zlib
 from dataclasses import replace
 from functools import partial
@@ -29,6 +28,7 @@ from ..protocol.slots import (
     validate_named_store_end_response,
 )
 from ..protocol.stores import STORE_PAGE_MAX, build_store_write_start_command, parse_store_write_start
+from .config_write import uid_for_config_crc
 from .imaging import prepare_multipass
 from .named_store import (
     NAMED_STORE_ACK_TIMEOUT,
@@ -225,7 +225,7 @@ class QualifiedUploadCommands:
             if ident is None:
                 raise ProtocolError("Named writes require a current device identity")
             raw = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
-            config = parse_named_store_config(raw)
+            config = parse_named_store_config(raw, await uid_for_config_crc(self._device, raw))
             plan = NamedStorePlan.from_config(
                 config, ident, info, mode, compress=compress, allow_experimental=allow_experimental
             )
@@ -290,7 +290,7 @@ class QualifiedUploadCommands:
         identity: NamedStoreIdentity,
         body: bytes,
         payload: bytes,
-        total: int,
+        uncompressed_size: int,
         restart_fingerprint: int | None,
         progress_callback: Callable[[int, int], None] | None,
         *,
@@ -298,18 +298,6 @@ class QualifiedUploadCommands:
     ) -> FlashSlotDetail:
         guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
         frame, _ = await self._frame_budget()
-        # A raw marked START erases one stride. Later strides are charged to DATA or END (0x0085).
-        start_timeout = _start_timeout(info, total + _ODF2_HEADER_SIZE, 4096)
-        chunk = self._channel.direct_chunk_size(frame)
-        if render_plan is not None and chunk > 0:
-            # Allow one second per DATA chunk plus START, a DATA stall, END, commit and verification.
-            self._channel.require_session_budget(
-                start_timeout
-                + math.ceil(len(payload) / chunk)
-                + 2 * NAMED_STORE_ACK_TIMEOUT
-                + NAMED_STORE_COMMIT_TIMEOUT
-                + self._device.TIMEOUT_ACK
-            )
         try:
             await self._send_qualified(
                 ref,
@@ -321,7 +309,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=start_timeout,
+                start_timeout=_start_timeout(info, uncompressed_size + _ODF2_HEADER_SIZE, 4096),
             )
         except BaseException as err:
             if isinstance(err, OpenDisplayError):
@@ -348,7 +336,7 @@ class QualifiedUploadCommands:
         if ident is None:
             raise ProtocolError("Named writes require a current device identity")
         raw_config = await self._device._read_config_bytes(retry=False)  # pylint: disable=protected-access
-        config = parse_named_store_config(raw_config)
+        config = parse_named_store_config(raw_config, await uid_for_config_crc(self._device, raw_config))
         if not config.displays:
             raise ProtocolError("Named writes require an installed display")
         mode = next(
