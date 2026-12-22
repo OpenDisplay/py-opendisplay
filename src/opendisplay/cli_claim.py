@@ -46,7 +46,7 @@ async def _input(flow: ClaimFlow) -> str:
             flow.check_active()
             if answer.done():
                 return answer.result()
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(_POLL)
 
 
 async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: str) -> T:
@@ -54,7 +54,7 @@ async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: st
     task = asyncio.create_task(operation)
     previous = None
     try:
-        while not task.done():
+        while True:
             seconds = math.ceil(flow.remaining)
             if previous != seconds:
                 print(f"\r{seconds:3}s left   {label}", file=sys.stderr, end="", flush=True)
@@ -85,20 +85,15 @@ async def _settle(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
                 task.cancel()
             await asyncio.wait((task,), timeout=min(flow.remaining, _CLEANUP_LIMIT) + _GRACE)
     finally:
-        _report(task, flow)
-
-
-def _report(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
-    """Raise what the flow knows. It matters more than why the wait ended, Ctrl+C included."""
-    if not task.done():
-        task.cancel()
-        task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
-    elif not task.cancelled():
-        if flow.phase in _FAILED:
-            task.result()
-        return
-    if flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
-        raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
+        # The flow's own failure takes precedence over a timeout or Ctrl+C.
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+        if task.done() and not task.cancelled():
+            if flow.phase in _FAILED:
+                task.result()
+        elif flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
+            raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
 
 
 async def claim_display(flow: ClaimFlow) -> None:
