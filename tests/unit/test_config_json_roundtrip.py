@@ -292,6 +292,21 @@ def test_system_hold_pins_accept_legacy_reserved_blob(extra: bytes) -> None:
     assert serialize_system_config(config_from_json(exported).system) == expected
 
 
+@pytest.mark.parametrize("slots", [bytes(8), b"\xff" * 8, b"\x00\xff" * 4])
+@pytest.mark.parametrize("legacy", [bytes(15), _SPARSE_SYSTEM[5:20]])
+def test_legacy_reserved_replaces_unused_slots(slots: bytes, legacy: bytes) -> None:
+    config = parse_config_response(_with_system_payload(_SPARSE_SYSTEM[:5] + slots + bytes(9)))
+    config.system = replace(config.system, reserved=legacy)
+    expected = _SPARSE_SYSTEM[:5] + legacy + bytes(2)
+    assert serialize_system_config(config.system) == expected
+    assert serialize_system_config(config_from_json(config_to_json(config)).system) == expected
+
+
+def test_legacy_reserved_may_match_active_holds() -> None:
+    system = SystemConfig.from_bytes(_SPARSE_SYSTEM)
+    assert serialize_system_config(replace(system, reserved=_SPARSE_SYSTEM[5:14])) == _SPARSE_SYSTEM[:14] + bytes(8)
+
+
 @pytest.mark.parametrize("reserved", [b"", bytes(range(1, 7))], ids=["empty", "six-byte-tail"])
 def test_system_hold_pins_write_zero_pads_short_constructor_tuple(reserved: bytes) -> None:
     system = SystemConfig(0, 0, 0, 0xFF, reserved=reserved, sleep_hold_pins=(39, 38), sleep_hold_high=0x02)
@@ -303,7 +318,7 @@ def test_system_hold_pins_write_zero_pads_short_constructor_tuple(reserved: byte
 
 
 @pytest.mark.parametrize("size", [7, 15, 17])
-@pytest.mark.parametrize(("pins", "high"), [((0,), 0), ((), 0x80)], ids=["explicit-slots", "mask"])
+@pytest.mark.parametrize(("pins", "high"), [((39,), 0), ((), 0x80)], ids=["active-slot", "mask"])
 def test_system_hold_pins_reject_ambiguous_legacy_reserved(size: int, pins: tuple[int, ...], high: int) -> None:
     config = _base_config(displays=[_display()])
     config.system = replace(config.system, reserved=bytes(size), sleep_hold_pins=pins, sleep_hold_high=high)

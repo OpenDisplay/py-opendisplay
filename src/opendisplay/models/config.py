@@ -75,16 +75,13 @@ def _decode_c_string(value: bytes) -> str:
 
 @dataclass
 class SystemConfig:
-    """System configuration (TLV packet type 0x01).
-
-    Size: 22 bytes (packed struct from firmware)
-    """
+    """System configuration (TLV type 0x01, 22-byte packed firmware struct)."""
 
     ic_type: int  # uint16
     communication_modes: int  # uint8 bitfield
     device_flags: int  # uint8 bitfield
     pwr_pin: int  # uint8 (0xFF = none)
-    reserved: bytes = b""  # Bytes 14–19. Legacy 15-byte blobs split into pins, mask and tail with default hold fields.
+    reserved: bytes = b""  # Bytes 14–19. Legacy 15-byte blobs carry pins, mask and tail if the hold fields are unused.
     pwr_pin_2: int = 0xFF  # uint8 (0xFF = firmware default)
     pwr_pin_3: int = 0xFF  # uint8 (0xFF = firmware default)
     sleep_hold_pins: tuple[int, ...] = ()  # Wire order. 0/0xFF unused. Reads yield 8 slots, short tuples pad on write.
@@ -164,15 +161,18 @@ class SystemConfig:
 
     def pack_hold_and_reserved(self) -> bytes:
         """Pack the hold slots, mask and reserved tail into wire bytes 5–19."""
-        if len(self.reserved) > 6:
-            if self.sleep_hold_pins or self.sleep_hold_high != 0:
-                raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
-            return self.reserved[:15].ljust(15, b"\x00")
         if len(self.sleep_hold_pins) > 8:
             raise ValueError("sleep_hold_pins accepts at most 8 slots")
         if not 0 <= (mask := self.sleep_hold_high) <= 0xFF:
             raise ValueError("sleep_hold_high must be a uint8 mask")
-        return bytes(self.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask]) + self.reserved.ljust(6, b"\x00")
+        hold = bytes(self.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask])
+        if len(self.reserved) <= 6:
+            return hold + self.reserved.ljust(6, b"\x00")
+        legacy = self.reserved[:15].ljust(15, b"\x00")
+        has_settings = mask != 0 or any(pin not in (0, 0xFF) for pin in self.sleep_hold_pins)
+        if has_settings and not legacy.startswith(hold):
+            raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
+        return legacy
 
 
 @dataclass

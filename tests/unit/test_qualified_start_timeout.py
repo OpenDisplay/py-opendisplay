@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import struct
+from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import pytest
@@ -16,13 +16,24 @@ from opendisplay.encoding.multipass import SCHEME_BWRY16
 from opendisplay.models.stores import StoreBackend, StoreFlag
 
 _START = b"\x00\x58\x08"
-_SIZE = (400, 300)
 
 
-def _sized_info(frame_bytes: int, backend: StoreBackend, *, erase: int = 4096) -> bytes:
-    info = bytearray(_info(flags=_FLAGS | StoreFlag.WRITE_NAMED, backend=backend, stride=47 * 4096, erase=erase))
-    struct.pack_into("<I", info, 10, frame_bytes)
-    return bytes(info)
+@asynccontextmanager
+async def _start_wait(backend, frame_bytes, expected, *responses, erase=4096):
+    info = _info(
+        flags=_FLAGS | StoreFlag.WRITE_NAMED, backend=backend, stride=47 * 4096, erase=erase, frame_bytes=frame_bytes
+    )
+    device, ble = _setup(info, *responses, OpenDisplayTimeoutError("no START reply"), info=info)
+    async with device:
+        ref = await _ref(device)
+        # START waits for the device even when the session has less time left.
+        session = device._channel.session
+        session.timeout_s = 60
+        session.established_at -= 45
+        with pytest.raises(OpenDisplayTimeoutError, match="no START reply"):
+            yield device.stores, ref
+    assert _commands(ble)[-1].startswith(_START)
+    assert ble.read_response.await_args.kwargs["timeout"] == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("pipe", [False, True], ids=["direct", "pipe"])
@@ -38,71 +49,33 @@ def _sized_info(frame_bytes: int, backend: StoreBackend, *, erase: int = 4096) -
 )
 async def test_ordinary_start_waits_for_erase_or_card_reservation(backend, erase, expected, pipe) -> None:
     frame = bytes(960_000)
-    info = _sized_info(len(frame), backend, erase=erase)
-    device, ble = _setup(info, _qualified_detail(1), OpenDisplayTimeoutError("no START reply"), info=info)
-    async with device:
-        ref = await _ref(device)
-        device._channel.session.timeout_s = 60  # The SD reply timeout can exceed the session lifetime.
-        with pytest.raises(OpenDisplayTimeoutError, match="no START reply"):
-            # The card reserves the full frame, however small the compressed payload is.
-            await device.stores.write(ref, 1, frame, pipe=pipe, compressed=True)
-    assert _commands(ble)[-1].startswith(_START)
-    assert ble.read_response.await_args.kwargs["timeout"] == pytest.approx(expected)
+    async with _start_wait(backend, len(frame), expected, _qualified_detail(1), erase=erase) as (stores, ref):
+        await stores.write(ref, 1, frame, pipe=pipe, compressed=True)
 
 
 @pytest.mark.parametrize("render", [False, True], ids=["prepared", "rendered"])
 @pytest.mark.parametrize(
-    ("backend", "expected"),
-    # Three 30000-byte passes plus the header take 22 units of 4 KiB. Raw START erases only the head.
-    [(StoreBackend.SD, 28.8), (StoreBackend.RAW, 38.8)],
-    ids=["sd", "raw"],
+    ("backend", "size", "expected"),
+    [
+        # Three 30000-byte passes plus the header take 22 units. Raw erases only the head.
+        (StoreBackend.SD, (400, 300), 28.8),
+        (StoreBackend.RAW, (400, 300), 38.8),
+        # 3 * 2720 + 32 exactly fills two units. The 40-byte ODF2 header requires a third.
+        (StoreBackend.SD, (160, 68), 21.2),
+    ],
+    ids=["sd", "raw", "sd-header-boundary"],
 )
-async def test_named_start_waits_for_every_pass_on_a_card(backend, expected, render) -> None:
-    display = replace(ALPHA.displays[0], pixel_width=_SIZE[0], pixel_height=_SIZE[1], rotation=0, transmission_modes=1)
+async def test_named_start_waits_for_every_pass_on_a_card(backend, size, expected, render) -> None:
+    display = replace(ALPHA.displays[0], pixel_width=size[0], pixel_height=size[1], rotation=0, transmission_modes=1)
     config = replace(ALPHA, displays=[display])
-    frames = _frames(config, Image.new("RGB", _SIZE))
-    assert len(frames) == 90_000
-    info = _sized_info(30_000, backend)
+    image = Image.new("RGB", size)
     slots = (1, 2, 3) if backend == StoreBackend.RAW else (1,)
     configs = [_config_reply(config)] * (2 if render else 1)
-    device, ble = _setup(
-        info, *configs, *map(_qualified_detail, slots), OpenDisplayTimeoutError("no START reply"), info=info
-    )
-    async with device:
-        ref = await _ref(device)
-        # Even with less time left than the START timeout, send START and wait for the device.
-        session = device._channel.session
-        session.timeout_s = 60
-        session.established_at -= 45
-        with pytest.raises(OpenDisplayTimeoutError, match="no START reply"):
-            if render:
-                await device.stores.store_drive_image(
-                    ref, 1, Image.new("RGB", _SIZE), mode="colour16", dither_mode=DitherMode.NONE
-                )
-            else:
-                await device.stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16, compressed=True)
-    assert _commands(ble)[-1].startswith(_START)
-    assert ble.read_response.await_args.kwargs["timeout"] == pytest.approx(expected)
-
-
-async def test_named_card_start_counts_the_longer_multipass_header() -> None:
-    # Three 2720-byte passes: with 32 bytes added they fill two 4 KiB units exactly. The file has a
-    # 40-byte header, so its last 8 bytes need a third.
-    size = (160, 68)
-    display = replace(ALPHA.displays[0], pixel_width=size[0], pixel_height=size[1], rotation=0, transmission_modes=1)
-    frames = _frames(replace(ALPHA, displays=[display]), Image.new("RGB", size))
-    assert len(frames) + 32 == 2 * 4096
-    info = _sized_info(len(frames) // 3, StoreBackend.SD)
-    device, ble = _setup(
-        info,
-        _config_reply(replace(ALPHA, displays=[display])),
-        _qualified_detail(1),
-        OpenDisplayTimeoutError("no START reply"),
-        info=info,
-    )
-    async with device:
-        ref = await _ref(device)
-        with pytest.raises(OpenDisplayTimeoutError, match="no START reply"):
-            await device.stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16, compressed=True)
-    assert _commands(ble)[-1].startswith(_START)
-    assert ble.read_response.await_args.kwargs["timeout"] == pytest.approx(3 * 0.4 + 20)
+    frame_bytes = size[0] * size[1] // 4
+    async with _start_wait(backend, frame_bytes, expected, *configs, *map(_qualified_detail, slots)) as (stores, ref):
+        if render:
+            await stores.store_drive_image(ref, 1, image, mode="colour16", dither_mode=DitherMode.NONE)
+        else:
+            frames = _frames(config, image)
+            assert len(frames) == 3 * frame_bytes
+            await stores.write_named(ref, 1, frames, mode=1, passes=3, scheme=SCHEME_BWRY16, compressed=True)

@@ -195,7 +195,7 @@ class QualifiedUploadCommands:
                 raise ValueError(f"Multi-pass image has {len(frames)} bytes, expected {plan.total}")
             payload = await _compress(frames) if compressed else frames
             return await self._commit_named(
-                info, ref, identity, body, payload, plan.total, restart_fingerprint, progress_callback
+                info, ref, identity, body, payload, plan, restart_fingerprint, progress_callback
             )
 
     async def store_drive_image(
@@ -257,15 +257,7 @@ class QualifiedUploadCommands:
                 uncompressed_size=plan.total if plan.compress else None,
             )
             detail = await self._commit_named(
-                info,
-                ref,
-                identity,
-                body,
-                payload.data,
-                plan.total,
-                restart_fingerprint,
-                progress_callback,
-                render_plan=plan,
+                info, ref, identity, body, payload.data, plan, restart_fingerprint, progress_callback, rendered=True
             )
             return NamedStoreResult(detail, payload.processed)
 
@@ -290,13 +282,13 @@ class QualifiedUploadCommands:
         identity: NamedStoreIdentity,
         body: bytes,
         payload: bytes,
-        uncompressed_size: int,
+        plan: NamedStorePlan,
         restart_fingerprint: int | None,
         progress_callback: Callable[[int, int], None] | None,
         *,
-        render_plan: NamedStorePlan | None = None,
+        rendered: bool = False,
     ) -> FlashSlotDetail:
-        guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
+        guard = await self._named_guard(info, ref, identity, restart_fingerprint, plan if rendered else None)
         frame, _ = await self._frame_budget()
         try:
             await self._send_qualified(
@@ -309,7 +301,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=_start_timeout(info, uncompressed_size + _ODF2_HEADER_SIZE, 4096),
+                start_timeout=_start_timeout(info, plan.total + _ODF2_HEADER_SIZE, 4096),
             )
         except BaseException as err:
             if isinstance(err, OpenDisplayError):

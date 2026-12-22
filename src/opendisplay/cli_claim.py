@@ -15,6 +15,9 @@ from .cli_common import _console
 from .exceptions import OpenDisplayError
 from .sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, Phase
 
+_POLL = 0.05
+_GRACE = 0.2  # Let a cancelled operation report its own failure.
+
 
 async def _input(flow: ClaimFlow) -> str:
     """Read exactly one line while BLE callbacks and the claim deadline stay live."""
@@ -40,7 +43,7 @@ async def _input(flow: ClaimFlow) -> str:
             flow.check_active()
             if answer.done():
                 return answer.result()
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(_POLL)
 
 
 async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: str) -> T:
@@ -48,27 +51,41 @@ async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: st
     task = asyncio.create_task(operation)
     previous = None
     try:
-        while not task.done():
+        while True:
             seconds = math.ceil(flow.remaining)
             if previous != seconds:
                 print(f"\r{seconds:3}s left   {label}", file=sys.stderr, end="", flush=True)
                 previous = seconds
-            await asyncio.wait((task,), timeout=0.05)
-            if not task.done():
-                flow.check_active()
-        return task.result()
+            await asyncio.wait((task,), timeout=_POLL)
+            if task.done():
+                break
+            flow.check_active()
+    except asyncio.CancelledError:
+        # Ctrl+C can race the wakeup after the flow has already failed or saved the key.
+        if task.done() and flow.phase in (Phase.ENDED, Phase.UNCONFIRMED, Phase.VERIFIED):
+            return task.result()
+        raise
     finally:
         print(file=sys.stderr)
         if not task.done():
+            await _settle(task, flow)
+    return task.result()
+
+
+async def _settle(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
+    """Give a cancelled operation time to retire the flow. Cleanup runs at CLI exit."""
+    try:
+        task.cancel()
+        await asyncio.wait((task,), timeout=_GRACE)
+    finally:
+        # The flow's own failure takes precedence over a timeout or Ctrl+C.
+        if not task.done():
             task.cancel()
-            await asyncio.wait((task,), timeout=flow.remaining)
-            if not task.done():
-                task.cancel()
-                task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
-                if flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
-                    raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
-            elif not task.cancelled():
-                task.result()
+            task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+        if task.done() and not task.cancelled():
+            task.result()
+        elif flow.phase in (Phase.INSTALLING, Phase.UNCONFIRMED):
+            raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery")
 
 
 async def claim_display(flow: ClaimFlow) -> None:
