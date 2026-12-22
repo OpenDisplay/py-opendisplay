@@ -7,6 +7,7 @@ import pytest
 from refdevice import ClaimPeer
 
 import opendisplay
+from opendisplay import redraw
 from opendisplay.sec2 import claim, kdf, primitives, wire
 from opendisplay.sec2.errors import Sec2BadPointError, Sec2Error
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
@@ -257,6 +258,13 @@ async def test_recovery_pauses_on_ambiguity(peer, store, monkeypatch, failure):
                 return data[:4] + bytes([data[4] ^ 1]) + data[5:]
         return data
 
+    now = [0.0]
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(redraw, "_clock", lambda: now[0])
+    monkeypatch.setattr(redraw, "_sleep", sleep)
     monkeypatch.setattr(peer, "read_response", corrupt)
     with pytest.raises(Sec2Error):
         async with opendisplay.connect(transport=peer, key_store=store):
@@ -268,7 +276,8 @@ async def test_recovery_pauses_on_ambiguity(peer, store, monkeypatch, failure):
         assert store.recovery_step(peer.uid, paused_only=True).transaction == step.transaction
     else:
         assert store.recovery_step(peer.uid) == step
-    assert peer.handshake_starts == 1 and len(store.pending_claims(peer.uid)) == 1
+    # BUSY is retried on the same candidate for one redraw allowance, as in an ordinary login.
+    assert peer.handshake_starts == (6 if failure == "busy" else 1) and len(store.pending_claims(peer.uid)) == 1
     if failure == "install":
         assert not any(frame[:3] == b"\0V\2" for frame in peer.written)
 

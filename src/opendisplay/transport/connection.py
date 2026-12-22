@@ -172,6 +172,8 @@ class BLEConnection:
         Raises:
             BLEConnectionError: If connection fails
             BLETimeoutError: If connection times out
+
+        However it fails, cancellation included, the client it opened is closed.
         """
         if self._client and self._client.is_connected:
             return  # Already connected
@@ -209,6 +211,13 @@ class BLEConnection:
                 # Clears the proxy cache AND disconnects, so the next iteration
                 # rediscovers from scratch and we never keep a stale connection.
                 await self._clear_cache_and_drop()
+            except BaseException:
+                # Cancelled (or worse) with the link up, normally in start_notify: no caller gets
+                # an __aexit__ for it, and a leaked link keeps the display from advertising. Close
+                # it in the background so a cancelled caller is not kept waiting.
+                if self._client is not None:
+                    await disconnect_link(self, 0)
+                raise
 
         # Bounded attempts exhausted: the connection was already dropped by
         # _clear_cache_and_drop() above.
@@ -304,9 +313,13 @@ class BLEConnection:
         if client is None:
             return
         self._notify_disconnect()
-        live = client.is_connected
-        limit = LIVE_CLIENT_CLOSE_TIMEOUT if live else DROPPED_CLIENT_CLOSE_TIMEOUT
+        # A platform can lose its status handle before we close the client.
+        live = None
+        limit = DROPPED_CLIENT_CLOSE_TIMEOUT
         try:
+            live = client.is_connected
+            if live:
+                limit = LIVE_CLIENT_CLOSE_TIMEOUT
             # Stop the BlueZ watcher first, in case the ACL disconnect fails.
             if char is not None and live:
                 async with asyncio.timeout(DROPPED_CLIENT_CLOSE_TIMEOUT):
@@ -315,7 +328,7 @@ class BLEConnection:
             limit = DROPPED_CLIENT_CLOSE_TIMEOUT  # still close, but do not hold up a loop shutdown
             raise
         except Exception as err:  # noqa: BLE001 - best-effort
-            _LOGGER.debug("stop_notify during teardown failed: %r", err)
+            _LOGGER.debug("Preparing to disconnect failed: %r", err)
         finally:
             # Even a remotely dropped link needs this to close its D-Bus connection.
             try:
@@ -326,7 +339,7 @@ class BLEConnection:
                     "Disconnecting from %s timed out (limit %g s); %s",
                     self.mac_address,
                     limit,
-                    "the display may still be connected" if live else "the link had already dropped",
+                    "the link had already dropped" if live is False else "the display may still be connected",
                 )
             except Exception as err:  # noqa: BLE001 - best-effort
                 _LOGGER.warning("Error during disconnect: %r", err)

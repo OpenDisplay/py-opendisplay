@@ -389,6 +389,17 @@ def _save_partial_state(path: str, state: PartialState) -> None:
     os.replace(tmp, p)
 
 
+def _save_partial_state_after(failure: BaseException, path: str, state: PartialState) -> None:
+    """Save the state after a failed upload; a failed save becomes a note on ``failure``."""
+    try:
+        _save_partial_state(path, state)
+    except OSError as err:
+        failure.add_note(
+            f"The state file {path} could not be saved ({err}) and may be out of date. "
+            "Delete it before the next upload."
+        )
+
+
 def _add_upload_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = subparsers.add_parser("upload", help="Upload an image to the device")
     _add_device_options(p)
@@ -555,24 +566,30 @@ async def _upload(
 
                 state = _load_partial_state(state_file) if state_file else None
 
-                await device.upload_image(
-                    image,
-                    refresh_mode=refresh_mode,
-                    dither_mode=dither_mode,
-                    compress=compress,
-                    serpentine=serpentine,
-                    exposure=exposure,
-                    saturation=saturation,
-                    shadows=shadows,
-                    highlights=highlights,
-                    tone=tone,
-                    gamut=gamut,
-                    fit=fit,
-                    rotate=rotate,
-                    progress_callback=on_progress,
-                    state=state,
-                )
-
+                try:
+                    await device.upload_image(
+                        image,
+                        refresh_mode=refresh_mode,
+                        dither_mode=dither_mode,
+                        compress=compress,
+                        serpentine=serpentine,
+                        exposure=exposure,
+                        saturation=saturation,
+                        shadows=shadows,
+                        highlights=highlights,
+                        tone=tone,
+                        gamut=gamut,
+                        fit=fit,
+                        rotate=rotate,
+                        progress_callback=on_progress,
+                        state=state,
+                    )
+                except BaseException as exc:
+                    # The upload may have cleared the state, and the file must not keep claiming the old
+                    # frame. A failed save must not hide why the upload failed.
+                    if state_file and state is not None:
+                        _save_partial_state_after(exc, state_file, state)
+                    raise
                 if state_file and state is not None:
                     _save_partial_state(state_file, state)
 

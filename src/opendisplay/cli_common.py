@@ -53,6 +53,8 @@ def _error(msg: str) -> NoReturn:
 
 def _handle_ble_error(exc: OpenDisplayError) -> NoReturn:
     """Translate a device exception into a user-facing error message and exit."""
+    for note in getattr(exc, "__notes__", ()):
+        _console.print(note, style="yellow", markup=False)
     if isinstance(exc, AuthenticationRequiredError):
         _error("Device requires an encryption key. Pass --key HEX.")
     if isinstance(exc, AuthenticationFailedError):

@@ -7,7 +7,7 @@ import functools
 import logging
 from collections.abc import Coroutine
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 
@@ -65,6 +65,18 @@ def _link(*, connected: bool, close: float, stop: float = 0.0) -> tuple[BLEConne
     conn._client = client
     conn._notification_characteristic = MagicMock()
     return conn, client, closed
+
+
+def test_unavailable_connection_status_still_closes_client() -> None:
+    conn, client, _ = _link(connected=True, close=0)
+    type(client).is_connected = PropertyMock(side_effect=OSError("status unavailable"))
+    client.disconnect = AsyncMock()
+
+    _virtual_run(conn.disconnect())
+
+    client.stop_notify.assert_not_awaited()
+    client.disconnect.assert_awaited_once_with()
+    assert not conn.is_connected
 
 
 @pytest.mark.parametrize("stop", [0.0, 60.0])
