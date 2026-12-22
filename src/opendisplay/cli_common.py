@@ -21,6 +21,7 @@ from .exceptions import (
     BLETimeoutError,
     OpenDisplayError,
 )
+from .sec2 import claim
 from .sec2.errors import Sec2UidRequiredError
 from .sec2.keystore import DEFAULT_PATH, JsonFileKeyStore
 from .transport.connection import DROPPED_CLIENT_CLOSE_TIMEOUT, drain_disconnects
@@ -31,15 +32,64 @@ _console = Console(stderr=True)  # status, spinners, tables, errors → stderr
 _stdout = Console()  # structured data (--json output) → stdout
 
 
+class _ClaimCleanup:
+    """Start cleanup after error reporting, including work from a late cancellation."""
+
+    def __init__(self) -> None:
+        self.pending: list[Coroutine[Any, Any, None]] | None = []
+        self.tasks: set[asyncio.Task[None]] = set()
+        self.closed = False
+
+    def defer(self, operation: Coroutine[Any, Any, None]) -> None:
+        """Queue work until shutdown, then start any late arrivals immediately."""
+        if self.closed:
+            operation.close()
+        elif self.pending is not None:
+            self.pending.append(operation)
+        else:
+            self.tasks.add(asyncio.create_task(operation))
+
+    async def drain(self, limit: float) -> None:
+        """Give all cleanup tasks one shared deadline."""
+        pending, self.pending = self.pending, None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + limit
+        try:
+            if not pending:
+                await drain_disconnects(limit)
+            else:
+                for operation in pending:
+                    self.defer(operation)
+                self.defer(drain_disconnects(limit))
+            while self.tasks:
+                try:
+                    done, _ = await asyncio.wait(self.tasks.copy(), timeout=deadline - loop.time())
+                except asyncio.CancelledError:
+                    # Preserve the reported failure and give a running discard a short grace period.
+                    deadline = min(deadline, loop.time() + 0.2)
+                    continue
+                self.tasks.difference_update(done)
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+                if loop.time() >= deadline:
+                    break
+        finally:
+            self.closed = True
+            for task in self.tasks:
+                task.cancel()
+
+
 def _run(coro: Coroutine[Any, Any, _T]) -> _T:
     """Run an async coroutine synchronously."""
 
     async def run() -> _T:
+        cleanup = _ClaimCleanup()
+        claim.defer_cleanup.set(cleanup.defer)
         try:
             return await coro
         finally:
-            # Allow both stop_notify and the subsequent platform disconnect to finish.
-            await drain_disconnects(2 * DROPPED_CLIENT_CLOSE_TIMEOUT)
+            await cleanup.drain(2 * DROPPED_CLIENT_CLOSE_TIMEOUT)
 
     return asyncio.run(run())
 

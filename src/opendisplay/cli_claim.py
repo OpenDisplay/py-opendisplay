@@ -14,11 +14,9 @@ from typing import Any
 from .cli_common import _console
 from .exceptions import OpenDisplayError
 from .sec2.claim import ClaimFlow, InvalidClaimCode, OwnershipUnconfirmed, Phase
-from .transport.connection import DROPPED_CLIENT_CLOSE_TIMEOUT
 
 _POLL = 0.05
-_CLEANUP_LIMIT = 2 * DROPPED_CLIENT_CLOSE_TIMEOUT  # Both teardown steps of a normal disconnect.
-_GRACE = 0.2  # A cleanup that ends at the deadline may still report its error.
+_GRACE = 0.2  # Let a cancelled operation report its own failure.
 _FAILED = (Phase.ENDED, Phase.UNCONFIRMED)  # The flow has retired itself and is cleaning up.
 
 
@@ -62,10 +60,7 @@ async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: st
             await asyncio.wait((task,), timeout=_POLL)
             if task.done():
                 break
-            if flow.phase not in _FAILED:
-                flow.check_active()
-            elif not flow.remaining:
-                raise TimeoutError
+            flow.check_active()
     finally:
         print(file=sys.stderr)
         await _settle(task, flow)
@@ -73,17 +68,11 @@ async def _wait[T](operation: Coroutine[Any, Any, T], flow: ClaimFlow, label: st
 
 
 async def _settle(task: asyncio.Task[Any], flow: ClaimFlow) -> None:
-    """Stop waiting for the operation, but give its cleanup a short time to finish.
-
-    Ctrl+C during that time ends it at once. An unsent key may then stay staged, which is safe.
-    """
+    """Give a cancelled operation time to retire the flow. Cleanup runs at CLI exit."""
     try:
         if not task.done():
-            # A failed flow is already closing the link and discarding an unsent key.
-            # Cancelling it here would hide its error and leave that key staged.
-            if flow.phase not in _FAILED:
-                task.cancel()
-            await asyncio.wait((task,), timeout=min(flow.remaining, _CLEANUP_LIMIT) + _GRACE)
+            task.cancel()
+            await asyncio.wait((task,), timeout=_GRACE)
     finally:
         # The flow's own failure takes precedence over a timeout or Ctrl+C.
         if not task.done():

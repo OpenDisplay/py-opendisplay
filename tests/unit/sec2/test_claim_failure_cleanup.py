@@ -10,7 +10,7 @@ import time
 import pytest
 from test_cli_sec2 import answers, peer  # noqa: F401 - fixtures
 
-from opendisplay import cli, cli_claim, cli_common
+from opendisplay import cli, cli_common
 from opendisplay.sec2 import claim, wire
 from opendisplay.sec2.keystore import JsonFileKeyStore
 
@@ -172,7 +172,7 @@ def test_clock_jump_during_stalled_disconnect(
     started = time.monotonic()
     error = _fail(monkeypatch, peer, answers, tmp_path, capsys, argv, step, suspend)
     assert time.monotonic() - started < 10
-    assert (UNCONFIRMED if step == "finish" else "Claim timed out") in error
+    assert FAILURES[step][2] in error
 
 
 @pytest.mark.parametrize("first", ["link loss", "interrupt"])
@@ -224,8 +224,6 @@ def test_interrupt_ends_a_stalled_cleanup(monkeypatch, peer, answers, tmp_path, 
         if stalled == "disconnect":
             await asyncio.Event().wait()
 
-    monkeypatch.setattr(cli_claim, "_CLEANUP_LIMIT", 0.1)
-    monkeypatch.setattr(cli_common, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0)
     if stalled == "discard":
         monkeypatch.setattr(JsonFileKeyStore, "discard_claim", lambda *args, **kwargs: release.wait(10))
     try:
@@ -233,5 +231,42 @@ def test_interrupt_ends_a_stalled_cleanup(monkeypatch, peer, answers, tmp_path, 
     finally:
         release.set()
     assert time.monotonic() - interrupted < 3
-    assert "Claim cancelled" in error
-    assert _pending(tmp_path, peer)  # The unsent key stays, which is safe.
+    assert FAILURES["install"][2] in error and "Claim cancelled" not in error
+    assert bool(_pending(tmp_path, peer)) == (stalled == "discard")
+
+
+@pytest.mark.parametrize("step", ["start", "install", "finish"])
+def test_failure_reported_before_stalled_cleanup(monkeypatch, peer, answers, tmp_path, capsys, argv, step):  # noqa: F811
+    """There is almost a full claim window left. The error must precede the shutdown wait."""
+    release = threading.Event()
+    stalled = threading.Event()
+    original = cli_common.drain_disconnects
+    output = []
+
+    async def drain(timeout):
+        output.append(capsys.readouterr().err)
+        await original(timeout)
+
+    async def cleanup(_):
+        if step != "install":
+            stalled.set()
+            await asyncio.sleep(2)
+
+    def discard(*args, **kwargs):
+        stalled.set()
+        release.wait(2)
+
+    monkeypatch.setattr(cli_common, "drain_disconnects", drain)
+    monkeypatch.setattr(cli_common, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
+    monkeypatch.setattr(JsonFileKeyStore, "discard_claim", discard)
+    start = time.monotonic()
+    try:
+        error = _fail(monkeypatch, peer, answers, tmp_path, capsys, argv, step, cleanup)
+    finally:
+        release.set()
+    assert stalled.is_set()
+    assert time.monotonic() - start < 1.5
+    assert " ".join(("".join(output) + error).split()).count(FAILURES[step][2]) == 1
+    assert FAILURES[step][2] in " ".join("".join(output).split())
+    if step == "finish":
+        assert _pending(tmp_path, peer)

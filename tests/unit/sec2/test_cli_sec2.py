@@ -18,7 +18,7 @@ import pytest
 from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
-from opendisplay import cli, cli_claim, cli_sec2, cli_setup
+from opendisplay import cli, cli_claim, cli_common, cli_sec2, cli_setup
 from opendisplay.protocol.config_parser import parse_config_response
 from opendisplay.sec2 import claim
 from opendisplay.sec2.keystore import JsonFileKeyStore, owner_slot
@@ -636,3 +636,36 @@ def test_cli_timeout_before_selection(peer, tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _run(tmp_path, "claim")
     assert "Claim timed out" in capsys.readouterr().err and not peer.written
+
+
+def test_preflight_reports_error_before_disconnect(peer, tmp_path, capsys, monkeypatch):
+    peer.direct_ble = False
+    output = []
+
+    async def stalled():
+        output.append(capsys.readouterr().err)
+        await asyncio.sleep(2)
+
+    monkeypatch.setattr(peer, "disconnect", stalled)
+    monkeypatch.setattr(cli_common, "DROPPED_CLIENT_CLOSE_TIMEOUT", 0.1)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "claim")
+    assert "Claiming requires a BLE connection" in " ".join("".join(output).split())
+
+
+def test_late_claim_cleanup_runs_during_shutdown():
+    completed = []
+
+    async def discard():
+        await asyncio.sleep(0)
+        completed.append("discard")
+
+    async def close():
+        await asyncio.sleep(0)
+        await claim.cleanup(discard())
+
+    async def command():
+        await claim.cleanup(close())
+
+    cli_common._run(command())
+    assert completed == ["discard"]

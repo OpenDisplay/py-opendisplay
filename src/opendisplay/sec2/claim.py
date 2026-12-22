@@ -8,12 +8,12 @@ import re
 import secrets
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from enum import Enum, auto
 from threading import Event, Thread
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..exceptions import OpenDisplayTimeoutError
 from ..transport.connection import disconnect_link
@@ -25,6 +25,20 @@ from .wire import Eligibility
 
 if TYPE_CHECKING:
     from ..transport import Transport
+
+
+defer_cleanup: ContextVar[Callable[[Coroutine[Any, Any, None]], None] | None] = ContextVar(
+    "defer_cleanup", default=None
+)
+
+
+async def cleanup(operation: Coroutine[Any, Any, None]) -> None:
+    """Library calls wait inline. The CLI reports failures before waiting for cleanup."""
+    defer = defer_cleanup.get()
+    if defer is None:
+        await operation
+    else:
+        defer(operation)
 
 
 def claim_time() -> float:
@@ -148,8 +162,17 @@ class ClaimFlow:
         self._retired.set()
         self._challenge = None
         self.phase = Phase.UNCONFIRMED if self.phase == Phase.INSTALLING else Phase.ENDED
+        await cleanup(self._close_link())
+
+    async def _close_link(self) -> None:
         if self._identity == getattr(self._transport, "link_identity", self._transport):
             await disconnect_link(self._transport, self.remaining)
+
+    async def _discard(self, staged: PendingClaim) -> None:
+        # A concurrent store change invalidates the revision. Leave the surviving snapshot alone.
+        with contextlib.suppress(Sec2StorageError, TimeoutError):
+            async with asyncio.timeout(self.remaining):
+                await store_call(self._store.discard_claim, staged, accept_loss_of_access=True)
 
     async def _round(self, sub: int, body: bytes, expected: dict[int, int]) -> tuple[int, bytes]:
         self.check_active()
@@ -232,11 +255,7 @@ class ClaimFlow:
             await self.abort()
             staged = self._staged
             if self.phase == Phase.ENDED and staged is not None:
-                # The event-loop fence won before FINISH. A concurrent store change
-                # invalidates the revision, so leave the surviving snapshot alone.
-                with contextlib.suppress(Sec2StorageError, TimeoutError):
-                    async with asyncio.timeout(self.remaining):
-                        await store_call(self._store.discard_claim, staged, accept_loss_of_access=True)
+                await cleanup(self._discard(staged))
             if self.phase == Phase.UNCONFIRMED:
                 raise OwnershipUnconfirmed("Ownership unconfirmed. Keep the staged key for recovery") from exc
             raise
