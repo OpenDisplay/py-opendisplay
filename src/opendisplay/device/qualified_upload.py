@@ -445,8 +445,8 @@ class QualifiedUploadCommands:
         """Ask for a renewal if this upload, or just its START, would outlive the session but fit in a new one.
 
         An upload too long for any session is still attempted, because the estimate is a cautious one,
-        but not when the session could end while START is waiting for its reply. If a new session has room
-        for START but not for the usual setup before it, renew only once: rediscovery may take too long again.
+        but not when the session could end while START is waiting for its reply. Renew for START
+        alone only once in a row: rediscovery may take too long again.
         """
         channel = self._channel
         if family == CommandCode.PIPE_WRITE_START:
@@ -454,7 +454,7 @@ class QualifiedUploadCommands:
         else:
             chunk = channel.direct_chunk_size(frame)
         needed = upload_seconds(payload_bytes, max(chunk, 1), start_timeout, later_erase_bytes=later_erase_bytes)
-        fits = [channel.session_fit(needed), channel.session_fit(start_timeout)]
+        fits = [channel.session_fit(needed)]
         if channel.session is not self._renewed_session:
             fits.append(channel.session_fit(start_timeout, setup=0))
         if channel.can_renew and SessionFit.AGED in fits:

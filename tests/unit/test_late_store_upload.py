@@ -155,11 +155,12 @@ async def test_short_session_is_renewed_when_start_itself_would_not_fit(timeout_
     assert _starts(ble) == 1
 
 
-async def test_slow_rediscovery_does_not_renew_a_short_session_again() -> None:
+@pytest.mark.parametrize(("timeout_s", "age"), [(60, 40), (90, 65)])
+async def test_slow_rediscovery_does_not_renew_a_short_session_again(timeout_s: int, age: int) -> None:
     device, ble = _setup(*_BEFORE_START)
     async with device:
         ref = await _ref(device)
-        renewed = _renewable(device._channel, 53, timeout_s=60)
+        renewed = _renewable(device._channel, age, timeout_s=timeout_s)
         with pytest.raises(StoreDiscoveryRequiredError):
             await device.stores.write(ref, 1, _FRAME)
 
@@ -170,7 +171,7 @@ async def test_slow_rediscovery_does_not_renew_a_short_session_again() -> None:
             assert await device.stores.discover() is not None
             new_ref = (await device.stores.info(2)).ref
             assert new_ref is not None
-            device._channel.session.established_at = time.monotonic() - 40
+            device._channel.session.established_at = time.monotonic() - age
             await device.stores.write(new_ref, 1, _FRAME)
             assert len(renewed) == uploads
             assert _starts(ble) == 1
