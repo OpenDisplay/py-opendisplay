@@ -141,6 +141,26 @@ async def test_a_config_file_answers_the_config_request(tmp_path: Path) -> None:
     assert config.displays[0].panel_ic_type == 0x0037
 
 
+async def test_a_config_file_with_a_malformed_key_is_a_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exported = config_to_json(_keyed())
+    next(p for p in exported["packets"] if p["id"] == "39")["fields"]["encryption_key"] = "c0ffee"
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(exported))
+    world = _World(claim_mode=True, fresh=True, config=None)
+
+    args = _args(["setup", "--device", "OD1", "--no-key", "--config", str(path)])
+    args.backup = str(tmp_path / "backup.json")
+    with pytest.raises(SystemExit) as exc:
+        await cli_setup._setup(args, open_device=_factory(world), releases=_Releases())
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Cannot read config file" in err and "encryption_key" in err and "c0ffee" not in err
+    assert "config_write" not in world.calls
+
+
 async def test_update_says_whether_the_device_can_roll_back_and_asks_on_a_bg22(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
