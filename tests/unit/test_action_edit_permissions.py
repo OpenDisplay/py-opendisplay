@@ -153,6 +153,16 @@ async def test_edit_that_changes_nothing_is_not_refused(fake_transport, flags) -
     assert fake.written == [INFO, READ]
 
 
+@pytest.mark.parametrize("flags", [0, FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY])
+async def test_empty_table_before_store_bindings_is_unchanged(fake_transport, flags) -> None:
+    # Replacing the empty table inserts it after the bindings until the final sort.
+    stored = _config(_packets(flags) + _table(b"") + b"\x00\xb6\x00\x00")
+    fake = fake_transport([_COUNTS, _read_reply(stored)])
+    async with _device(fake) as dev:
+        await dev.write_action_table(())
+    assert fake.written == [INFO, READ]
+
+
 async def test_opendisplay_firmware_is_edited_without_extra_round_trips(fake_transport) -> None:
     packets = _packets(0)
     fake = fake_transport([_COUNTS, _read_reply(_config(packets)), _WRITE, _COUNTS])

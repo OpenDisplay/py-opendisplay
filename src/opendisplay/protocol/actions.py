@@ -168,7 +168,8 @@ def edit_action_packets(
         return None
     # Old readers can stop at 0xB6. They must see every baseline record first.
     new_packets.sort(key=lambda packet: packet[1] == PACKET_TYPE_STORE_BINDINGS)
-    return new_packets
+    # Sorting can restore the original order when an empty table preceded the bindings.
+    return None if new_packets == packets else new_packets
 
 
 def serialize_action_config(raw: bytes, packets: Sequence[bytes]) -> bytes:
