@@ -1,5 +1,6 @@
 """Wire codecs for the action table and its commands."""
 
+import zlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from struct import Struct
@@ -111,6 +112,23 @@ def _config_packets(raw: bytes) -> list[bytes]:
     return packets
 
 
+def _require_config_crc(raw: bytes) -> None:
+    """Refuse a damaged config, which an edit would store again under a valid CRC.
+
+    The length field is not checked: the CRC excludes it, encoders may leave it zero, and firmware
+    that inserts a security packet leaves it stale.
+    """
+    stored = int.from_bytes(raw[-2:], "little")
+    # Releases before 7.11 stored the low half of a CRC-32. Firmware only warns about it, so
+    # displays still run such configs.
+    if stored not in (calculate_config_crc(raw[:-2]), zlib.crc32(raw[:-2]) & 0xFFFF):
+        raise ConfigParseError(
+            "The config read from the display does not match its CRC, so it was not changed. Try again. "
+            "If this keeps happening, the stored config is damaged or has an outdated CRC: "
+            "export it, check it and write it back."
+        )
+
+
 def _first_action_table(packets: Sequence[bytes]) -> tuple[int, tuple[ActionEntry, ...] | None]:
     for index, packet in enumerate(packets):
         if packet[1] == PACKET_TYPE_ACTION_TABLE and len(packet) > LengthPrefixedPacket.HEADER_SIZE:
@@ -126,8 +144,13 @@ def action_table_from_config(raw: bytes) -> tuple[ActionEntry, ...] | None:
 def edit_action_table_config(
     raw: bytes, edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None]
 ) -> bytes:
-    """Edit only the singleton action-table packet of a stored config container."""
+    """Edit only the singleton action-table packet of a stored config container.
+
+    Raises:
+        ConfigParseError: If the config does not match its CRC or cannot be edited safely.
+    """
     packets = _config_packets(raw)
+    _require_config_crc(raw)
     first_table, current = _first_action_table(packets)
     entries = edit(current)
     new_packets = [packet for packet in packets if packet[1] != PACKET_TYPE_ACTION_TABLE]

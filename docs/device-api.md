@@ -442,6 +442,8 @@ first non-empty packet.
 `parse_action_table(body)` and `serialize_action_table(entries)` in
 `opendisplay.protocol.actions` convert the packet body and preserve unknown
 values. A malformed table raises `ConfigParseError` because an edit would lose bytes.
+`write_action_table()` and `set_slideshow()` also raise it, without writing anything,
+when the config read from the display does not match its CRC.
 
 For an explicit qualified action, first discover a device advertising
 `StoreCapability.ACTION`, then pass
