@@ -13,6 +13,7 @@ from opendisplay import (
     DitherMode,
     OpenDisplayConnectionError,
     OpenDisplayDevice,
+    OpenDisplayTimeoutError,
 )
 from opendisplay.device.channel import SecureChannel
 from opendisplay.device.imaging import prepare_multipass
@@ -136,3 +137,23 @@ async def test_retiring_an_old_link_cannot_disconnect_its_replacement(monkeypatc
     await channel.retire(original)
     disconnect.assert_not_awaited()
     assert transport.is_connected
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["write", "clear"])
+async def test_a_chunk_lost_before_a_config_edit_does_not_answer_the_edit(fake_transport, named_config, caplog, clear):
+    raw = serialize_config(named_config)
+    parts = [raw[i : i + 100] for i in range(0, len(raw), 100)]
+    first, _, *rest = [
+        _H("00 40") + i.to_bytes(2, "little") + (b"" if i else len(raw).to_bytes(2, "little")) + part
+        for i, part in enumerate(parts)
+    ]
+    assert len(rest) > 1  # chunks are still arriving when the gap is noticed
+    edited = dataclasses.replace(named_config, displays=[dataclasses.replace(named_config.displays[0], rotation=1)])
+    command, more = build_write_config_command(serialize_config(edited))
+    acks = [_H("00 45")] if clear else [_H("00 41"), *[_H("00 42")] * len(more)]
+    fake = fake_transport([first, *rest, OpenDisplayTimeoutError, *acks])
+    async with _device(fake, named_config) as dev:
+        dev._ident = parse_read_ident(_IDENT)
+        await (dev.clear_config() if clear else dev.write_config(edited))
+    assert fake.written == [_H("00 40"), *([_H("00 45")] if clear else [command, *more])]
+    assert "Could not compare playback settings" in caplog.text

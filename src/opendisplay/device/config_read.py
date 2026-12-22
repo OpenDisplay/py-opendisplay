@@ -10,6 +10,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Final
 
+from .. import redraw
 from ..exceptions import NoStoredConfigError, OpenDisplayTimeoutError, ProtocolError, TruncatedConfigError
 from ..protocol import CommandCode, build_read_config_command
 from ..protocol.responses import describe_command_code, matches_command_echo, strip_command_echo, unpack_command_code
@@ -93,7 +94,8 @@ async def _drain(channel: SecureChannel, max_frames: int) -> None:
     """Read and drop what is left of a cut-off read until the link is quiet."""
     for _ in range(max_frames):
         try:
-            await channel.read(_DRAIN_QUIET_S)
+            with redraw.no_wait():  # silence is the answer here, even while a redraw is noted
+                await channel.read(_DRAIN_QUIET_S)
         except OpenDisplayTimeoutError:
             return
 
@@ -106,7 +108,8 @@ async def read_config_blob(
     A read that loses a chunk or stops before the announced length is sent again, up to
     :data:`CONFIG_READ_ATTEMPTS` times: a notification lost on the way (an ESPHome proxy's queue,
     a busy Bluetooth stack) is chance, so a second read usually gets through. What is left of the
-    cut-off read is drained first.
+    cut-off read is drained, after the last attempt too: the next command would otherwise take a
+    late chunk for its own reply.
 
     Returns:
         The config as stored: ``[length:2][version:1][packets...][crc:2]``.
@@ -120,6 +123,7 @@ async def read_config_blob(
     first_error: ProtocolError | TruncatedConfigError | None = None
     attempts = CONFIG_READ_ATTEMPTS if retry else 1
     for attempt in range(1, attempts + 1):
+        quiet = False  # the read ended in a timeout, so nothing more is on its way
         try:
             return await _read_once(
                 channel,
@@ -132,12 +136,15 @@ async def read_config_blob(
             raise
         except (ConfigChunkLostError, TruncatedConfigError) as err:
             first_error = first_error or err
+            quiet = isinstance(err.__cause__, OpenDisplayTimeoutError)
         except (ProtocolError, OpenDisplayTimeoutError) as err:
             if first_error is None:  # not a lost chunk: nothing a second read would fix
                 raise
             _LOGGER.debug("Config read attempt %d failed too: %s", attempt, err)
+            quiet = isinstance(err, OpenDisplayTimeoutError)
         if attempt < attempts:
             _LOGGER.warning("Config read lost a chunk (%s); reading it again", first_error)
+        if attempt < attempts or not quiet:
             await _drain(channel, max_stray * 8)
     assert first_error is not None
     raise first_error
