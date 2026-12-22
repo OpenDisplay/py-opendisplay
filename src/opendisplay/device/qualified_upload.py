@@ -29,6 +29,8 @@ from ..protocol.slots import (
     validate_named_store_end_response,
 )
 from ..protocol.stores import STORE_PAGE_MAX, build_store_write_start_command, parse_store_write_start
+from .budget import upload_seconds
+from .channel import SessionFit
 from .imaging import prepare_multipass
 from .named_store import (
     NAMED_STORE_ACK_TIMEOUT,
@@ -56,6 +58,10 @@ if TYPE_CHECKING:
     from .upload import Uploader
 
 
+class SessionRenewalNeeded(Exception):  # noqa: N818
+    """Ends a pinned operation before START so that its session can be renewed. Never reaches callers."""
+
+
 class QualifiedUploadCommands:
     """Upload prepared full frames through the selected store."""
 
@@ -66,7 +72,7 @@ class QualifiedUploadCommands:
         @property
         def _channel(self) -> SecureChannel: ...
 
-        def _mutation(self, *, upload_bytes: int = 0) -> AbstractAsyncContextManager[None]: ...
+        def _mutation(self) -> AbstractAsyncContextManager[None]: ...
 
         async def _require_info(self, ref: StoreRef, flag: StoreFlag) -> StoreInfo: ...
 
@@ -106,7 +112,7 @@ class QualifiedUploadCommands:
             raise ValueError("Frame length must be positive and fit in four bytes")
         if replace_digest is not None and not 0 <= replace_digest <= 0xFFFFFFFF:
             raise ValueError("Replacement digest must fit in four unsigned bytes")
-        async with self._mutation(upload_bytes=len(data)):
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.WRITE_PIPE if pipe else StoreFlag.WRITE_DIRECT)
             _require_slot(info, slot)
             if len(data) != info.frame_bytes:
@@ -188,7 +194,7 @@ class QualifiedUploadCommands:
         body = build_named_store_start_body(
             slot, mode, passes, identity.digest, uncompressed_size=len(frames) if compressed else None
         )
-        async with self._mutation(upload_bytes=len(frames)):
+        async with self._mutation():
             info = await self._require_info(ref, StoreFlag.WRITE_NAMED)
             plan = await self._named_plan(identity, compressed=compressed, allow_experimental=allow_experimental)
             if len(frames) != plan.total:
@@ -311,6 +317,7 @@ class QualifiedUploadCommands:
                 frame,
                 progress_callback,
                 start_timeout=start_timeout,
+                later_erase_bytes=(identity.passes - 1) * info.stride_bytes,
             )
         except BaseException as err:
             if isinstance(err, OpenDisplayError):
@@ -403,10 +410,12 @@ class QualifiedUploadCommands:
         progress_callback: Callable[[int, int], None] | None,
         *,
         start_timeout: float,
+        later_erase_bytes: int = 0,
     ) -> None:
         family, body = CommandCode(int.from_bytes(start[:2], "big")), start[2:]
         if family != CommandCode.PIPE_WRITE_START and self._channel.direct_chunk_size(frame) < 1:
             raise ProtocolError("The connection cannot carry qualified upload DATA")
+        self._require_young_session(family, len(payload), frame, start_timeout, later_erase_bytes)
         request = build_store_write_start_command(ref, slot, guard, old_digest, old_fingerprint, family, body)
         ack = await self._exchange(
             request, lambda data: parse_store_write_start(data, ref, slot, family, body), timeout=start_timeout
@@ -428,6 +437,22 @@ class QualifiedUploadCommands:
             await self._retire()
             err.add_note(f"Rediscover store {ref.id} and inspect slot {slot} before attempting another write")
             raise
+
+    def _require_young_session(
+        self, family: CommandCode, payload_bytes: int, frame: int, start_timeout: float, later_erase_bytes: int
+    ) -> None:
+        """Ask for a renewal if this upload would outlive the session but fit in a new one.
+
+        An upload too long for any session is still attempted, because the estimate is a cautious one.
+        """
+        channel = self._channel
+        if family == CommandCode.PIPE_WRITE_START:
+            chunk = channel.pipe_data_size(min(frame, DEFAULT_MAX_FRAME))
+        else:
+            chunk = channel.direct_chunk_size(frame)
+        needed = upload_seconds(payload_bytes, max(chunk, 1), start_timeout, later_erase_bytes=later_erase_bytes)
+        if channel.can_renew and channel.session_fit(needed) is SessionFit.AGED:
+            raise SessionRenewalNeeded
 
     def _pipe_params(self, ack: bytes, frame: int, *, compressed: bool) -> PipeParams:
         version, window, cadence = ack[:3]

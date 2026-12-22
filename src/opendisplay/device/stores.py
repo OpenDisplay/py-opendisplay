@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -71,7 +70,7 @@ from ..protocol.stores import (
 from ..sec2.errors import ClaimQuarantinedError
 from ..sec2.session import H2D_OVERHEAD, Sec2Session
 from ..transport import BLEConnection
-from .qualified_upload import QualifiedUploadCommands
+from .qualified_upload import QualifiedUploadCommands, SessionRenewalNeeded
 from .slots import raw_erase_timeout
 
 if TYPE_CHECKING:
@@ -79,14 +78,6 @@ if TYPE_CHECKING:
     from .facade import OpenDisplayDevice
 
 _MIN_ERASE_TIMEOUT_S = 120.0
-
-# A normal upload: preflight, START erase and commit, then DATA at one sealed Direct chunk per 77 ms.
-_UPLOAD_FIXED_S = 30.0
-_UPLOAD_BYTES_PER_S = 2000
-# The share of a session's lifetime an upload may ask for. Discovery leaves more than that, so an
-# upload soon after it never needs another renewal, however large the upload or short the session.
-_UPLOAD_SHARE = 1 / 2
-_DISCOVERY_SHARE = 2 / 3
 
 
 @dataclass(frozen=True)
@@ -155,15 +146,12 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         self._may_mutate = None
 
     @asynccontextmanager
-    async def _operation(
-        self, *, mutation: bool = False, needed: float = 0.0, max_share: float = _UPLOAD_SHARE
-    ) -> AsyncIterator[None]:
+    async def _operation(self, *, mutation: bool = False) -> AsyncIterator[None]:
         async with self._device._transaction():  # pylint: disable=protected-access
             channel = self._channel
             link = channel.link_identity
             channel.require_link(link)
-            # Before any reference is used: the device's bindings end with the session.
-            await channel.prepare_session(needed, max_share=max_share)
+            await channel.prepare_session()
             session = channel.session
             scope = (channel, link, channel.configuration_generation)
             if self._link != scope or self._session is not session:
@@ -177,14 +165,22 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
                     raise OpenDisplayConnectionError("The qualified store connection changed")
                 channel.require_link(link)
 
-            with channel.pin_session(require_link, lambda: None):
-                if mutation:
-                    await self._require_mutation_access()
-                yield
+            try:
+                with channel.pin_session(require_link, lambda: None):
+                    if mutation:
+                        await self._require_mutation_access()
+                    yield
+            except SessionRenewalNeeded:
+                # The pin is off again. The device's bindings end with the session.
+                self._invalidate()
+                await channel.renew_session()
+                raise StoreDiscoveryRequiredError(
+                    "The session had too little time left for this upload and was renewed. Nothing was stored. "
+                    "Discover the stores again and repeat the upload with the new reference"
+                ) from None
 
-    def _mutation(self, *, upload_bytes: int = 0) -> AbstractAsyncContextManager[None]:
-        needed = _UPLOAD_FIXED_S + upload_bytes / _UPLOAD_BYTES_PER_S if upload_bytes else 0.0
-        return self._operation(mutation=True, needed=needed)
+    def _mutation(self) -> AbstractAsyncContextManager[None]:
+        return self._operation(mutation=True)
 
     async def _require_mutation_access(self) -> None:
         """Ask the device once per connection and session, unless a SEC2 BLE session proves ownership.
@@ -253,8 +249,7 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
         The bench_minor_10 keyword is accepted for compatibility and has no effect.
         """
         del bench_minor_10
-        # Discovery replaces every reference anyway, so renewing here costs the caller nothing.
-        async with self._operation(needed=math.inf, max_share=_DISCOVERY_SHARE):
+        async with self._operation():
             self._invalidate()
             try:
                 ident = await self._device.read_ident()

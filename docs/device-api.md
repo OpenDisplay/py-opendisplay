@@ -311,12 +311,11 @@ An empty directory is valid. Inventory includes unavailable locations and
 describes the observed medium without writing it. The store ID identifies a
 location and `info.ref` binds an operation to the inspected medium on the
 current connection and session. Rediscover after reconnecting, renewing an
-owner session, or changing config. `discover()` renews an owner session that
-is more than about a quarter through its lifetime, so discover shortly before
-uploading. If too little time remains for a `write()` or `write_named()`, the
-library renews the session before sending anything to the store and raises
-`StoreDiscoveryRequiredError`. Discover and inspect again, then repeat the
-upload with the new reference. If a binding becomes stale, inspect the
+owner session, or changing config. If a `write()` or `write_named()` might
+outlast the current session but would fit in a new one, the library renews the
+session before the upload starts and raises `StoreDiscoveryRequiredError`.
+Nothing is stored. Discover and inspect again, then repeat the upload with the
+new reference. If a binding becomes stale, inspect the
 new medium before choosing another operation.
 
 A claimed display accepts store changes only from its owner, over a SEC2 BLE session or,

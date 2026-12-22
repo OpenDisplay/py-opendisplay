@@ -14,6 +14,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Protocol
 
 from ..crypto import (
@@ -85,6 +86,20 @@ _CONFIG_OR_BOOT_WRITES = frozenset(
         CommandCode.REBOOT,
     )
 )
+
+
+# What a caller needs after opening a session and before START: discovery, rendering, compression.
+_SESSION_SETUP_SECONDS = 60.0
+
+
+class SessionFit(Enum):
+    """Whether work that cannot renew its session fits in it."""
+
+    FITS = "fits"
+    AGED = "aged"
+    """Too little time is left, but a new session would have enough."""
+    TOO_SHORT = "too short"
+    """Not even a new session would have enough time."""
 
 
 class Session(Protocol):
@@ -322,23 +337,33 @@ class SecureChannel:
         finally:
             self._guard = None
 
-    async def prepare_session(self, needed: float = 0.0, *, max_share: float = 1.0) -> None:
-        """Renew a session if needed before beginning a pinned transaction.
+    async def prepare_session(self) -> None:
+        """Renew a session if needed before beginning a pinned transaction."""
+        await self._reauthenticate_if_needed()
 
-        A pinned session cannot be renewed, so renew now if less than ``needed`` seconds remain.
-        ``max_share`` caps ``needed`` at that share of the session's lifetime, so that work which
-        outlasts any session is still attempted instead of renewing every time.
-        """
-        await self._reauthenticate_if_needed(needed, max_share)
+    def _session_lifetime(self, legacy_timeout: int | None = None) -> int:
+        """Seconds the current session lives from its handshake, or 0 without a limit."""
+        lifetime: int | None = getattr(self.session, "timeout_s", None)
+        if lifetime is None:
+            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
+        return lifetime
+
+    def session_fit(self, needed: float) -> SessionFit:
+        """Compare ``needed`` seconds with the time before the proactive renewal boundary."""
+        session, lifetime = self.session, self._session_lifetime()
+        if session is None or not lifetime:
+            return SessionFit.FITS
+        usable = lifetime * 0.9
+        if session.established_at + usable - time.monotonic() > needed:
+            return SessionFit.FITS
+        return SessionFit.AGED if needed + _SESSION_SETUP_SECONDS < usable else SessionFit.TOO_SHORT
 
     def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
         """Require enough session lifetime before the proactive renewal boundary."""
         session = self.session
         if session is None:
             return
-        lifetime = getattr(session, "timeout_s", None)
-        if lifetime is None:
-            lifetime = self._session_timeout() if legacy_timeout is None else legacy_timeout
+        lifetime = self._session_lifetime(legacy_timeout)
         if lifetime and session.established_at + lifetime * 0.9 - time.monotonic() <= needed:
             raise AuthenticationRequiredError(
                 "The session has insufficient time for multi-pass image storage. Start a fresh authenticated attempt"
@@ -407,8 +432,8 @@ class SecureChannel:
         await self.transport.write_command(self._seal(frame), response=response, drain_stale=False)
         self._check_guard()
 
-    async def _reauthenticate_if_needed(self, needed: float = 0.0, max_share: float = 1.0) -> None:
-        """Re-authenticate proactively at 90% of the session's lifetime, or ``needed`` seconds earlier.
+    async def _reauthenticate_if_needed(self) -> None:
+        """Re-authenticate proactively at 90% of the session's lifetime.
 
         A SEC2 session renews through ``renew`` (a new HELLO with the same key) at 90 % of the
         ``timeout_s`` the device reported for it; a 2.x session re-runs the 2.x handshake.
@@ -417,10 +442,8 @@ class SecureChannel:
             return
         if self.renew is not None:
             lifetime = getattr(self.session, "timeout_s", 0)
-            if lifetime and time.monotonic() - self.session.established_at >= lifetime * 0.9 - min(
-                needed, lifetime * max_share
-            ):
-                _LOGGER.info("Renewing the SEC2 session before its %ds lifetime ends", lifetime)
+            if lifetime and time.monotonic() - self.session.established_at >= lifetime * 0.9:
+                _LOGGER.info("SEC2 session approaching its %ds lifetime, renewing", lifetime)
                 await self.renew()
             return
         if self._reauth_key is None:
@@ -429,12 +452,24 @@ class SecureChannel:
         if timeout == 0:
             return
         elapsed = time.monotonic() - self.session.established_at
-        if elapsed >= timeout * 0.9 - min(needed, timeout * max_share):
+        if elapsed >= timeout * 0.9:
             _LOGGER.info(
                 "Session approaching timeout (%.0fs / %ds), re-authenticating",
                 elapsed,
                 timeout,
             )
+            await self.authenticate(self._reauth_key)
+
+    @property
+    def can_renew(self) -> bool:
+        """Whether :meth:`renew_session` has a key to open a new session with."""
+        return self.renew is not None or self._reauth_key is not None
+
+    async def renew_session(self) -> None:
+        """Replace the session now, whatever its age. Not for use while it is pinned."""
+        if self.renew is not None:
+            await self.renew()
+        elif self._reauth_key is not None:
             await self.authenticate(self._reauth_key)
 
     async def read(self, timeout: float) -> bytes:
