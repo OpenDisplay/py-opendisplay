@@ -120,7 +120,8 @@ After **Ownership unconfirmed**, reconnect with the same store. Never repeat
 installation FINISH. While storage is being checked, wait for a later connection.
 On a claimed display the file store resumes its saved pass through the active
 owner and newest pending credentials. Only a matching FINISH refusal advances
-the cursor automatically. Use `opendisplay claim --device ADDRESS --recover UID`
+the cursor automatically. Once every credential in the pass is refused, login tries the other saved
+keys: one from a rotation that was cut off, or one added with `key import`. Use `opendisplay claim --device ADDRESS --recover UID`
 to resume or explicitly restart an exhausted pass. Use `--try-next UID` instead
 after an ordinary AUTH_FAILED reply that could not be matched to FINISH. This
 requires BLE and skips only the paused credential without deleting

@@ -341,24 +341,14 @@ class SecurityView:
             await self._resume(store, uid)
             return
         name = self._name()
-        slot = owner_slot(uid)
         update = prepare_owner_update(store, name, uid) if store is not None else None
         pending = store.pending_claims(uid) if isinstance(store, ClaimStore) else []
         keys: list[bytes] = []
         if self._credential is not None and not isinstance(self._credential, LegacyKey):
             keys.append(bytes(self._credential))
         if store is not None:
-            # A named legacy record may have been bound to a different display.
-            # Never use or overwrite it on a label collision.
-            bound = _owner_record(store, uid)
-            if bound:
-                keys.extend(store.keys_to_try(bound))
-            keys.extend(record.key for record in pending)
-            if name != bound and not name.startswith("uid:") and store.uid(name) in (None, uid):
-                keys.extend(store.keys_to_try(name))
-            elif not bound:
-                name = slot
-            name = bound or name
+            name, bound_keys, named_keys = self._saved_keys(store, uid)
+            keys.extend([*bound_keys, *(record.key for record in pending), *named_keys])
         keys = list(dict.fromkeys(keys))[:MAX_TRY]
         for key in keys:
             try:
@@ -369,7 +359,7 @@ class SecurityView:
                 record = next((item for item in pending if item.key == key), None)
                 if record and isinstance(store, ClaimStore):
                     await claim_protocol.store_call(store.promote_claim, record)
-                    name = slot
+                    name = owner_slot(uid)
                 elif update is not None:
                     update(name, key)
                 self._slot = name
@@ -378,10 +368,39 @@ class SecurityView:
             return
         raise Sec2KeyRequiredError(len(keys))
 
+    def _saved_keys(self, store: KeyStore, uid: bytes) -> tuple[str, list[bytes], list[bytes]]:
+        """The record to update for ``uid``, its keys, and the keys under the display's name.
+
+        A named legacy record may have been bound to a different display. It is never used or
+        overwritten on a label collision.
+        """
+        name = self._name()
+        bound = _owner_record(store, uid)
+        named: list[bytes] = []
+        if name != bound and not name.startswith("uid:") and store.uid(name) in (None, uid):
+            named = store.keys_to_try(name)
+        elif not bound:
+            name = owner_slot(uid)
+        return bound or name, store.keys_to_try(bound) if bound else [], named
+
+    def _keys_outside_pass(self, store: ClaimStore, uid: bytes) -> tuple[str, list[bytes]]:
+        """Saved keys that a recovery pass never holds: an unfinished rotation or an import.
+
+        The pass covers the confirmed owner and the pending claims. Repeating those needs an
+        explicit restart.
+        """
+        index, bound_keys, named_keys = self._saved_keys(store, uid)
+        covered = {record.key for record in store.pending_claims(uid)}
+        if isinstance(store, JsonFileKeyStore):
+            covered.add(store.confirmed(index) or b"")
+        return index, [key for key in dict.fromkeys(bound_keys + named_keys) if key not in covered][:MAX_TRY]
+
     async def _resume(self, store: ClaimStore, uid: bytes) -> None:
+        update = prepare_owner_update(store, self._name(), uid)
         channel = self._channel()
         identity = channel.link_identity
         tried = 0
+        refused: set[bytes] = set()
         while tried < MAX_TRY:
             step = await claim_protocol.store_call(store.recovery_step, uid)
             if step is None:
@@ -397,6 +416,7 @@ class SecurityView:
             except Sec2AuthFailedError:
                 channel.require_link(identity)
                 await claim_protocol.store_call(store.advance_recovery, step)
+                refused.add(step.key)
                 continue
             channel.require_link(identity)
             index = await claim_protocol.store_call(store.confirm_recovery, step)
@@ -408,6 +428,21 @@ class SecurityView:
             return
         if tried == MAX_TRY and await claim_protocol.store_call(store.recovery_step, uid) is not None:
             raise OwnershipUnconfirmed("Ownership unconfirmed. Reconnect to continue recovery")
+        # The pass is exhausted. Spend what is left of the budget on the other saved keys.
+        index, keys = self._keys_outside_pass(store, uid)
+        keys = [key for key in keys if key not in refused]
+        for key in keys[: MAX_TRY - tried]:
+            try:
+                session = await self._authenticate(key, uid)
+            except Sec2AuthFailedError:
+                continue
+            update(index, key)
+            promotion_check.get()()
+            self._slot = index
+            self._install(session, key, uid)
+            return
+        if len(keys) > MAX_TRY - tried:
+            raise OwnershipUnconfirmed("Ownership unconfirmed. Reconnect to try the other saved keys")
         raise OwnershipUnconfirmed("Ownership unconfirmed. Explicit recovery required for another pass")
 
     def _install(self, session: Sec2Session, key: bytes, uid: bytes) -> None:

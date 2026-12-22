@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import secrets
+from unittest.mock import Mock
 
 import pytest
 from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
 from opendisplay import DeviceKey, LegacyKey, OpenDisplayDevice
-from opendisplay.exceptions import NoStoredConfigError, Sec2RequiredError
+from opendisplay.exceptions import NoStoredConfigError, OpenDisplayConnectionError, Sec2RequiredError
 from opendisplay.models.profile import Generation
 from opendisplay.sec2 import errors
-from opendisplay.sec2.claim import claim_time
-from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore, owner_slot
+from opendisplay.sec2.claim import OwnershipUnconfirmed, claim_time
+from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore, PendingClaim, owner_slot
 from opendisplay.sec2.wire import SecState
 
 NAME = "OD4064C9"
@@ -212,3 +213,81 @@ async def test_a_key_for_an_unclaimed_display_is_reported_unused(caplog: pytest.
         assert not dev.security.sec2_session_open
 
     assert "not used" in caplog.text
+
+
+def _store_with_leftover_claims(path, device: RefDevice, owner: bytes, *, claims: int = 1) -> JsonFileKeyStore:
+    store = JsonFileKeyStore(path / "keys.json")
+    store.promote(owner_slot(device.uid), owner, uid=device.uid)
+    for i in range(claims):
+        store.stage_claim(PendingClaim(device.uid, bytes([i + 1]) * 28, bytes([i + 1]) * 16))
+    return store
+
+
+async def _session_opens(device: RefDevice, store: JsonFileKeyStore) -> None:
+    async with opendisplay.connect(transport=device, key_store=JsonFileKeyStore(store.path)) as dev:
+        assert dev.security.sec2_session_open
+
+
+async def test_a_cut_off_rotation_is_recovered_despite_a_leftover_claim(tmp_path, monkeypatch) -> None:
+    device = ClaimPeer(k_dev=b"k" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"k" * 16)
+    slot = owner_slot(device.uid)
+    with pytest.raises(OpenDisplayConnectionError):
+        async with opendisplay.connect(transport=device, key_store=store) as dev:
+            with monkeypatch.context() as patch:
+                patch.setattr(device, "_auth", Mock(side_effect=OpenDisplayConnectionError("link dropped")))
+                await dev.security.rotate_key()
+    assert device.k_dev != b"k" * 16 and store.confirmed(slot) == b"k" * 16
+
+    await _session_opens(device, store)
+
+    assert store.confirmed(slot) == device.k_dev
+    assert len(store.pending_claims(device.uid)) == 1  # nothing unrelated is discarded
+    device.handshake_starts = 0
+    await _session_opens(device, store)
+    assert device.handshake_starts == 1
+
+
+@pytest.mark.parametrize("index", [NAME, None], ids=["display-name", "uid"])
+async def test_an_imported_key_is_tried_despite_a_leftover_claim(tmp_path, index) -> None:
+    device = ClaimPeer(k_dev=b"n" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
+    store.add_candidate(index or owner_slot(device.uid), b"n" * 16, "import")
+
+    await _session_opens(device, store)
+
+    assert store.confirmed(owner_slot(device.uid)) == b"n" * 16
+
+
+async def test_other_saved_keys_wait_for_the_next_connection_when_the_budget_is_spent(tmp_path) -> None:
+    device = ClaimPeer(k_dev=b"n" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16, claims=2)
+    store.add_candidate(NAME, b"n" * 16, "import")
+
+    with pytest.raises(OwnershipUnconfirmed, match="Reconnect"):
+        await _session_opens(device, store)
+    assert device.handshake_starts == 3
+    await _session_opens(device, store)
+    assert device.handshake_starts == 4
+
+
+async def test_a_refused_import_is_kept_and_the_exhausted_pass_is_not_repeated(tmp_path) -> None:
+    device = ClaimPeer(k_dev=b"n" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
+    store.add_candidate(NAME, b"w" * 16, "import")
+
+    for starts in (3, 4):  # the pass and the import, then the import alone
+        with pytest.raises(OwnershipUnconfirmed, match="Explicit recovery"):
+            await _session_opens(device, store)
+        assert device.handshake_starts == starts
+    assert store.keys_to_try(NAME) == [b"w" * 16] and store.confirmed(owner_slot(device.uid)) == b"o" * 16
+
+
+async def test_a_key_of_another_display_with_the_same_name_is_not_tried(tmp_path) -> None:
+    device = ClaimPeer(k_dev=b"n" * 16)
+    store = _store_with_leftover_claims(tmp_path, device, b"o" * 16)
+    store.promote(NAME, b"n" * 16, uid=b"another!")
+
+    with pytest.raises(OwnershipUnconfirmed):
+        await _session_opens(device, store)
+    assert device.handshake_starts == 2
