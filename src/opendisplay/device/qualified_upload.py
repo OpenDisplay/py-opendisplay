@@ -287,8 +287,6 @@ class QualifiedUploadCommands:
     ) -> FlashSlotDetail:
         guard = await self._named_guard(info, ref, identity, restart_fingerprint, render_plan)
         frame, _ = await self._frame_budget()
-        # This timeout bounds the START reply only. Never use predicted transfer time to reject a write.
-        start_timeout = raw_erase_timeout(info.stride_bytes, 4096)
         try:
             await self._send_qualified(
                 ref,
@@ -300,7 +298,7 @@ class QualifiedUploadCommands:
                 payload,
                 frame,
                 progress_callback,
-                start_timeout=start_timeout,
+                start_timeout=raw_erase_timeout(info.stride_bytes, 4096),
             )
         except BaseException as err:
             if isinstance(err, OpenDisplayError):
