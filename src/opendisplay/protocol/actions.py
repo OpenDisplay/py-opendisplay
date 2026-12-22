@@ -1,6 +1,5 @@
 """Wire codecs for the action table and its commands."""
 
-import zlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from struct import Struct
@@ -12,7 +11,7 @@ from ..models.panel_drive import PACKET_TYPE_ACTION_TABLE, LengthPrefixedPacket
 from ..models.stores import PACKET_TYPE_STORE_BINDINGS
 from .commands import CommandCode
 from .config_parser import PACKET_TYPE_WIFI_CONFIG, WIFI_CONFIG_LEGACY_SIZE, iter_config_packets
-from .config_serializer import MAX_CONFIG_SIZE, calculate_config_crc
+from .config_serializer import MAX_CONFIG_SIZE, calculate_config_crc, require_config_crc
 
 _ENTRY = Struct("<BBHBB")
 _STEP = Struct("<BBBB")
@@ -112,23 +111,6 @@ def _config_packets(raw: bytes) -> list[bytes]:
     return packets
 
 
-def _require_config_crc(raw: bytes) -> None:
-    """Refuse a damaged config, which an edit would store again under a valid CRC.
-
-    The length field is not checked: the CRC excludes it, encoders may leave it zero, and firmware
-    that inserts a security packet leaves it stale.
-    """
-    stored = int.from_bytes(raw[-2:], "little")
-    # Releases before 7.11 stored the low half of a CRC-32. Firmware only warns about it, so
-    # displays still run such configs.
-    if stored not in (calculate_config_crc(raw[:-2]), zlib.crc32(raw[:-2]) & 0xFFFF):
-        raise ConfigParseError(
-            "The config read from the display does not match its CRC, so it was not changed. Try again. "
-            "If this keeps happening, the stored config is damaged or has an outdated CRC: "
-            "export it, check it and write it back."
-        )
-
-
 def _first_action_table(packets: Sequence[bytes]) -> tuple[int, tuple[ActionEntry, ...] | None]:
     for index, packet in enumerate(packets):
         if packet[1] == PACKET_TYPE_ACTION_TABLE and len(packet) > LengthPrefixedPacket.HEADER_SIZE:
@@ -150,7 +132,7 @@ def edit_action_table_config(
         ConfigParseError: If the config does not match its CRC or cannot be edited safely.
     """
     packets = _config_packets(raw)
-    _require_config_crc(raw)
+    require_config_crc(raw)
     first_table, current = _first_action_table(packets)
     entries = edit(current)
     new_packets = [packet for packet in packets if packet[1] != PACKET_TYPE_ACTION_TABLE]

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import struct
+import zlib
 from typing import TYPE_CHECKING
 
+from ..exceptions import ConfigParseError
 from ..models.panel_drive import _order_panel_candidates
 from ..models.stores import PACKET_TYPE_STORE_BINDINGS
 
@@ -86,6 +88,23 @@ def calculate_config_crc(data: bytes) -> int:
                 crc = (crc << 1) & 0xFFFF
 
     return crc
+
+
+def require_config_crc(raw: bytes) -> None:
+    """Refuse a damaged config, which an edit would store again under a valid CRC.
+
+    The length field is not checked: the CRC excludes it, encoders may leave it zero, and firmware
+    that inserts a security packet leaves it stale.
+    """
+    stored = int.from_bytes(raw[-2:], "little")
+    # Releases before 7.11 stored the low half of a CRC-32. Firmware only warns about it, so
+    # displays still run such configs.
+    if stored not in (calculate_config_crc(raw[:-2]), zlib.crc32(raw[:-2]) & 0xFFFF):
+        raise ConfigParseError(
+            "The config read from the display does not match its CRC, so it was not changed. Try again. "
+            "If this keeps happening, the stored config is damaged or has an outdated CRC: "
+            "export it, check it and write it back."
+        )
 
 
 def serialize_system_config(config: SystemConfig) -> bytes:
