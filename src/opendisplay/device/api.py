@@ -665,25 +665,36 @@ class Device:
         self._claim_uid = uid
         self._recovery = recovery
 
+    async def _enter_claim_selection(self, selected_at: float) -> None:
+        """Open the link and prepare the selection; leave no link behind on failure."""
+        try:
+            await self.legacy.__aenter__()  # pylint: disable=unnecessary-dunder-call
+        except asyncio.CancelledError:
+            # A cancellation during notification setup can leave a live client.
+            transport = self.legacy._connection  # pylint: disable=protected-access
+            if transport is not None:
+                await disconnect_link(transport, 0)
+            raise
+        try:
+            await self.security.prepare_selection(selected_at, self._claim_uid, self._recovery)
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+
     async def __aenter__(self) -> Device:
         if self._claim_selected_at is not None:
             remaining = self._claim_selected_at + 180 - claim_time()
             if not 0 < remaining <= 180:
                 raise OpenDisplayTimeoutError("Invalid or expired claim selection")
-            async with asyncio.timeout(remaining):
-                try:
-                    await self.legacy.__aenter__()
-                except asyncio.CancelledError:
-                    # A cancellation during notification setup can leave a live client.
-                    transport = self.legacy._connection  # pylint: disable=protected-access
-                    if transport is not None:
-                        await disconnect_link(transport, 0)
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    await self._enter_claim_selection(self._claim_selected_at)
+            except TimeoutError as err:
+                # Only this deadline: a caller's own timeout arrives as a cancellation and passes through.
+                if not deadline.expired():
                     raise
-                try:
-                    await self.security.prepare_selection(self._claim_selected_at, self._claim_uid, self._recovery)
-                except BaseException:
-                    await self.__aexit__(None, None, None)
-                    raise
+                raise OpenDisplayTimeoutError("Claim timed out") from err
             return self
         await self.legacy.__aenter__()
         try:

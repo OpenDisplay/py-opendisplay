@@ -487,6 +487,41 @@ def test_invalid_recovery_never_draws(peer, tmp_path, uid):
     assert not peer.handshake_starts and "start" not in peer.events
 
 
+@pytest.mark.parametrize("command", ["claim", "setup", "upgrade"])
+def test_expired_claim_connect_reports_timeout_and_can_resume(command, monkeypatch, answers, peer, tmp_path, capsys):
+    from opendisplay.device import api
+
+    state = tmp_path / "run.json"
+    options = () if command == "claim" else ("--claim", "--state-file", str(state))
+    connect = peer.connect
+    opened = 0
+
+    async def stall_on_selection():
+        nonlocal opened
+        opened += 1
+        # Setup and upgrade inspect the display before selecting it.
+        if command != "claim" and opened == 1:
+            await connect()
+        else:
+            await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "claim_time", lambda: peer.now + 179.99)
+        patch.setattr(peer, "connect", stall_on_selection)
+        with pytest.raises(SystemExit) as exc:
+            _run(tmp_path, command, *options)
+    assert exc.value.code == 1
+    assert "Error: Device error: Claim timed out" in capsys.readouterr().err
+    assert "start" not in peer.events
+
+    if command != "claim":
+        assert state.exists() and not peer.claimed
+        answers.append("004729")
+        _run(tmp_path, command, *options)
+        assert "Going on from" in capsys.readouterr().err
+        assert peer.claimed and not state.exists()
+
+
 async def test_deadline_during_finish_cancellation():
     from types import SimpleNamespace
 
