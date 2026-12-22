@@ -95,6 +95,10 @@ class SmpStallError(SmpTransferError):
         self.offset = offset
 
 
+class SmpNoServiceError(SmpError):
+    """The display offers no SMP service on this link."""
+
+
 class SmpAlreadyRunningError(SmpError):
     """The uploaded image is the one running: MCUboot cannot mark it for a test boot."""
 
@@ -148,7 +152,7 @@ class SmpClient:
         """Connect, find the SMP characteristic, subscribe, and read the device's buffer size.
 
         Raises:
-            SmpError: The display offers no SMP service.
+            SmpNoServiceError: The display offers no SMP service.
         """
         client = await self._link()
         characteristic = client.services.get_characteristic(SMP_CHARACTERISTIC_UUID)
@@ -161,7 +165,7 @@ class SmpClient:
         self._client = client
         if characteristic is None:
             await self.disconnect()
-            raise SmpError(
+            raise SmpNoServiceError(
                 "The display offers no SMP service: firmware 2.x has none, and a claimed nRF display "
                 "shows it only for the link after an unlock"
             )

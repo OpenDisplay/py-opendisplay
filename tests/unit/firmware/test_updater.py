@@ -886,9 +886,8 @@ def _before_35() -> list[Any]:
 
 
 _NO_SLOTS = [
-    smp.SmpError("The display offers no SMP service"),
+    smp.SmpNoServiceError("The display offers no SMP service"),
     smp.SmpRefusedError("group 1 command 0", 11),
-    RuntimeError("Invalid handle"),  # bleak, from a proxy's cached service table
 ]
 
 
@@ -945,6 +944,43 @@ def _fail_the_slot_check(monkeypatch: pytest.MonkeyPatch, fake: _Smp, error: Exc
         return await reset(client)
 
     monkeypatch.setattr(smp, "test_and_reset", test_and_reset)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        smp.SmpError("Malformed SMP reply: []"),
+        smp.SmpRefusedError("group 1 command 0", 9),
+        smp.SmpStallError("No reply within 10 s"),
+        RuntimeError("Invalid handle"),
+    ],
+)
+async def test_an_unexpected_slot_check_failure_is_not_taken_for_hidden_slots(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    device = _Device(version="3.4.0", versions_after=["3.5.0"])
+    fake = _Smp(monkeypatch, device, [_before_35()])
+    _fail_the_slot_check(monkeypatch, fake, error)
+
+    with pytest.raises(type(error), match=str(error).split(":", maxsplit=1)[0]):
+        await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("versions_after", [["3.5.0", "3.3.0"], ["3.4.0", "3.5.0"]])
+async def test_versions_that_disagree_after_the_reboot_are_not_an_update(
+    monkeypatch: pytest.MonkeyPatch, versions_after: list[str]
+) -> None:
+    _forms(monkeypatch)
+    device = _Device(version="3.4.0", versions_after=versions_after, claim_mode_after=True)
+    fake = _Smp(monkeypatch, device, [_before_35()])
+    _fail_the_slot_check(monkeypatch, fake, _NO_SLOTS[0])
+
+    result = await update(device, ESP32_S3_IMAGE, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.NOT_UPDATED
+    assert result.version_after == versions_after[-1]
+    assert "outcome is unclear" in result.detail
+    assert "write_config" not in device.calls
 
 
 async def test_an_unclaimed_display_whose_slots_show_the_old_image_after_3_5_booted_is_rolled_back(

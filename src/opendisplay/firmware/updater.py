@@ -370,13 +370,16 @@ async def _attempt(
             return before, None, err
 
 
+_SMP_DENIED: Final = 11  # MGMT_ERR_EACCESSDENIED
+
+
 async def _running_after_reboot(device: Device, find: FindDevice) -> Any:
     """The slot the display runs after the reboot, or ``None`` where it keeps its slots to its owner.
 
     The image has been sent, so nothing here may refuse the update as ``enable_ota`` does. An
     unclaimed display just updated to 3.5 needs a claim for the next update, and may or may not
-    still list its slots: ask, and take any failure for a no. The same goes for a display in claim
-    mode, or one that refuses the unlock. On any other display a failure is raised.
+    still list its slots: ask, and take a missing SMP service or a denied request for a no. The same
+    goes for a display in claim mode, or one that refuses the unlock. Any other failure is raised.
     """
     status = device.security.status
     withheld = _needs_claim(device) or (status is not None and status.claim_mode)
@@ -392,8 +395,9 @@ async def _running_after_reboot(device: Device, find: FindDevice) -> Any:
     try:
         async with smp.session(await _find(find, device.legacy.mac_address)) as client:
             running = _running(await smp.image_states(client))
-    except Exception as err:  # pylint: disable=broad-exception-caught  # bleak and asyncio alike
-        if not withheld:
+    except (smp.SmpNoServiceError, smp.SmpRefusedError) as err:
+        denied = isinstance(err, smp.SmpNoServiceError) or err.rc == _SMP_DENIED
+        if not (withheld and denied):
             raise
         _LOGGER.debug("%s did not list its slots after its update: %s", device.legacy.mac_address, err)
     await _connect(device)
@@ -405,18 +409,27 @@ def _judge_by_version(old: str, reported: str, booted: str, now: str) -> UpdateR
 
     ``reported`` is from before the update, ``booted`` from the first link after the reboot and
     ``now`` from the current one. ``old`` is the SMP version, which an ESP32 before 3.1.0 does not
-    report itself (Firmware_Unified#103), so only the reported ones are compared.
+    report itself (Firmware_Unified#103), so only the reported ones are compared. Only a new version
+    that both links after the reboot saw counts as an update.
     """
-    if now != reported:
+    if booted != reported and now == booted:
         return UpdateResult(
             UpdateOutcome.UPDATED,
             old,
             now,
             f"The display runs {now} (the version it reports: its image slots could not be read).",
         )
-    if booted != reported:  # it ran the new image, then went back
+    if booted != reported and now == reported:  # it ran the new image, then went back
         return UpdateResult(
             UpdateOutcome.ROLLED_BACK, old, old, f"The new image did not stay and the display returned to {old}."
+        )
+    if now != booted:
+        return UpdateResult(
+            UpdateOutcome.NOT_UPDATED,
+            old,
+            now,
+            f"The outcome is unclear: the display reported {reported} before the update, {booted} after the "
+            f"reboot and {now} now, and its image slots could not be read. Check its version before trying again.",
         )
     return UpdateResult(
         UpdateOutcome.NOT_UPDATED,
