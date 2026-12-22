@@ -50,18 +50,20 @@ def named():
     return frames, info, before, (_start_ack(_H("00 85"), _H("01 03 7f")), *_DATA_END_COMPLETE, committed)
 
 
-def _renewable(channel: SecureChannel, age: float = 0.0) -> list[Sec2Session]:
+def _renewable(channel: SecureChannel, age: float = 0.0, *, timeout_s: int = 3600) -> list[Sec2Session]:
     """Age the session, and let the channel replace it as a new handshake would."""
     renewed: list[Sec2Session] = []
 
     async def renew() -> None:
         session = Sec2Session(_KEY_H2D, _KEY_D2H, established_at=time.monotonic())
+        session.timeout_s = timeout_s
         channel.session = session
         renewed.append(session)
 
     channel.renew = renew
     assert channel.session is not None
     channel.session.established_at -= age
+    channel.session.timeout_s = timeout_s
     return renewed
 
 
@@ -120,14 +122,35 @@ async def test_discovery_and_upload_leave_a_usable_session_alone(age: int) -> No
     assert _starts(ble) == 1
 
 
-async def test_upload_longer_than_any_session_is_attempted_without_renewing() -> None:
+@pytest.mark.parametrize("age", [5, 100])
+async def test_upload_longer_than_any_session_is_attempted_without_renewing(age: int) -> None:
     device, ble = _setup(*_UPLOAD)
     async with device:
         ref = await _ref(device)
-        renewed = _renewable(device._channel, 100)
-        device._channel.session.timeout_s = 300
+        renewed = _renewable(device._channel, age, timeout_s=300)
         await device.stores.write(ref, 1, _FRAME)
     assert not renewed
+    assert _starts(ble) == 1
+
+
+async def test_short_session_is_renewed_when_start_itself_would_not_fit() -> None:
+    # 300 s is too short for the full estimate at any age. 1 s before the renewal boundary, not even START fits.
+    device, ble = _setup(*_BEFORE_START)
+    async with device:
+        ref = await _ref(device)
+        renewed = _renewable(device._channel, 269, timeout_s=300)
+        with pytest.raises(StoreDiscoveryRequiredError, match="was renewed. Nothing was stored"):
+            await device.stores.write(ref, 1, _FRAME)
+        assert len(renewed) == 1 and ble.is_connected
+        assert _starts(ble) == 0
+
+        ble.write_command.reset_mock()
+        ble.read_response.side_effect = [_IDENT, *_sealed(_DIRECTORY, _info(), *_UPLOAD)]
+        assert await device.stores.discover() is not None
+        new_ref = (await device.stores.info(2)).ref
+        assert new_ref is not None
+        await device.stores.write(new_ref, 1, _FRAME)
+        assert len(renewed) == 1
     assert _starts(ble) == 1
 
 

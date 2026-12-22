@@ -441,9 +441,10 @@ class QualifiedUploadCommands:
     def _require_young_session(
         self, family: CommandCode, payload_bytes: int, frame: int, start_timeout: float, later_erase_bytes: int
     ) -> None:
-        """Ask for a renewal if this upload would outlive the session but fit in a new one.
+        """Ask for a renewal if this upload, or just its START, would outlive the session but fit in a new one.
 
-        An upload too long for any session is still attempted, because the estimate is a cautious one.
+        An upload too long for any session is still attempted, because the estimate is a cautious one,
+        but not when the session could end while START is waiting for its reply.
         """
         channel = self._channel
         if family == CommandCode.PIPE_WRITE_START:
@@ -451,7 +452,7 @@ class QualifiedUploadCommands:
         else:
             chunk = channel.direct_chunk_size(frame)
         needed = upload_seconds(payload_bytes, max(chunk, 1), start_timeout, later_erase_bytes=later_erase_bytes)
-        if channel.can_renew and channel.session_fit(needed) is SessionFit.AGED:
+        if channel.can_renew and SessionFit.AGED in (channel.session_fit(needed), channel.session_fit(start_timeout)):
             raise SessionRenewalNeeded
 
     def _pipe_params(self, ack: bytes, frame: int, *, compressed: bool) -> PipeParams:
