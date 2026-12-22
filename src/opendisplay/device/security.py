@@ -565,8 +565,14 @@ class SecurityView:
             remaining = max(0.0, self._selected_at + 180 - claim_protocol.claim_time())
         else:
             return False
+        failed_selection = flow is None and not self.sec2_session_open
         self._channel().reset()
-        await disconnect_link(self._transport(), remaining)
+        close = disconnect_link(self._transport(), remaining)
+        if failed_selection:
+            await claim_protocol.cleanup(close)
+        else:
+            # Setup may immediately reconnect after a successful claim or recovery.
+            await close
         return True
 
     def _refuse_over_lan(self, operation: str) -> None:
