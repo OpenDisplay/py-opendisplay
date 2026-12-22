@@ -389,7 +389,7 @@ class SecurityView:
             channel.require_link(identity)
             tried += 1
             try:
-                session = await authenticate(self._transport(), step.key, uid, require_link=promotion_check.get())
+                session = await self._authenticate(step.key, uid)
             except Sec2UncorrelatedRefusal:
                 promotion_check.get()()
                 await claim_protocol.store_call(store.pause_recovery, step)
