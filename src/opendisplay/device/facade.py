@@ -81,7 +81,7 @@ from ..sec2.wire import CMD_SEC_STATUS, SecStatus, parse_sec_status
 from ..sensors import SensorReading, read_sensor_values
 from ..slideshow import SlideshowConfig, apply_slideshow
 from ..transport import BLEConnection, TcpTransport, Transport
-from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
+from .channel import MAX_STRAY_AUTH_FRAMES, FrameLimitError, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
 from .config_write import warn_flash_config_counts, write_action_config
 from .imaging import _capabilities_from_config
@@ -245,7 +245,9 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         self._fw_version: FirmwareVersion | None = None
         # The READ_IDENT answer, once asked on this object; None when not answered.
         self._ident: DeviceIdent | None = None
+        # Layout discovery probes once. Flagged edits retry until a reply or explicit refusal.
         self._ident_asked = False
+        self._ident_answered = False
 
         # Encryption session state (populated by authenticate())
         self._encryption_key = encryption_key
@@ -479,7 +481,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         if not self._ident_asked and firmware["major"] >= IDENT_MIN_MAJOR:
             try:
                 await self.read_ident()
-            except (IdentNotSupportedError, InvalidResponseError) as err:
+            except (IdentNotSupportedError, InvalidResponseError, FrameLimitError) as err:
                 _LOGGER.debug("No identity from %s: %s", self.mac_address, err)
         self._uploader.refuse_layout_not_honoured()
 
@@ -660,14 +662,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     @_serialized
     async def interrogate(self) -> GlobalConfig:
-        """Read device configuration from device.
-
-        Returns:
-            GlobalConfig with complete device configuration
-
-        Raises:
-            ProtocolError: If interrogation fails
-        """
+        """Read the full display configuration, raising ProtocolError if interrogation fails."""
         _LOGGER.debug("Interrogating device %s", self.mac_address)
         tlv_data = await self._read_config_bytes()
 
@@ -687,11 +682,7 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     @_serialized
     async def read_firmware_version(self) -> FirmwareVersion:
-        """Read firmware version from device.
-
-        Returns:
-            FirmwareVersion dictionary with 'major', 'minor', and 'sha' fields
-        """
+        """Read the firmware major, minor, patch and SHA from the display."""
         _LOGGER.debug("Reading firmware version")
         await self._conn.write_command(build_read_fw_version_command())
         # Skip late/duplicate frames from other commands (e.g. READ_CONFIG).
@@ -720,28 +711,34 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
 
     @_serialized
     async def read_ident(self) -> DeviceIdent:
-        """Read the device identity (READ_IDENT 0x0046).
+        """Read the plaintext device identity (0x0046) before or after authentication.
 
-        Like the firmware version, the identity is available in plaintext before
-        authentication. Firmware 2.x replies omit the 3.0 tail, leaving its fields
-        as ``None``.
+        Firmware 2.x omits the 3.0 tail, so its fields are ``None``.
 
         Raises:
-            IdentNotSupportedError: If the firmware does not implement the command. Such
-                firmware stays silent, sends the "session required" frame, or sends a NACK.
-                Its ``timed_out`` is True for silence, which a slow link can also cause.
-            InvalidResponseError: If the reply is malformed
+            IdentNotSupportedError: Refusal or silence. Only silence sets ``timed_out``.
+            InvalidResponseError: The identity reply was malformed.
+            ProtocolError: Too many replies from other commands.
         """
-        self._ident_asked = True
         await self._conn.write_command(build_read_ident_command())
+        self._ident_asked = True
         try:
             with nullcontext() if self._expects_ident else redraw.no_wait():
-                response = await self._conn.read_response(timeout=self.TIMEOUT_IDENT)
+                response = await read_matching_echo(
+                    self._conn.read_response,
+                    CommandCode.READ_IDENT,
+                    self.TIMEOUT_IDENT,
+                    self.MAX_STRAY_CONFIG_FRAMES,
+                    purpose="identity",
+                    allow_nack=True,
+                )
         except OpenDisplayTimeoutError as err:
             raise IdentNotSupportedError(timed_out=True) from err
         if is_ident_unsupported_frame(response):
+            self._ident_answered = True
             raise IdentNotSupportedError()
         self._ident = parse_read_ident(response)
+        self._ident_answered = True
         return self._ident
 
     @_serialized

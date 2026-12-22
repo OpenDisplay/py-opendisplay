@@ -564,8 +564,13 @@ async def test_default_still_interrogates(fake_transport) -> None:
     assert _opcodes(fake.written) == [READ_CONFIG]
 
 
-async def test_3_0_device_with_a_malformed_identity_reply_still_connects(fake_transport, caplog) -> None:
-    fake = fake_transport([_version(3, 0), bytes.fromhex("00460401"), _config_reply(ESP32_CONFIG)])  # cut short
+@pytest.mark.parametrize(
+    "replies",
+    [[bytes.fromhex("00460401")], [READ_CONFIG] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1)],
+    ids=["malformed", "too-many-strays"],
+)
+async def test_3_0_device_with_an_unusable_identity_reply_still_connects(fake_transport, caplog, replies) -> None:
+    fake = fake_transport([_version(3, 0), *replies, _config_reply(ESP32_CONFIG)])
 
     async with opendisplay.connect(transport=fake) as dev:
         assert dev.profile.generation is Generation.V3

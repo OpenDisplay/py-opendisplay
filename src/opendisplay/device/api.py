@@ -44,6 +44,7 @@ from ..sec2.claim import claim_time
 from ..sec2.keystore import KeyStore, PendingClaim
 from ..sec2.wire import SecState
 from ..transport.connection import disconnect_link
+from .channel import FrameLimitError
 from .drive_write import (
     RectWrite,
     drive_frame_key,
@@ -642,8 +643,8 @@ class Device:
             return await self.legacy.read_ident(), False
         except IdentNotSupportedError:
             return None, True
-        except InvalidResponseError as err:
-            _LOGGER.warning("Ignoring a malformed identity reply from %s: %s", self.legacy.mac_address, err)
+        except (InvalidResponseError, FrameLimitError) as err:
+            _LOGGER.warning("Ignoring an unusable identity reply from %s: %s", self.legacy.mac_address, err)
             return None, True
 
     async def _first_read(self) -> FirmwareVersion:

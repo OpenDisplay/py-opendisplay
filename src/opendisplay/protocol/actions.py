@@ -137,6 +137,17 @@ def edit_action_table_config(
     Raises:
         ConfigParseError: If the config does not match its CRC or cannot be edited safely.
     """
+    packets = edit_action_packets(raw, edit, uid=uid)
+    return raw if packets is None else serialize_action_config(raw, packets)
+
+
+def edit_action_packets(
+    raw: bytes,
+    edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None],
+    *,
+    uid: bytes | None = None,
+) -> list[bytes] | None:
+    """Return the edited packets before write policy is applied, or None for a no-op."""
     packets = _config_packets(raw)
     require_config_crc(raw, uid)
     first_table, current = _first_action_table(packets)
@@ -154,10 +165,16 @@ def edit_action_table_config(
         )
         new_packets.insert(insertion, table.to_bytes())
     if new_packets == packets:
-        return raw
+        return None
     # Old readers can stop at 0xB6. They must see every baseline record first.
     new_packets.sort(key=lambda packet: packet[1] == PACKET_TYPE_STORE_BINDINGS)
-    body = raw[2:3] + b"".join(new_packets)
+    # Sorting can restore the original order when an empty table preceded the bindings.
+    return None if new_packets == packets else new_packets
+
+
+def serialize_action_config(raw: bytes, packets: Sequence[bytes]) -> bytes:
+    """Wrap the final packets with the original version byte, size and write CRC."""
+    body = raw[2:3] + b"".join(packets)
     size = len(body) + 4  # length and CRC
     if size > MAX_CONFIG_SIZE:
         raise ValueError(f"Config size {size} bytes exceeds maximum {MAX_CONFIG_SIZE} bytes")

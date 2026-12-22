@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Final
 
-from ..exceptions import InvalidResponseError, OpenDisplayTimeoutError
-from ..protocol.actions import added_store_action_steps, edit_action_table_config
+from ..exceptions import IdentNotSupportedError, InvalidResponseError, OpenDisplayTimeoutError
+from ..models.config import FW_FLAG_THIRD_PARTY
+from ..models.firmware import FirmwareVersion
+from ..models.ident import IDENT_MIN_MAJOR
+from ..models.panel_drive import LENGTH_PREFIXED_MIN_TYPE
+from ..models.permissions import check_config_write, flags_for_write
+from ..protocol.actions import added_store_action_steps, edit_action_packets, serialize_action_config
 from ..protocol.config_crc import config_crc_needs_uid
+from ..protocol.config_parser import PACKET_TYPE_MANUFACTURER
 from ..sec2.wire import CMD_SEC_STATUS, parse_sec_status
 
 if TYPE_CHECKING:
@@ -18,6 +25,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _SD_CARD_TYPE: Final = 1  # OD_FLASH_IC_SD_CARD
+_FLAGS_OFFSET: Final = 2 + 16  # firmware_flags in a 0x02 packet, after its number and type
 
 
 def warn_flash_config_counts(config: GlobalConfig) -> None:
@@ -57,12 +65,50 @@ async def uid_for_config_crc(device: OpenDisplayDevice, raw: bytes) -> bytes | N
     return None
 
 
+async def _apply_action_permissions(device: OpenDisplayDevice, packets: list[bytes]) -> None:
+    """Apply the same write policy to action edits as to full configs (§ 11.7)."""
+    # pylint: disable=protected-access
+    # Action edits leave every manufacturer packet intact, even on incomplete configs.
+    # The last 0x02 controls read-only status, but a copied flag must be cleared in every 0x02.
+    manufacturers = [
+        (i, packet[_FLAGS_OFFSET]) for i, packet in enumerate(packets) if packet[1] == PACKET_TYPE_MANUFACTURER
+    ]
+    stored = manufacturers[-1][1] if manufacturers else 0
+    # The action runner answered, and only firmware 3.x has one, so an unread version is not needed.
+    firmware = device._fw_version or FirmwareVersion(major=IDENT_MIN_MAJOR, minor=0, sha="", patch=0)
+    # Third-party firmware reports major >= 3 and sets its flag on every read (§ 11.1(13)).
+    # READ_IDENT distinguishes a copied flag. On 2.x the byte is reserved.
+    if (
+        any(flags & FW_FLAG_THIRD_PARTY for _, flags in manufacturers)
+        and firmware["major"] >= IDENT_MIN_MAJOR
+        and not device._ident_answered
+    ):
+        try:
+            await device.read_ident()
+        except IdentNotSupportedError as err:
+            if err.timed_out:
+                raise IdentNotSupportedError(
+                    "READ_IDENT timed out, so nothing was written. Retry the edit.", timed_out=True
+                ) from err
+
+    plain = all(packet[1] < LENGTH_PREFIXED_MIN_TYPE for packet in packets)
+    check_config_write(stored, firmware, device._ident, plain=plain)
+    for i, flags in manufacturers:
+        allowed = flags_for_write(flags, flags, firmware, device._ident)
+        if allowed != flags:
+            packet = packets[i]
+            packets[i] = packet[:_FLAGS_OFFSET] + bytes([allowed]) + packet[_FLAGS_OFFSET + 1 :]
+
+
 async def write_action_config(
     device: OpenDisplayDevice,
     raw: bytes,
     edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None],
 ) -> bytes:
-    """Commit an action edit, checking qualified support for newly authored store steps."""
+    """Commit an action edit, once the display may take it, and return the config as written.
+
+    Newly authored store steps also need qualified support.
+    """
     qualified_steps: tuple[ActionStep, ...] = ()
 
     def capture_qualified_steps(entries: tuple[ActionEntry, ...] | None) -> Sequence[ActionEntry] | None:
@@ -72,11 +118,13 @@ async def write_action_config(
         return updated
 
     uid = await uid_for_config_crc(device, raw)
-    updated = edit_action_table_config(raw, capture_qualified_steps, uid=uid)
-    if updated != raw:
-        if qualified_steps:
-            async with device.stores._qualified_action_write(raw, qualified_steps):  # pylint: disable=protected-access
-                await device._write_config_bytes(updated, previous=raw)  # pylint: disable=protected-access
-        else:
-            await device._write_config_bytes(updated, previous=raw)  # pylint: disable=protected-access
+    packets = edit_action_packets(raw, capture_qualified_steps, uid=uid)
+    if packets is None:
+        return raw
+    await _apply_action_permissions(device, packets)
+    updated = serialize_action_config(raw, packets)
+    # pylint: disable=protected-access
+    guard = device.stores._qualified_action_write(qualified_steps) if qualified_steps else nullcontext()
+    async with guard:
+        await device._write_config_bytes(updated, previous=raw)
     return updated
