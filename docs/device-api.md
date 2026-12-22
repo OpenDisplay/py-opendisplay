@@ -304,9 +304,15 @@ async with connect("OD4064C9", key_store=key_store) as dev:
                 print(await stores.list_slots(info.ref))
 ```
 
-`discover()` returns `None` only when the display does not support qualified stores.
-A display that does not answer raises `OpenDisplayTimeoutError`. Try again rather than
-using the legacy store.
+`discover()` returns `None` when the display lacks qualified stores. On a direct
+`OpenDisplayDevice` connection, discovery reads the firmware version first if neither
+the version nor a previous IDENT reply is available. On firmware before 3.0,
+`discover()` also returns `None` if the display stays silent on READ_IDENT and
+has never answered that command.
+
+If an expected reply times out, discovery closes the connection and raises
+`OpenDisplayTimeoutError`. Reconnect and run `discover()` again. A timeout leaves
+store support unknown, so do not fall back to the legacy store.
 
 The LIST reply advertises SLIDESHOW, BINDINGS and ACTION independently.
 The optional `bench_minor_10` keyword has no effect.

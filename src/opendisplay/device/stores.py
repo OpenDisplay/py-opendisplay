@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -25,7 +26,6 @@ from ..exceptions import (
     StoreRefusedError,
 )
 from ..models.actions import ActionStep
-from ..models.ident import IDENT_MIN_MAJOR
 from ..models.slots import FlashSlot, FlashSlotAvailability, FlashSlotDetail, FlashSlotRole, FlashSlotState
 from ..models.stores import (
     SlideshowPreference,
@@ -236,29 +236,45 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             raise StoreDiscoveryRequiredError("Discover qualified stores on the current connection and session first")
         return self._directory
 
+    async def _can_probe_list(self) -> bool:
+        """Check the protocol level before LIST, including on a bare OpenDisplayDevice."""
+        device = self._device
+        try:
+            # connect() already read the version. A direct caller may have neither
+            # that nor a prior IDENT reply to distinguish legacy silence from a timeout.
+            if device._fw_version is None and not device._expects_ident:  # pylint: disable=protected-access
+                await device.read_firmware_version()
+            ident = await device.read_ident()
+        except (IdentNotSupportedError, OpenDisplayTimeoutError) as err:
+            if isinstance(err, IdentNotSupportedError) and (
+                not err.timed_out or not device._expects_ident  # pylint: disable=protected-access
+            ):
+                return False
+            # Like LIST, these replies have no transaction ID. A late IDENT can be
+            # taken for the next discovery's IDENT, leaving its actual reply for LIST.
+            await self._retire()
+            raise OpenDisplayTimeoutError(
+                "The display did not answer during image store discovery. Reconnect and discover again"
+            ) from err
+        except asyncio.CancelledError:
+            await self._retire()
+            raise
+        return ident.proto_minor >= STORE_MIN_PROTO_MINOR
+
     async def discover(self, *, bench_minor_10: bool = False) -> StoreDirectory | None:
         """Read IDENT and enumerate configured IDs. Return None for devices without support.
 
-        Raises:
-            OpenDisplayTimeoutError: The display did not answer READ_IDENT, so its support is
-                unknown. Do not fall back to the legacy store. Firmware known to be older than
-                3.0 may lack the command, and its silence returns None.
-
         The bench_minor_10 keyword is accepted for compatibility and has no effect.
+
+        Raises:
+            OpenDisplayTimeoutError: An expected reply did not arrive. Reconnect before
+                retrying discovery. Firmware before 3.0 may ignore READ_IDENT, in which
+                case discovery returns None if the device has never answered it.
         """
         del bench_minor_10
         async with self._operation():
             self._invalidate()
-            try:
-                ident = await self._device.read_ident()
-            except IdentNotSupportedError as err:
-                firmware = self._device._fw_version  # pylint: disable=protected-access
-                if not err.timed_out or (firmware is not None and firmware["major"] < IDENT_MIN_MAJOR):
-                    return None
-                raise OpenDisplayTimeoutError(
-                    "The display did not answer READ_IDENT, so its image stores are unknown. Try discovery again"
-                ) from err
-            if ident.proto_minor < STORE_MIN_PROTO_MINOR:
+            if not await self._can_probe_list():
                 return None
 
             start = 0

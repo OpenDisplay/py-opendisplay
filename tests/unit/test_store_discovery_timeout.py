@@ -3,61 +3,74 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
-from test_qualified_stores import _H, _IDENT, _IDENT_REQUEST, _INVENTORY, _device
+from queue_link import QueueLink
+from test_qualified_stores import _H, _IDENT, _IDENT_REQUEST, _INVENTORY, _LIST, _device
 
-from opendisplay import OpenDisplayTimeoutError, redraw
-from opendisplay.transport import BLEConnection
+from opendisplay import OpenDisplayConnectionError, OpenDisplayDevice, OpenDisplayTimeoutError, redraw
 
-
-class _QueueLink(BLEConnection):
-    """The real notification queue and timeouts, with ``peer(frame)`` giving (delay, reply)."""
-
-    def __init__(self, peer) -> None:
-        super().__init__("AA:BB:CC:DD:EE:FF")
-        self._peer = peer
-
-    async def connect(self) -> None:
-        self._client = SimpleNamespace(mtu_size=247, is_connected=True)
-
-    async def disconnect(self) -> None:
-        self._client = None
-
-    async def write_command(self, data: bytes, response: bool = True, drain_stale: bool = True) -> None:
-        delay, reply = self._peer(data)
-        asyncio.get_running_loop().call_later(delay, self._notification_queue.put_nowait, reply)
+_VERSION = _H("00 43")
 
 
-async def test_silence_is_not_reported_as_no_qualified_stores(fake_transport) -> None:
-    fake = fake_transport([OpenDisplayTimeoutError])
-    async with _device(fake) as dev:
-        with pytest.raises(OpenDisplayTimeoutError, match="Try discovery again"):
-            await dev.stores.discover()
+def _firmware(major: int) -> bytes:
+    return _VERSION + bytes([major, 0, 40]) + b"0" * 40
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_legacy_silence_leaves_connection_available(fake_transport, cached) -> None:
+    fake = fake_transport([_firmware(2), OpenDisplayTimeoutError])
+    async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as dev:
+        if cached:
+            await dev.read_firmware_version()
+        assert await dev.stores.discover() is None
         assert fake.is_connected
-    assert fake.written == [_IDENT_REQUEST]
+    assert fake.written == [_VERSION, _IDENT_REQUEST]
 
 
 @pytest.mark.parametrize("major", [2, 3])
-async def test_silence_means_no_stores_only_on_firmware_that_can_lack_ident(fake_transport, major) -> None:
-    fake = fake_transport([_H("00 43") + bytes([major, 0, 40]) + b"0" * 40, OpenDisplayTimeoutError])
+async def test_a_previous_ident_reply_establishes_support_even_on_older_builds(fake_transport, major) -> None:
+    fake = fake_transport([_firmware(major), _IDENT, _INVENTORY, OpenDisplayTimeoutError])
+    async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as dev:
+        directory = await dev.stores.discover()
+        assert directory is not None and directory.ids == (7,)
+        with pytest.raises(OpenDisplayTimeoutError, match="Reconnect"):
+            await dev.stores.discover()
+        assert not fake.is_connected
+    assert fake.written == [_VERSION, _IDENT_REQUEST, _LIST, _IDENT_REQUEST]
+
+
+@pytest.mark.parametrize("version_reply", [[], [_firmware(3)]], ids=["version", "ident"])
+async def test_missing_expected_reply_requires_reconnection(fake_transport, version_reply) -> None:
+    fake = fake_transport([*version_reply, OpenDisplayTimeoutError, _IDENT, _INVENTORY])
+    async with OpenDisplayDevice(transport=fake, auto_interrogate=False) as dev:
+        with pytest.raises(OpenDisplayTimeoutError, match="Reconnect"):
+            await dev.stores.discover()
+        assert not fake.is_connected
+        with pytest.raises(OpenDisplayConnectionError):
+            await dev.stores.discover()
+    assert fake.written == ([_VERSION, _IDENT_REQUEST] if version_reply else [_VERSION])
+
+
+async def test_cancelled_ident_retires_link(fake_transport) -> None:
+    fake = fake_transport([asyncio.CancelledError])
     async with _device(fake) as dev:
-        await dev.read_firmware_version()
-        if major == 2:
-            assert await dev.stores.discover() is None
-        else:
-            with pytest.raises(OpenDisplayTimeoutError):
-                await dev.stores.discover()
+        with pytest.raises(asyncio.CancelledError):
+            await dev.stores.discover()
+        assert not fake.is_connected
+    assert fake.written == [_IDENT_REQUEST]
 
 
-async def test_discovery_waits_out_the_redraw_after_a_config_write() -> None:
+@pytest.mark.parametrize("prior_ident", [False, True])
+async def test_discovery_waits_out_a_redraw_when_ident_is_expected(prior_ident) -> None:
+    replies = {_VERSION: _firmware(3), _IDENT_REQUEST: _IDENT, _LIST: _INVENTORY}
     delay = 0.0
-    link = _QueueLink(lambda frame: (delay, _IDENT if frame == _IDENT_REQUEST else _INVENTORY))
-    async with _device(link) as dev:
+    link = QueueLink(lambda frame: (delay if frame == _IDENT_REQUEST else 0.0, replies[frame]))
+    async with OpenDisplayDevice(transport=link, auto_interrogate=False) as dev:
         dev.TIMEOUT_IDENT = 0.05
-        await dev.read_ident()
+        if prior_ident:
+            await dev.read_ident()
         delay = 0.2
-        redraw.mark_redrawing(*dev._redraw_keys())
+        redraw.mark_redrawing(*dev._redraw_keys(), allowance=2)
         directory = await dev.stores.discover()
     assert directory is not None and directory.ids == (7,)

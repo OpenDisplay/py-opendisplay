@@ -712,16 +712,19 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
         )
         return self._fw_version
 
+    @property
+    def _expects_ident(self) -> bool:
+        """A previous reply or the firmware version tells us READ_IDENT should answer."""
+        firmware = self._fw_version
+        return self._ident is not None or (firmware is not None and firmware["major"] >= IDENT_MIN_MAJOR)
+
     @_serialized
     async def read_ident(self) -> DeviceIdent:
         """Read the device identity (READ_IDENT 0x0046).
 
-        The command is plaintext on every firmware, like the firmware-version read, so it
-        works before authentication and on a device this client holds no key for.
-
-        Returns:
-            The identity. Its tail fields are ``None`` on firmware 2.x, which answers
-            without the 3.0 tail.
+        Like the firmware version, the identity is available in plaintext before
+        authentication. Firmware 2.x replies omit the 3.0 tail, leaving its fields
+        as ``None``.
 
         Raises:
             IdentNotSupportedError: If the firmware does not implement the command. Such
@@ -729,12 +732,10 @@ class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance
                 Its ``timed_out`` is True for silence, which a slow link can also cause.
             InvalidResponseError: If the reply is malformed
         """
-        # A display that answered before is silent only while it is busy: wait out a noted redraw.
-        known = self._ident is not None
         self._ident_asked = True
         await self._conn.write_command(build_read_ident_command())
         try:
-            with nullcontext() if known else redraw.no_wait():  # older firmware answers with silence
+            with nullcontext() if self._expects_ident else redraw.no_wait():
                 response = await self._conn.read_response(timeout=self.TIMEOUT_IDENT)
         except OpenDisplayTimeoutError as err:
             raise IdentNotSupportedError(timed_out=True) from err
