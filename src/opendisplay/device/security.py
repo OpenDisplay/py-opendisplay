@@ -379,13 +379,6 @@ class SecurityView:
         raise Sec2KeyRequiredError(len(keys))
 
     async def _resume(self, store: ClaimStore, uid: bytes) -> None:
-        """Continue the saved recovery pass, one candidate key at a time.
-
-        BLE_CLAIM_SEC2_SPEC.md: after BUSY, "pause on this candidate" and "resume on the next
-        authorized opportunity with ordinary rate limits". A delayed retry on the same live
-        connection is such an opportunity: it waits as any login does and does not move the cursor.
-        If the display stays busy, the next connection resumes with the same key.
-        """
         channel = self._channel()
         identity = channel.link_identity
         tried = 0
@@ -396,6 +389,10 @@ class SecurityView:
             channel.require_link(identity)
             tried += 1
             try:
+                # BLE_CLAIM_SEC2_SPEC.md: after BUSY, "pause on this candidate" and "resume on the next
+                # authorized opportunity with ordinary rate limits". A delayed retry on the same live
+                # connection is one: it waits as any login does and does not move the cursor. If the
+                # display stays busy, the next connection resumes with the same key.
                 session = await self._authenticate(step.key, uid)
             except Sec2UncorrelatedRefusal:
                 promotion_check.get()()
