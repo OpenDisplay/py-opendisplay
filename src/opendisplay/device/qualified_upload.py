@@ -66,7 +66,7 @@ class QualifiedUploadCommands:
         @property
         def _channel(self) -> SecureChannel: ...
 
-        def _mutation(self) -> AbstractAsyncContextManager[None]: ...
+        def _mutation(self, *, upload_bytes: int = 0) -> AbstractAsyncContextManager[None]: ...
 
         async def _require_info(self, ref: StoreRef, flag: StoreFlag) -> StoreInfo: ...
 
@@ -106,7 +106,7 @@ class QualifiedUploadCommands:
             raise ValueError("Frame length must be positive and fit in four bytes")
         if replace_digest is not None and not 0 <= replace_digest <= 0xFFFFFFFF:
             raise ValueError("Replacement digest must fit in four unsigned bytes")
-        async with self._mutation():
+        async with self._mutation(upload_bytes=len(data)):
             info = await self._require_info(ref, StoreFlag.WRITE_PIPE if pipe else StoreFlag.WRITE_DIRECT)
             _require_slot(info, slot)
             if len(data) != info.frame_bytes:
@@ -188,7 +188,7 @@ class QualifiedUploadCommands:
         body = build_named_store_start_body(
             slot, mode, passes, identity.digest, uncompressed_size=len(frames) if compressed else None
         )
-        async with self._mutation():
+        async with self._mutation(upload_bytes=len(frames)):
             info = await self._require_info(ref, StoreFlag.WRITE_NAMED)
             plan = await self._named_plan(identity, compressed=compressed, allow_experimental=allow_experimental)
             if len(frames) != plan.total:

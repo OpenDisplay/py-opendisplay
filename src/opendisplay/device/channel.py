@@ -322,9 +322,14 @@ class SecureChannel:
         finally:
             self._guard = None
 
-    async def prepare_session(self) -> None:
-        """Renew a session if needed before beginning a pinned transaction."""
-        await self._reauthenticate_if_needed()
+    async def prepare_session(self, needed: float = 0.0, *, max_share: float = 1.0) -> None:
+        """Renew a session if needed before beginning a pinned transaction.
+
+        A pinned session cannot be renewed, so renew now if less than ``needed`` seconds remain.
+        ``max_share`` caps ``needed`` at that share of the session's lifetime, so that work which
+        outlasts any session is still attempted instead of renewing every time.
+        """
+        await self._reauthenticate_if_needed(needed, max_share)
 
     def require_session_budget(self, needed: float, *, legacy_timeout: int | None = None) -> None:
         """Require enough session lifetime before the proactive renewal boundary."""
@@ -402,8 +407,8 @@ class SecureChannel:
         await self.transport.write_command(self._seal(frame), response=response, drain_stale=False)
         self._check_guard()
 
-    async def _reauthenticate_if_needed(self) -> None:
-        """Re-authenticate proactively at 90% of the session's lifetime.
+    async def _reauthenticate_if_needed(self, needed: float = 0.0, max_share: float = 1.0) -> None:
+        """Re-authenticate proactively at 90% of the session's lifetime, or ``needed`` seconds earlier.
 
         A SEC2 session renews through ``renew`` (a new HELLO with the same key) at 90 % of the
         ``timeout_s`` the device reported for it; a 2.x session re-runs the 2.x handshake.
@@ -412,8 +417,10 @@ class SecureChannel:
             return
         if self.renew is not None:
             lifetime = getattr(self.session, "timeout_s", 0)
-            if lifetime and time.monotonic() - self.session.established_at >= lifetime * 0.9:
-                _LOGGER.info("SEC2 session approaching its %ds lifetime, renewing", lifetime)
+            if lifetime and time.monotonic() - self.session.established_at >= lifetime * 0.9 - min(
+                needed, lifetime * max_share
+            ):
+                _LOGGER.info("Renewing the SEC2 session before its %ds lifetime ends", lifetime)
                 await self.renew()
             return
         if self._reauth_key is None:
@@ -422,7 +429,7 @@ class SecureChannel:
         if timeout == 0:
             return
         elapsed = time.monotonic() - self.session.established_at
-        if elapsed >= timeout * 0.9:
+        if elapsed >= timeout * 0.9 - min(needed, timeout * max_share):
             _LOGGER.info(
                 "Session approaching timeout (%.0fs / %ds), re-authenticating",
                 elapsed,
