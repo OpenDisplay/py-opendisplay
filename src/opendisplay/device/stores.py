@@ -11,10 +11,8 @@ from weakref import WeakValueDictionary
 from ..exceptions import (
     AuthenticationError,
     ClaimModeError,
-    ConfigReadOnlyError,
     FrameTooLongError,
     IdentNotSupportedError,
-    NotPermittedError,
     OpenDisplayConnectionError,
     ProtocolError,
     Sec2RequiredError,
@@ -36,7 +34,6 @@ from ..models.stores import (
     StoreRef,
     StoreState,
 )
-from ..protocol.config_parser import parse_config_response
 from ..protocol.slots import validate_slot_index
 from ..protocol.stores import (
     STORE_LIST_END,
@@ -293,13 +290,9 @@ class QualifiedStoreView(QualifiedUploadCommands):  # pylint: disable=too-many-p
             )
 
     @asynccontextmanager
-    async def _qualified_action_write(self, raw: bytes, steps: tuple[ActionStep, ...]) -> AsyncIterator[None]:
+    async def _qualified_action_write(self, steps: tuple[ActionStep, ...]) -> AsyncIterator[None]:
         async with self._operation():
             self._require_capability(StoreCapability.ACTION)
-            if parse_config_response(raw, require_display=False).manufacturer.config_read_only:
-                raise ConfigReadOnlyError()
-            if self._device._third_party:  # pylint: disable=protected-access
-                raise NotPermittedError("Third-party displays only accept plain config packets")
             for step in steps:
                 if not 0 <= step.arg0 < STORE_LIST_END:
                     raise ValueError("Store action ID must be between 0 and 254")

@@ -27,7 +27,7 @@ from .config import FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY, GlobalConfig
 from .firmware import FirmwareVersion
 from .ident import DeviceIdent
 
-__all__ = ["OPEN", "Permissions", "config_for_write", "flags_apply", "permissions_for"]
+__all__ = ["OPEN", "Permissions", "check_config_write", "config_for_write", "flags_apply", "permissions_for"]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +92,32 @@ def permissions_for(firmware: FirmwareVersion, config: GlobalConfig | None, iden
     )
 
 
+def check_config_write(
+    current: GlobalConfig | None, firmware: FirmwareVersion, ident: DeviceIdent | None, *, plain: bool
+) -> None:
+    """Refuse a config write this display does not take (§ 11.7), and warn about third-party firmware.
+
+    ``current`` is the config the display stores (``None`` when it has none); ``plain`` says the
+    config to write has plain packets (0x01-0x2D) only.
+
+    Raises:
+        ConfigReadOnlyError: The stored config is read-only; nothing may be written.
+        NotPermittedError: A third-party display and a config that is not plain.
+    """
+    permissions = permissions_for(firmware, current, ident)
+    if not permissions.config_write:
+        raise ConfigReadOnlyError()
+    if permissions.plain_packets_only:
+        if not plain:
+            raise NotPermittedError(
+                "A third-party display takes plain config packets only (0x01-0x2D); this config carries "
+                "presets, drive packets or an action table (0x80 and up)"
+            )
+        _LOGGER.warning(
+            "Writing the config of a display that runs third-party firmware; that firmware decides what it uses"
+        )
+
+
 def config_for_write(
     config: GlobalConfig, current: GlobalConfig | None, firmware: FirmwareVersion, ident: DeviceIdent | None
 ) -> GlobalConfig:
@@ -111,20 +137,11 @@ def config_for_write(
         ConfigReadOnlyError: The stored config is read-only; nothing may be written.
         NotPermittedError: A third-party display and a config with presets or drive packets.
     """
-    if not permissions_for(firmware, current, ident).config_write:
-        raise ConfigReadOnlyError()
+    check_config_write(current, firmware, ident, plain=not config.length_prefixed_packets)
     if not flags_apply(firmware, ident):
         return config
     flags = config.manufacturer.firmware_flags
     if ident is not None and ident.third_party:
-        if config.length_prefixed_packets:
-            raise NotPermittedError(
-                "A third-party display takes plain config packets only (0x01-0x2D); this config carries "
-                "presets or drive packets (0x80 and up)"
-            )
-        _LOGGER.warning(
-            "Writing the config of a display that runs third-party firmware; that firmware decides what it uses"
-        )
         flags = current.manufacturer.firmware_flags if current is not None else flags
     else:
         if flags & FW_FLAG_THIRD_PARTY:

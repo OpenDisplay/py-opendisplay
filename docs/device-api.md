@@ -168,6 +168,8 @@ offered for it (`permissions`):
 
 `dev.config.write()` refuses a read-only config with `ConfigReadOnlyError` and, on a third-party
 display, a config with presets or drive packets with `NotPermittedError`, before anything is sent.
+Action edits (`write_action_table()`, `set_slideshow()`, `opendisplay slideshow set`/`off`) follow the
+same rules: an action table is not a plain packet, so a third-party display can only have one removed.
 `dev.config.plan_migration()` raises `NotPermittedError` where presets are not offered, and
 `firmware.update()` refuses a third-party display with `UpdateRefusedError`. Home Assistant and
 other clients read `profile.permissions` to hide what does not apply, such as the update entity.
