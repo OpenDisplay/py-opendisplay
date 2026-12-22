@@ -6,13 +6,15 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final
 
-from ..exceptions import ConfigParseError, IdentNotSupportedError, InvalidResponseError
+from ..exceptions import IdentNotSupportedError, InvalidResponseError
+from ..models.config import FW_FLAG_THIRD_PARTY
 from ..models.firmware import FirmwareVersion
 from ..models.ident import IDENT_MIN_MAJOR
 from ..models.panel_drive import LENGTH_PREFIXED_MIN_TYPE
-from ..models.permissions import check_config_write
+from ..models.permissions import check_config_write, flags_for_write
 from ..protocol.actions import added_store_action_steps, edit_action_table_config
-from ..protocol.config_parser import iter_config_packets, parse_config_response
+from ..protocol.config_parser import PACKET_TYPE_MANUFACTURER, iter_config_packets
+from ..protocol.config_serializer import calculate_config_crc
 
 if TYPE_CHECKING:
     from ..models.actions import ActionEntry, ActionStep
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _SD_CARD_TYPE: Final = 1  # OD_FLASH_IC_SD_CARD
+_FLAGS_OFFSET: Final = 2 + 16  # firmware_flags in a 0x02 packet, after its number and type
 
 
 def warn_flash_config_counts(config: GlobalConfig) -> None:
@@ -42,27 +45,42 @@ def warn_flash_config_counts(config: GlobalConfig) -> None:
         )
 
 
-async def _check_action_write(device: OpenDisplayDevice, raw: bytes, updated: bytes) -> None:
-    """Refuse an action edit as ``dev.config.write()`` would refuse the edited config (§ 11.7)."""
+async def _action_config_for_write(device: OpenDisplayDevice, raw: bytes, updated: bytes) -> bytes:
+    """``config_for_write()`` for an edited config container, keeping every byte but 0x02 byte 16 (§ 11.7)."""
     # pylint: disable=protected-access
-    try:
-        current = parse_config_response(raw, require_display=False)
-    except ConfigParseError:  # incomplete; it has no usable flags
-        current = None
+    # Read from the packets: a config too incomplete for a GlobalConfig still has its flags. Without
+    # a 0x02 none is set, as in firmware; a short 0x02 never gets here (the edit cannot parse it).
+    stored = [
+        packet[_FLAGS_OFFSET]
+        for packet_type, packet in iter_config_packets(raw[3:-2])
+        if packet_type == PACKET_TYPE_MANUFACTURER
+    ]
+    # The action runner answered, and only firmware 3.x has one, so an unread version is not needed.
+    firmware = device._fw_version or FirmwareVersion(major=IDENT_MIN_MAJOR, minor=0, sha="", patch=0)
     # Third-party firmware sets its flag on every config read. Only then is an unknown identity
     # worth a round trip: fw_target decides, since the flag can also be copied.
-    if current is not None and current.manufacturer.third_party_flag and not device._ident_asked:
+    if (
+        any(flags & FW_FLAG_THIRD_PARTY for flags in stored)
+        and firmware["major"] >= IDENT_MIN_MAJOR
+        and not device._ident_asked
+    ):
         try:
             await device.read_ident()
         except (IdentNotSupportedError, InvalidResponseError) as err:
             _LOGGER.debug("No identity from %s: %s", device.mac_address, err)
-    # The action runner answered, and only firmware 3.x has one, so an unread version is not needed.
-    firmware = device._fw_version or FirmwareVersion(major=IDENT_MIN_MAJOR, minor=0, sha="", patch=0)
-    plain = all(
-        packet_type is None or packet_type < LENGTH_PREFIXED_MIN_TYPE
-        for packet_type, _ in iter_config_packets(updated[3:-2])
-    )
-    check_config_write(current, firmware, device._ident, plain=plain)
+
+    packets = list(iter_config_packets(updated[3:-2]))
+    plain = all(packet_type is None or packet_type < LENGTH_PREFIXED_MIN_TYPE for packet_type, _ in packets)
+    # Firmware uses the last 0x02 for its own state, but refuses a write with THIRD_PARTY in any.
+    check_config_write(stored[-1] if stored else 0, firmware, device._ident, plain=plain)
+    data = bytearray(updated[:3])
+    for packet_type, packet in packets:
+        start = len(data)
+        data += packet
+        if packet_type == PACKET_TYPE_MANUFACTURER:
+            flags = packet[_FLAGS_OFFSET]
+            data[start + _FLAGS_OFFSET] = flags_for_write(flags, flags, firmware, device._ident)
+    return bytes(data) + calculate_config_crc(bytes(data)).to_bytes(2, "little")
 
 
 async def write_action_config(
@@ -70,7 +88,7 @@ async def write_action_config(
     raw: bytes,
     edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None],
 ) -> bytes:
-    """Commit an action edit, once the display may take it.
+    """Commit an action edit, once the display may take it, and return the config as written.
 
     Newly authored store steps also need qualified support.
     """
@@ -84,7 +102,7 @@ async def write_action_config(
 
     updated = edit_action_table_config(raw, capture_qualified_steps)
     if updated != raw:
-        await _check_action_write(device, raw, updated)
+        updated = await _action_config_for_write(device, raw, updated)
         if qualified_steps:
             async with device.stores._qualified_action_write(qualified_steps):  # pylint: disable=protected-access
                 await device._write_config_bytes(updated, previous=raw)  # pylint: disable=protected-access

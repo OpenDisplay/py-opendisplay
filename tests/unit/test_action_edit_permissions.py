@@ -8,7 +8,7 @@ import pytest
 from test_actions import BOOT, INFO, READ, TIMER, _config, _read_reply, _table
 
 import opendisplay
-from opendisplay import ConfigReadOnlyError, NotPermittedError, OpenDisplayDevice, SlideshowConfig
+from opendisplay import ConfigParseError, ConfigReadOnlyError, NotPermittedError, OpenDisplayDevice, SlideshowConfig
 from opendisplay.models.config import FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY
 from opendisplay.protocol.actions import parse_action_table
 
@@ -125,14 +125,59 @@ async def test_copied_third_party_flag_does_not_refuse_the_edit(fake_transport, 
     async with _device(fake) as dev:
         await dev.set_slideshow(_SLIDESHOW)
         await dev.set_slideshow(_SLIDESHOW)
-    write = _WRITE + _config(_packets(FW_FLAG_THIRD_PARTY) + _table(TIMER))
+    # OpenDisplay firmware refuses a config with the flag; every other byte stays (od_cfg_policy_admit).
+    write = _WRITE + _config(_packets(0) + _table(TIMER))
     assert fake.written == [INFO, READ, _IDENT, write, INFO, INFO, READ, write, INFO]
+    assert dev.config is not None
+    assert dev.config.manufacturer.firmware_flags == 0  # the config as written, not as read
 
 
-async def test_firmware_2x_ignores_the_read_only_flag(fake_transport) -> None:
-    raw = _config(_packets(FW_FLAG_CONFIG_READ_ONLY))
+async def test_clearing_the_copied_flag_keeps_every_other_byte(fake_transport) -> None:
+    def packets(flags: int) -> bytes:
+        manufacturer = bytes(range(0x40, 0x50)) + bytes([flags]) + b"\x91\x92\x93\x94\x95"
+        return b"\x07\x02" + manufacturer + _DRIVE + b"\x08\x02" + manufacturer
+
+    # Unknown flag bits stay, duplicates are all cleared, and the drive packet keeps its place.
+    raw = _config(packets(0xF0 | FW_FLAG_THIRD_PARTY))
+    fake = fake_transport([_OPENDISPLAY, _COUNTS, _read_reply(raw), _WRITE, _COUNTS])
+    async with _device(fake) as dev:
+        await dev.read_ident()
+        await dev.set_slideshow(_SLIDESHOW)
+    assert fake.written[3] == _WRITE + _config(packets(0xF0) + _table(TIMER))
+
+
+@pytest.mark.parametrize("missing", [0x01, 0x04])
+async def test_incomplete_config_still_honours_read_only(fake_transport, missing) -> None:
+    packets = _packets(FW_FLAG_CONFIG_READ_ONLY)
+    raw = _config(packets[24:] if missing == 0x01 else packets[:48])
+    fake = fake_transport([_COUNTS, _read_reply(raw)])
+    async with _device(fake) as dev:
+        with pytest.raises(ConfigReadOnlyError):
+            await dev.set_slideshow(_SLIDESHOW)
+    assert fake.written == [INFO, READ]
+
+
+async def test_incomplete_config_still_identifies_a_third_party_display(fake_transport) -> None:
+    fake = fake_transport([_COUNTS, _read_reply(_config(_packets(FW_FLAG_THIRD_PARTY)[:48])), _THIRD])
+    async with _device(fake) as dev:
+        with pytest.raises(NotPermittedError):
+            await dev.set_slideshow(_SLIDESHOW)
+    assert fake.written == [INFO, READ, _IDENT]
+
+
+async def test_short_manufacturer_packet_is_not_edited(fake_transport) -> None:
+    fake = fake_transport([_COUNTS, _read_reply(_config(b"\x00\x02" + bytes(16)))])
+    async with _device(fake) as dev:
+        with pytest.raises(ConfigParseError, match="0x02 truncated"):
+            await dev.set_slideshow(_SLIDESHOW)
+    assert fake.written == [INFO, READ]
+
+
+async def test_firmware_2x_ignores_and_keeps_the_flags(fake_transport) -> None:
+    packets = _packets(FW_FLAG_CONFIG_READ_ONLY | FW_FLAG_THIRD_PARTY)
+    raw = _config(packets)
     fake = fake_transport([_version(2), _COUNTS, _read_reply(raw), _WRITE, _COUNTS])
     async with _device(fake) as dev:
         await dev.read_firmware_version()
         await dev.set_slideshow(_SLIDESHOW)
-    assert len(fake.written) == 5
+    assert fake.written == [_VERSION, INFO, READ, _WRITE + _config(packets + _table(TIMER)), INFO]
