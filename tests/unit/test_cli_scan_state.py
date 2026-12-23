@@ -1,10 +1,10 @@
-"""The State column of ``opendisplay scan``: what an advertisement says about claim and config."""
+"""The Battery and State columns of ``opendisplay scan``: what an advertisement says about them."""
 
 from __future__ import annotations
 
 import pytest
 
-from opendisplay.cli import _scan_state
+from opendisplay.cli import _battery_text, _scan_state
 from opendisplay.models.advertisement import parse_advertisement
 
 FRESH_3_0 = "ffffffffffffffffffffff860016"  # no config, claim mode, not claimed (captured from hardware)
@@ -28,3 +28,8 @@ def test_scan_state(payload: str, state: str) -> None:
 
 def test_scan_state_without_an_advertisement() -> None:
     assert _scan_state(None) == ""
+
+
+def test_battery_text() -> None:
+    assert _battery_text(4200) == "100% (4200 mV)"
+    assert _battery_text(0) == "\u2014"  # no battery measured: not an empty one
