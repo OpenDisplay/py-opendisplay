@@ -263,6 +263,26 @@ def test_keep_carries_over_only_the_kinds_the_file_lacks(monkeypatch: pytest.Mon
     assert [[p.body for p in c.length_prefixed_packets] for c in written] == [[b"\x09\x09"]]  # the file's own
 
 
+def test_export_config_says_that_the_file_does_not_hold_the_wifi_password(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wifi = WifiConfig.from_strings(ssid="home", password="", encryption_type=3, reserved=b"\x01" + bytes(28))
+    path = tmp_path / "config.json"
+
+    class FakeDevice:
+        config = dataclasses.replace(_config(), wifi_config=wifi)
+
+        def export_config_json(self, output_path: str) -> None:
+            Path(output_path).write_text(json.dumps(config_to_json(self.config)))
+
+    monkeypatch.setattr(cli, "_open_device", lambda kwargs: _Opened(FakeDevice()))
+
+    asyncio.run(cli._export_config({}, str(path)))
+
+    assert path.exists()
+    assert "The file does not hold the WiFi password" in " ".join(capsys.readouterr().err.split())
+
+
 @pytest.mark.parametrize("there", [False, True])
 def test_a_file_without_the_stored_wifi_password_says_so(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], there: bool

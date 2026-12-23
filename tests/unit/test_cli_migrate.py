@@ -61,9 +61,14 @@ def _as_level_11_returns(written: GlobalConfig, before: GlobalConfig | None) -> 
     wifi, findmy = written.wifi_config, written.findmy_config_raw
     if wifi is not None:
         old = before.wifi_config if before is not None else None
-        kept = old is not None and old.password_stored and (old.ssid, old.encryption_type) == (
-            wifi.ssid,
-            wifi.encryption_type,
+        kept = (
+            old is not None
+            and old.password_stored
+            and (old.ssid, old.encryption_type)
+            == (
+                wifi.ssid,
+                wifi.encryption_type,
+            )
         )
         stored = any(wifi.password) or kept
         wifi = dataclasses.replace(wifi, password=bytes(32), reserved=bytes([stored]) + bytes(28))
@@ -777,17 +782,38 @@ def test_a_restore_asks_for_the_wifi_password_that_the_display_does_not_have(
     assert "The display does not have the FindMy keys" in err  # nobody can type those
 
 
+@pytest.mark.parametrize("answers", [[""], []], ids=["empty", "no terminal"])
 def test_a_restore_without_an_answer_says_what_is_missing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], answers: list[str]
 ) -> None:
     device = _claimed(None)
     _patch(monkeypatch, device)
-    monkeypatch.setattr(cli_migrate, "getpass", lambda prompt: "")
+
+    def answer(prompt: str) -> str:
+        if not answers:
+            raise EOFError
+        return answers.pop()
+
+    monkeypatch.setattr(cli_migrate, "getpass", answer)
 
     _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
 
     assert len(device.written) == 1
     assert "does not have the WiFi password and the FindMy keys" in " ".join(capsys.readouterr().err.split())
+
+
+def test_a_typed_password_that_is_too_long_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _claimed(None)
+    _patch(monkeypatch, device)
+    monkeypatch.setattr(cli_migrate, "getpass", lambda prompt: "p" * 62)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
+
+    assert exit_info.value.code == 1 and device.written == []
+    assert "at most 61 fit. Nothing was written." in " ".join(capsys.readouterr().err.split())
 
 
 def test_a_restore_does_not_ask_when_the_display_keeps_the_password(
@@ -816,6 +842,10 @@ def test_an_unclaimed_display_is_not_asked_for_a_password_it_would_refuse(
     _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
 
     assert "does not have the WiFi password" in " ".join(capsys.readouterr().err.split())
+
+
+def test_a_findmy_packet_without_room_for_the_keys_does_not_say_that_they_are_stored() -> None:
+    assert cli_migrate.stored_secrets(_plain(findmy_config_raw=bytes([0, 0x2D]) + b"\xff" * 20)) == []
 
 
 def test_another_network_does_not_count_as_the_stored_password() -> None:

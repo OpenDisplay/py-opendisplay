@@ -328,7 +328,7 @@ def _wifi_server(ctx: _InfoContext) -> str | None:
 
 def _wifi_password_set(ctx: _InfoContext) -> bool | None:
     wifi = ctx.config.wifi_config if ctx.config else None
-    return None if wifi is None else wifi.has_password
+    return None if wifi is None else any(wifi.password) or wifi.password_stored
 
 
 def _has_wifi(ctx: _InfoContext) -> bool:

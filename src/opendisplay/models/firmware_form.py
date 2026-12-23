@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Final
 
+from ..exceptions import NotPermittedError
 from .config import DisplayConfig, GlobalConfig
 from .enums import ColorScheme, FrameSplit
 from .firmware import FirmwareVersion
@@ -23,9 +24,16 @@ from .frame_layout import FrameLayout
 from .ident import DeviceIdent
 from .panel_drive import PACKET_TYPE_DISPLAY_MODE, LengthPrefixedPacket
 
-__all__ = ["FRAME_LAYOUT_FIRMWARE", "config_for_firmware", "honours_frame_layout", "knows_frame_layout"]
+__all__ = [
+    "FRAME_LAYOUT_FIRMWARE",
+    "checked_wifi_password",
+    "config_for_firmware",
+    "honours_frame_layout",
+    "knows_frame_layout",
+]
 
 FRAME_LAYOUT_FIRMWARE: Final = (3, 2)  # Firmware_Unified 3.2.0 reads the 0x20 frame layout
+_LONG_PASSWORD_LEVEL: Final = 11  # READ_IDENT proto_minor (protocol 4.2) of a display that reads password_ext
 _HALVES: Final = FrameLayout(frame_split=FrameSplit.HALVES)
 _MODE_SCHEME_OFFSET: Final = 14  # display_mode body: instance, index, name[12], then color_scheme
 
@@ -47,6 +55,22 @@ def honours_frame_layout(firmware: FirmwareVersion | None, ident: DeviceIdent | 
     if ident.conforms:
         return True
     return ident.opendisplay_firmware and firmware is not None and knows_frame_layout(firmware)
+
+
+def checked_wifi_password(config: GlobalConfig, ident: DeviceIdent | None) -> GlobalConfig:
+    """``config``, unless the display would only read a part of its WiFi password.
+
+    Raises:
+        NotPermittedError: The password has more than 32 bytes and the display does not take that.
+    """
+    wifi = config.wifi_config
+    long = wifi is not None and any(wifi.password[32:])
+    if long and (ident is None or ident.proto_minor < _LONG_PASSWORD_LEVEL):
+        raise NotPermittedError(
+            "This display takes a WiFi password of at most 32 bytes. Update its firmware for a longer one; "
+            "nothing was sent."
+        )
+    return config
 
 
 def _with_layout(display: DisplayConfig, scheme: int, layout: FrameLayout) -> DisplayConfig:

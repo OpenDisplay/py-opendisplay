@@ -50,10 +50,9 @@ def test_a_password_the_display_keeps_is_shown_as_stored() -> None:
     assert wifi.password_text == ""
     # Only the display gives this sign: firmware below level 11 would store and return it.
     assert wifi.to_bytes() == _wifi("").to_bytes()
-    typed = wifi.with_password("new")
+    typed = dataclasses.replace(wifi, password=WifiConfig.encode_password("new"))
     assert typed.password_text == "new" and not typed.password_stored
-    with pytest.raises(ValueError, match="at most 61 fit"):
-        wifi.with_password("p" * 62)
+    assert typed.to_bytes() == _wifi("new").to_bytes()
 
 
 def test_the_json_file_says_that_a_password_is_stored() -> None:
