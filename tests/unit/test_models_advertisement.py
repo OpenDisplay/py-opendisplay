@@ -752,7 +752,10 @@ def test_button_tracker_reports_only_the_presses_after_a_start(raws: tuple[int, 
     tracker = AdvertisementTracker()
     events = []
     for raw in raws:
-        events += tracker.update(_ADDRESS, parse_advertisement(_v1_payload(bytes([raw]) + bytes(10))))
+        found = tracker.update(_ADDRESS, parse_advertisement(_v1_payload(bytes([raw]) + bytes(10))))
+        if raw == 0:
+            assert found == []  # the start itself gives no event of any kind
+        events += found
 
     for edge in ("button_down", "button_up"):
         assert [e.button_id for e in events if e.event_type == edge] == presses
