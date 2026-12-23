@@ -1,0 +1,62 @@
+{
+  "format": "epaper-palette",
+  "version": 1,
+  "measured": true,
+  "source": "Seeed reTerminal E1004 13.3in Spectra 6, i1Pro, 2026-11-28 (Firmware_Unified panels/palettes/spectra6_0x0042_ODD89585.json)",
+  "entries": [
+    {
+      "appearance": [
+        25.3449,
+        14.9469,
+        -16.4005
+      ],
+      "name": "black",
+      "nominal": "#000000"
+    },
+    {
+      "appearance": [
+        100.0,
+        0.0,
+        0.0
+      ],
+      "name": "white",
+      "nominal": "#ffffff"
+    },
+    {
+      "appearance": [
+        93.2746,
+        -7.9929,
+        93.3076
+      ],
+      "name": "yellow",
+      "nominal": "#ffff00"
+    },
+    {
+      "appearance": [
+        45.6245,
+        63.8026,
+        46.3831
+      ],
+      "name": "red",
+      "nominal": "#ff0000"
+    },
+    {
+      "appearance": [
+        51.0308,
+        9.8435,
+        -48.8408
+      ],
+      "name": "blue",
+      "nominal": "#0000ff"
+    },
+    {
+      "appearance": [
+        56.9768,
+        -28.9368,
+        6.3592
+      ],
+      "name": "green",
+      "nominal": "#00ff00"
+    }
+  ]
+}

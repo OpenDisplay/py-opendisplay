@@ -1,0 +1,62 @@
+{
+  "format": "epaper-palette",
+  "version": 1,
+  "measured": true,
+  "source": "Good Display 7.09in Spectra 6 (GDEB0709E01) on a Seeed EE02, i1Pro, 2026-11-17, 22 C (Firmware_Unified panels/palettes/spectra6_0x0042_GDEB0709E01.json)",
+  "entries": [
+    {
+      "appearance": [
+        25.2717,
+        16.5129,
+        -6.7273
+      ],
+      "name": "black",
+      "nominal": "#000000"
+    },
+    {
+      "appearance": [
+        100.0,
+        0.0,
+        0.0
+      ],
+      "name": "white",
+      "nominal": "#ffffff"
+    },
+    {
+      "appearance": [
+        96.7778,
+        -4.1341,
+        97.7074
+      ],
+      "name": "yellow",
+      "nominal": "#ffff00"
+    },
+    {
+      "appearance": [
+        47.1517,
+        68.6833,
+        47.4833
+      ],
+      "name": "red",
+      "nominal": "#ff0000"
+    },
+    {
+      "appearance": [
+        57.114,
+        6.4795,
+        -48.5599
+      ],
+      "name": "blue",
+      "nominal": "#0000ff"
+    },
+    {
+      "appearance": [
+        62.1602,
+        -34.2431,
+        32.2945
+      ],
+      "name": "green",
+      "nominal": "#00ff00"
+    }
+  ]
+}
