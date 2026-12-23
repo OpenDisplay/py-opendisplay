@@ -131,10 +131,8 @@ _DFU_CHUNK: Final = 512
 _PROXY_ESP_BLOCK: Final = 96
 
 
-async def _flash_with_nrf_ota(
-    package: bytes, reader: Any, writer: Any, on_progress: ProgressCallback, *, device: str = ""
-) -> None:
-    """Send one package with nrf-ota's serial DFU, in packets the port can carry."""
+def _import_nrf_ota() -> tuple[Any, Any, type[Exception]]:
+    """nrf-ota, its zip parser and its error."""
     try:
         # pylint: disable=import-outside-toplevel
         import nrf_ota
@@ -142,6 +140,14 @@ async def _flash_with_nrf_ota(
         from nrf_ota._const import DFUError
     except ImportError as exc:
         raise UsbInstallError("nrf-ota 0.6.0 or later is required for a USB install; install opendisplay[usb]") from exc
+    return nrf_ota, _zip, DFUError
+
+
+async def _flash_with_nrf_ota(
+    package: bytes, reader: Any, writer: Any, on_progress: ProgressCallback, *, device: str = ""
+) -> None:
+    """Send one package with nrf-ota's serial DFU, in packets the port can carry."""
+    nrf_ota, _zip, DFUError = _import_nrf_ota()
     chunk = _PROXY_DFU_CHUNK if device.startswith(_PROXY_SCHEMES) else _DFU_CHUNK
     try:
         await nrf_ota.perform_serial_dfu(
@@ -235,10 +241,13 @@ async def install_over_usb(  # pylint: disable=too-many-arguments,too-many-local
         The port of the new firmware's app, which may differ from ``port``.
 
     Raises:
-        UsbInstallError: The port is not there or has no USB serial number to follow the board by,
-            the board did not reach or come back to its bootloader in time, or a package failed.
+        UsbInstallError: nrf-ota is not installed, the port is not there or has no USB serial number
+            to follow the board by, the board did not reach or come back to its bootloader in time,
+            or a package failed.
     """
     log = on_log or _debug
+    if flash is None:
+        _import_nrf_ota()  # if it is missing, fail before the touch puts the board in its bootloader
     listed = await ports.list_ports()
     start = next((p for p in listed if p.device == port), None)
     if start is None:
