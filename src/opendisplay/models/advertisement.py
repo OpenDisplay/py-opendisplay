@@ -384,6 +384,10 @@ class AdvertisementTracker:
         for prev, curr in zip(previous, current, strict=False):
             if prev.raw == curr.raw:
                 continue
+            if curr.raw == 0 and prev.button_id != 0:
+                # Advertised from the start of a display to the first press. Every 16th press of
+                # button 0 ends at 0 too; the byte does not tell the two apart.
+                continue
 
             if prev.button_id != curr.button_id:
                 events.append(
