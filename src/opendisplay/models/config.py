@@ -10,7 +10,7 @@ import logging
 import math
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar, TypeVar
 
 from .advertisement import SHT40_DEFAULT_MSD_START
@@ -67,6 +67,18 @@ def _encode_c_string(value: str, size: int) -> bytes:
     """Encode string into fixed-size null-padded C string bytes."""
     encoded = value.encode("utf-8")
     return encoded[:size].ljust(size, b"\x00")
+
+
+def _encode_whole(name: str, value: str, size: int) -> bytes:
+    """Encode a string that is useless when cut.
+
+    Raises:
+        ValueError: It has more than ``size`` bytes.
+    """
+    encoded = value.encode("utf-8")
+    if len(encoded) > size:
+        raise ValueError(f"The {name} has {len(encoded)} bytes; at most {size} fit")
+    return encoded.ljust(32, b"\x00")
 
 
 def _decode_c_string(value: bytes) -> str:
@@ -814,13 +826,15 @@ class WifiConfig:
     """
 
     ssid: bytes  # 32-byte null-terminated string buffer
-    password: bytes  # 32-byte null-terminated string buffer
+    password: bytes  # 32-byte null-padded string buffer, or up to 61 bytes for a longer password
     encryption_type: int  # uint8
     server_url: bytes  # 64-byte null-terminated string buffer
     server_port: int  # uint16 (big-endian / network byte order)
-    reserved: bytes = b""  # 29 bytes; empty = all zero
+    reserved: bytes = b""  # 29 bytes; empty = all zero. On the wire a longer password continues here
 
     SIZE: ClassVar[int] = 160
+    PASSWORD_FIELD: ClassVar[int] = 32  # a longer password needs READ_IDENT level 11
+    PASSWORD_MAX: ClassVar[int] = 61
 
     @staticmethod
     def encode_c_string(value: str, size: int) -> bytes:
@@ -843,6 +857,28 @@ class WifiConfig:
         return self.decode_c_string(self.password)
 
     @property
+    def password_stored(self) -> bool:
+        """The display stores a password that it does not return (READ_IDENT level 11).
+
+        Written back like this, the display keeps it, as long as ``ssid`` and ``encryption_type`` stay.
+        """
+        return not any(self.password) and self.reserved[:1] == b"\x01"
+
+    @property
+    def has_password(self) -> bool:
+        """There is a password: one in these settings, or one that only the display knows."""
+        return any(self.password) or self.password_stored
+
+    def with_password(self, password: str) -> WifiConfig:
+        """These settings with ``password``.
+
+        Raises:
+            ValueError: It has more than 61 bytes.
+        """
+        encoded = _encode_whole("WiFi password", password, self.PASSWORD_MAX)
+        return replace(self, password=encoded, reserved=b"")
+
+    @property
     def server_url_text(self) -> str:
         """Get server URL/hostname as decoded text."""
         return self.decode_c_string(self.server_url)
@@ -861,13 +897,16 @@ class WifiConfig:
         if len(data) < cls.SIZE:
             raise ValueError(f"Invalid WifiConfig size: {len(data)} < {cls.SIZE}")
 
+        password, reserved = data[32:64], data[131:160]
+        if password[-1]:  # a full field: the password continues in password_ext
+            password, reserved = password + reserved.rstrip(b"\x00"), bytes(29)
         return cls(
             ssid=data[0:32],
-            password=data[32:64],
+            password=password,
             encryption_type=data[64],
             server_url=data[65:129],
             server_port=int.from_bytes(data[129:131], "big"),
-            reserved=data[131:160],
+            reserved=reserved,
         )
 
     @classmethod
@@ -881,10 +920,14 @@ class WifiConfig:
         server_port: int = 2446,
         reserved: bytes | None = None,
     ) -> WifiConfig:
-        """Build a WiFi config from user-facing string fields."""
+        """Build a WiFi config from user-facing string fields.
+
+        Raises:
+            ValueError: ``ssid`` has more than 32 bytes, or ``password`` more than 61.
+        """
         return cls(
-            ssid=cls.encode_c_string(ssid, 32),
-            password=cls.encode_c_string(password, 32),
+            ssid=_encode_whole("WiFi name", ssid, 32),
+            password=_encode_whole("WiFi password", password, cls.PASSWORD_MAX),
             encryption_type=encryption_type & 0xFF,
             server_url=cls.encode_c_string(server_url, 64),
             server_port=server_port & 0xFFFF,
@@ -896,14 +939,17 @@ class WifiConfig:
         ssid = self.ssid[:32].ljust(32, b"\x00")
         password = self.password[:32].ljust(32, b"\x00")
         server_url = self.server_url[:64].ljust(64, b"\x00")
-        reserved = self.reserved[:29].ljust(29, b"\x00")
+        if any(self.password):
+            reserved = self.password[32:61]
+        else:
+            reserved = b"" if self.password_stored else self.reserved[:29]  # only the display gives that sign
         return (
             ssid
             + password
             + bytes([self.encryption_type & 0xFF])
             + server_url
             + self.server_port.to_bytes(2, byteorder="big")
-            + reserved
+            + reserved.ljust(29, b"\x00")
         )
 
 

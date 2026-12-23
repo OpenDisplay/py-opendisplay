@@ -24,6 +24,7 @@ from ..exceptions import (
     IdentNotSupportedError,
     ImageEncodingError,
     InvalidResponseError,
+    NotPermittedError,
     OpenDisplayConnectionError,
     OpenDisplayTimeoutError,
     ProtocolError,
@@ -32,7 +33,7 @@ from ..landing import build_landing_url
 from ..models.advertisement import AdvertisementData, parse_advertisement
 from ..models.buzzer_activate import BuzzerActivateConfig
 from ..models.capabilities import DeviceCapabilities
-from ..models.config import GlobalConfig
+from ..models.config import GlobalConfig, WifiConfig
 from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.enums import BoardManufacturer, ColorScheme, FitMode, NfcRecordType, RefreshMode, Rotation
 from ..models.firmware import FirmwareVersion
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _RECONNECT_WAIT_S = 2.0  # between BLE connect attempts while the display is noted redrawing
+_CONFIG_SECRETS_MIN_PROTO_MINOR = 11  # protocol 4.2: password_ext, and secrets that stay in the display
 
 
 _T = TypeVar("_T")
@@ -1187,6 +1189,8 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
         Raises:
             ValueError: If config serialization fails or exceeds size limit
+            NotPermittedError: The WiFi password has more than 32 bytes and the firmware does not
+                take it (READ_IDENT below level 11); nothing was sent
             OpenDisplayConnectionError: If write fails
             ProtocolError: If device returns error response
         """
@@ -1208,6 +1212,16 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
         if self._fw_version is not None:  # colour scheme 8 or 4 + HALVES, as this firmware takes it
             config = config_for_firmware(config, self._fw_version, self._ident)
+        wifi = config.wifi_config
+        if (
+            wifi is not None
+            and any(wifi.password[WifiConfig.PASSWORD_FIELD :])
+            and (self._ident is None or self._ident.proto_minor < _CONFIG_SECRETS_MIN_PROTO_MINOR)
+        ):
+            raise NotPermittedError(
+                f"This display takes a WiFi password of at most {WifiConfig.PASSWORD_FIELD} bytes. Update its firmware "
+                "for a longer one; nothing was sent."
+            )
         config_data = serialize_config(config)
 
         _LOGGER.info(

@@ -80,8 +80,10 @@ async with opendisplay.connect(name="OD4064C9", key_store=store) as dev:
 - **Several clients** (Home Assistant, the web tool, another computer) share one key per display.
   Move it with `opendisplay key export` / `opendisplay key import` (hex, or an
   `opendisplay.org/l/` link that carries the key). Anyone with the key can change the display,
-  update its firmware, and read its WiFi password and FindMy keys. After `rotate-key`, every other
-  client needs the new key.
+  update its firmware, and read its WiFi password and FindMy keys (a display with READ_IDENT level
+  11 does not give those two out). After `rotate-key`, every other client needs the new key.
+- **Where to claim.** Claim a display in a place you trust. If somebody may have recorded the claim,
+  change the WiFi password.
 - **Errors** say what to do: `NotInClaimModeError` (power-cycle twice, or hold the button), `Sec2KeyRequiredError` (no
   key opened a session; import it, or factory-reset), `Sec2CodeMismatchError`, `DeviceLockedError`,
   `RateLimitedError`, `Sec2BusyError`, and `Sec2RequiredError` when a 2.x-only API meets a claimed

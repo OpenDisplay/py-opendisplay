@@ -17,6 +17,7 @@ from test_config_json_roundtrip import _base_config, _display
 
 from opendisplay import GlobalConfig, cli
 from opendisplay.models import config_to_json
+from opendisplay.models.config import WifiConfig
 from opendisplay.models.panel_drive import LengthPrefixedPacket
 
 _TAIL = bytes([5, 0xB1, 3, 0, 0xAA, 0xBB, 0xCC])
@@ -260,3 +261,31 @@ def test_keep_carries_over_only_the_kinds_the_file_lacks(monkeypatch: pytest.Mon
 
     assert [c.findmy_config_raw for c in written] == [_FINDMY]
     assert [[p.body for p in c.length_prefixed_packets] for c in written] == [[b"\x09\x09"]]  # the file's own
+
+
+@pytest.mark.parametrize("there", [False, True])
+def test_a_file_without_the_stored_wifi_password_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], there: bool
+) -> None:
+    """A file from a display that keeps its WiFi password to itself, written where the password is and where not."""
+    wifi = WifiConfig.from_strings(ssid="home", password="", encryption_type=3, reserved=b"\x01" + bytes(28))
+    written: list[GlobalConfig] = []
+
+    class FakeDevice:
+        import_config_json = staticmethod(cli.OpenDisplayDevice.import_config_json)
+
+        def __init__(self, **kwargs: object) -> None:
+            self.config = dataclasses.replace(_config(), wifi_config=wifi if there else None)
+
+        async def write_config(self, config: GlobalConfig) -> None:
+            written.append(config)
+
+    monkeypatch.setattr(cli, "OpenDisplayDevice", FakeDevice)  # import_config_json
+    monkeypatch.setattr(cli, "_open_device", lambda kwargs: _Opened(FakeDevice()))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config_to_json(dataclasses.replace(_config(), wifi_config=wifi))))
+
+    asyncio.run(cli._write_config({}, str(path)))
+
+    assert len(written) == 1
+    assert ("does not have the WiFi password" in " ".join(capsys.readouterr().err.split())) is not there

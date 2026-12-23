@@ -139,6 +139,12 @@ async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
 `import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
 JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
 
+A display that reports READ_IDENT level 11 (`dev.profile.ident.proto_minor`) does not return its WiFi
+password and its FindMy keys. `wifi_config.password_stored` (in JSON: `password_stored`) then says that
+there is a password. Writing the config back as it was read keeps both; a network with another name or
+encryption type has no password until you give one. Such a display also takes a WiFi password of up to
+61 bytes. Others take 32, and `write_config()` raises `NotPermittedError` for more.
+
 The CLI equivalent is `opendisplay export-config` / `opendisplay write-config` (see [cli.md](cli.md));
 `export-config` keeps config packets this library does not recognise in an `unparsed_tail` field, so writing the file back restores them.
 

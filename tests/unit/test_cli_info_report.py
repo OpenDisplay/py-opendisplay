@@ -470,6 +470,14 @@ def test_wifi_section_reports_ssid_and_encryption() -> None:
     assert "WPA2" in out
 
 
+def test_wifi_section_says_whether_there_is_a_password_and_never_which() -> None:
+    kept = _wifi(password="", reserved=b"\x01" + bytes(28))  # a display that does not return it
+    for wifi, there in ((_wifi(), True), (kept, True), (_wifi(password="", encryption_type=0), False)):
+        config = _config(wifi_config=wifi)
+        assert ("Password" in _text(config)) and "secret" not in _text(config)
+        assert _info_to_json(_ctx(config))["wifi"]["password_set"] is there
+
+
 def test_wifi_section_is_absent_without_an_ssid() -> None:
     assert "SSID" not in _text(_config(wifi_config=_wifi(ssid="")))
 

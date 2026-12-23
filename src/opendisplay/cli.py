@@ -34,7 +34,7 @@ from .cli_common import (
 )
 from .cli_drive import cmd_upload_mode
 from .cli_info import _build_info_tree, _info_to_json, _InfoContext
-from .cli_migrate import add_backup_config_parser, add_migrate_parser
+from .cli_migrate import add_backup_config_parser, add_migrate_parser, print_not_in_file, print_not_on_display
 from .cli_raw import add_raw_parser
 from .cli_sec2 import add_sec2_parsers
 from .cli_setup import add_setup_parsers
@@ -64,6 +64,7 @@ from .models.ident import DeviceIdent
 from .partial import PartialState
 from .sec2.wire import SecState, SecStatus
 from .sensors import SensorReading
+from .setup.configure import missing_secrets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -750,9 +751,12 @@ async def _export_config(device_kwargs: dict[str, Any], output_path: str) -> Non
                 device = dev.legacy
                 progress.update(task, description="Reading config...")
                 device.export_config_json(output_path)
+                config = device.config
     except OpenDisplayError as exc:
         _handle_ble_error(exc)
     _console.print(f"Config exported to [bold]{output_path}[/bold]")
+    if config is not None:
+        print_not_in_file(config)
 
 
 # ── write-config ──────────────────────────────────────────────────────────────
@@ -852,6 +856,7 @@ async def _write_config(device_kwargs: dict[str, Any], input_path: str, unknown_
 
     refusal = None
     kept = 0
+    missing: list[str] = []
     try:
         with _spinner() as progress:
             task = progress.add_task("Connecting...", total=None)
@@ -867,6 +872,7 @@ async def _write_config(device_kwargs: dict[str, Any], input_path: str, unknown_
                     elif unknown_packets != "discard":
                         refusal = _UNKNOWN_PACKETS_REFUSAL.format(size=at_risk)
                 if refusal is None:
+                    missing = missing_secrets(config, on_device)
                     _warn_only_wired_recovery(dev, config)
                     progress.update(task, description="Writing config...")
                     await device.write_config(config)
@@ -877,6 +883,7 @@ async def _write_config(device_kwargs: dict[str, Any], input_path: str, unknown_
     if kept:
         _console.print(f"Kept {kept} bytes of config packets from the device that the file does not carry.")
     _console.print("Config written [green]successfully[/green].")
+    print_not_on_display(missing)
 
 
 # ── entry point ───────────────────────────────────────────────────────────────
