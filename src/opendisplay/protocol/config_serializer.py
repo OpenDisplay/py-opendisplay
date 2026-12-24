@@ -576,6 +576,16 @@ def serialize_data_extended(config: DataExtended) -> bytes:
     return config.to_bytes()
 
 
+def serialize_findmy(packets: bytes) -> bytes:
+    """The 0x2D packets without the bits for keys they do not hold: only a display says that it has one."""
+    out = bytearray(packets)
+    for body in range(2, len(out), 130):  # [number][0x2D][body:128]
+        for bit, (offset, size) in enumerate(FINDMY_KEY_FIELDS):
+            if not any(out[body + offset : body + offset + size]):
+                out[body + FINDMY_KEYS_SET] &= 0xFF ^ 1 << bit
+    return bytes(out)
+
+
 def serialize_config(config: GlobalConfig) -> bytes:
     """Serialize complete GlobalConfig to TLV binary format.
 
@@ -688,15 +698,9 @@ def serialize_config(config: GlobalConfig) -> bytes:
         packet_data += serialize_nfc_config(nfc)
 
     # FindMy (0x2D) is the last id of the legacy range and is not modelled: it goes back
-    # whole, after every other legacy packet and before the length-prefixed range. Only the
-    # display says that it has a key which it does not return: no such bit in keys_set.
+    # whole, after every other legacy packet and before the length-prefixed range.
     if config.findmy_config_raw is not None:
-        findmy = bytearray(config.findmy_config_raw)
-        for body in range(2, len(findmy), 130):  # [number][0x2D][body:128]
-            for bit, (offset, size) in enumerate(FINDMY_KEY_FIELDS):
-                if not any(findmy[body + offset : body + offset + size]):
-                    findmy[body + FINDMY_KEYS_SET] &= 0xFF ^ 1 << bit
-        packet_data += findmy
+        packet_data += serialize_findmy(config.findmy_config_raw)
 
     # Length-prefixed packets (0x80+) go back verbatim. Writers must place them
     # after every legacy packet: a legacy reader stops at the first id it does not
