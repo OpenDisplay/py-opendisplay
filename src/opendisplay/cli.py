@@ -188,6 +188,14 @@ def _scan_state(adv: AdvertisementData | None) -> str:
     return ", ".join(states)
 
 
+def _battery_text(battery_mv: int) -> str:
+    """The battery column of a scan. 0 mV means that the display does not measure a battery."""
+    if battery_mv == 0:
+        return "\u2014"
+    pct = voltage_to_percent(battery_mv, CapacityEstimator.LI_ION)
+    return f"{pct}% ({battery_mv} mV)" if pct is not None else f"{battery_mv} mV"
+
+
 async def _scan(timeout: float, output_json: bool) -> None:
     with _spinner() as progress:
         progress.add_task(f"Scanning for {timeout:.0f}s...", total=None)
@@ -223,8 +231,7 @@ async def _scan(timeout: float, output_json: bool) -> None:
     table.add_column("State")
     for name, (mac, adv) in sorted(devices.items()):
         if adv:
-            pct = voltage_to_percent(adv.battery_mv, CapacityEstimator.LI_ION)
-            battery_str = f"{pct}% ({adv.battery_mv} mV)" if pct is not None else f"{adv.battery_mv} mV"
+            battery_str = _battery_text(adv.battery_mv)
             temp_str = f"{adv.temperature_c:.0f} °C"
         else:
             battery_str = "\u2014"
