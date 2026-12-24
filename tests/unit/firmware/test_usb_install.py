@@ -443,6 +443,17 @@ async def test_without_nrf_ota_the_install_says_which_extra(monkeypatch: pytest.
         await _flash_with_nrf_ota(PACKAGE_ZIP, None, None, lambda p: None, device=PORT)
 
 
+async def test_without_nrf_ota_the_board_is_not_touched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The touch would leave it in its bootloader with nothing to flash it."""
+    monkeypatch.setitem(sys.modules, "nrf_ota", None)
+    board = FakeBoard()
+
+    with pytest.raises(UsbInstallError, match=r"opendisplay\[usb\]"):
+        await install_over_usb(board, port=PORT, packages=[b"step-1", b"step-2"], sleep=_no_sleep, timeout=2.0)
+
+    assert not board.opened
+
+
 async def test_dropping_dtr_needs_a_port_that_has_the_lines() -> None:
     """A writer without modem lines (a plain stream) is closed as it is."""
     from opendisplay.firmware.usb_install import _drop_modem_lines  # pylint: disable=import-outside-toplevel
