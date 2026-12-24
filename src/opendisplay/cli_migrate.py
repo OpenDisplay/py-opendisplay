@@ -296,7 +296,7 @@ def _with_wifi_password(dev: Any, config: GlobalConfig) -> GlobalConfig:
     if not typed:
         return config
     try:
-        wifi = dataclasses.replace(wifi, password=wifi.encode_password(typed), reserved=b"")
+        wifi = dataclasses.replace(wifi, password=typed.encode("utf-8").ljust(32, b"\x00"), reserved=b"")
         return dataclasses.replace(config, wifi_config=wifi)
     except ValueError as exc:
         _error(f"{exc}. Nothing was written.")

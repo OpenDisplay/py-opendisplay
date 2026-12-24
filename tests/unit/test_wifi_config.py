@@ -9,9 +9,10 @@ import pytest
 from test_profile import FW3, IDENT_NEEDS_MIGRATION, _config
 
 from opendisplay import OpenDisplayDevice
-from opendisplay.exceptions import NotPermittedError
+from opendisplay.exceptions import IdentNotSupportedError, NotPermittedError
 from opendisplay.models.config import WifiConfig
 from opendisplay.models.config_json import config_from_json, config_to_json
+from opendisplay.models.ident import DeviceIdent
 from opendisplay.protocol.config_parser import parse_config_response
 from opendisplay.protocol.config_serializer import serialize_config
 
@@ -40,6 +41,8 @@ def test_text_that_does_not_fit_is_refused_and_not_cut() -> None:
         _wifi("p" * 62)
     with pytest.raises(ValueError, match="WiFi name has 34 bytes; at most 32 fit"):
         WifiConfig.from_strings(ssid="ä" * 17, password="")
+    with pytest.raises(ValueError, match="WiFi password has 62 bytes; at most 61 fit"):
+        dataclasses.replace(_wifi(""), password=b"p" * 62)
 
 
 def test_a_password_the_display_keeps_is_shown_as_stored() -> None:
@@ -50,7 +53,7 @@ def test_a_password_the_display_keeps_is_shown_as_stored() -> None:
     assert wifi.password_text == ""
     # Only the display gives this sign: firmware below level 11 would store and return it.
     assert wifi.to_bytes() == _wifi("").to_bytes()
-    typed = dataclasses.replace(wifi, password=WifiConfig.encode_password("new"))
+    typed = dataclasses.replace(wifi, password=b"new".ljust(32, b"\x00"))
     assert typed.password_text == "new" and not typed.password_stored
     assert typed.to_bytes() == _wifi("new").to_bytes()
 
@@ -71,14 +74,25 @@ def test_a_long_password_survives_json_and_a_config_blob() -> None:
     assert parse_config_response(serialize_config(config)).wifi_config == config.wifi_config
 
 
-@pytest.mark.parametrize(("minor", "length", "refused"), [(10, 33, True), (10, 32, False), (11, 61, False)])
+@pytest.mark.parametrize("known", [True, False], ids=["asked on connect", "not asked yet"])
+@pytest.mark.parametrize(
+    ("minor", "length", "refused"), [(None, 33, True), (10, 33, True), (10, 32, False), (11, 61, False)]
+)
 async def test_a_long_password_is_only_written_to_firmware_that_reads_it(
-    monkeypatch: pytest.MonkeyPatch, minor: int, length: int, refused: bool
+    monkeypatch: pytest.MonkeyPatch, minor: int | None, length: int, refused: bool, known: bool
 ) -> None:
     device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
     device._fw_version = FW3
-    device._ident = dataclasses.replace(IDENT_NEEDS_MIGRATION, proto_minor=minor)
+    ident = None if minor is None else dataclasses.replace(IDENT_NEEDS_MIGRATION, proto_minor=minor)
+    device._ident = ident if known else None
     sent: list[bytes] = []
+
+    async def read_ident() -> DeviceIdent:
+        if ident is None:
+            raise IdentNotSupportedError(timed_out=True)
+        return ident
+
+    monkeypatch.setattr(device, "read_ident", read_ident)
 
     async def write(data: bytes) -> None:
         sent.append(data)

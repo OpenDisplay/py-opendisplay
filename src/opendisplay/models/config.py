@@ -63,11 +63,9 @@ _LOGGER = logging.getLogger(__name__)
 _P = TypeVar("_P")
 
 
-def _encode_c_string(value: str, size: int, whole: str = "") -> bytes:
+def _encode_c_string(value: str, size: int) -> bytes:
     """Encode string into fixed-size null-padded C string bytes."""
     encoded = value.encode("utf-8")
-    if whole and len(encoded) > size:  # the name of a text that is useless when cut
-        raise ValueError(f"The {whole} has {len(encoded)} bytes; at most {size} fit")
     return encoded[:size].ljust(size, b"\x00")
 
 
@@ -824,10 +822,11 @@ class WifiConfig:
 
     SIZE: ClassVar[int] = 160
 
-    @staticmethod
-    def encode_password(password: str) -> bytes:
-        """``password`` as the field of that name holds it; ``ValueError`` above 61 bytes."""
-        return _encode_c_string(password, 61, "WiFi password").rstrip(b"\x00").ljust(32, b"\x00")
+    def __post_init__(self) -> None:
+        """Refuse a name or password that does not fit: cut it is useless."""
+        for name, value, size in (("name", self.ssid, 32), ("password", self.password, 61)):
+            if any(value[size:]):
+                raise ValueError(f"The WiFi {name} has {len(value)} bytes; at most {size} fit")
 
     @staticmethod
     def encode_c_string(value: str, size: int) -> bytes:
@@ -898,8 +897,8 @@ class WifiConfig:
     ) -> WifiConfig:
         """Build a WiFi config from text; ``ValueError`` for a name above 32 bytes or a password above 61."""
         return cls(
-            ssid=_encode_c_string(ssid, 32, "WiFi name"),
-            password=cls.encode_password(password),
+            ssid=ssid.encode("utf-8").ljust(32, b"\x00"),
+            password=password.encode("utf-8").ljust(32, b"\x00"),
             encryption_type=encryption_type & 0xFF,
             server_url=cls.encode_c_string(server_url, 64),
             server_port=server_port & 0xFFFF,

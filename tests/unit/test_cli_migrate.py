@@ -20,6 +20,7 @@ from opendisplay.models.config import GlobalConfig, SecurityConfig, WifiConfig
 from opendisplay.models.config_json import config_to_json
 from opendisplay.models.profile import DeviceProfile, build_profile
 from opendisplay.panels import PanelDatabase, TargetClass
+from opendisplay.protocol.config_parser import parse_config_response
 from opendisplay.protocol.config_serializer import serialize_config
 
 DB = PanelDatabase.load()
@@ -848,6 +849,23 @@ def test_a_findmy_packet_without_room_for_the_keys_does_not_say_that_they_are_st
     assert cli_migrate.stored_secrets(_plain(findmy_config_raw=bytes([0, 0x2D]) + b"\xff" * 20)) == []
 
 
+def test_only_the_display_says_which_findmy_keys_it_has() -> None:
+    config = _secretive()
+    assert config.findmy_config_raw is not None and config.findmy_config_raw[5] == 7
+    back = parse_config_response(serialize_config(config))
+    assert back.findmy_config_raw == config.findmy_config_raw[:5] + b"\x00" + config.findmy_config_raw[6:]
+
+
+def test_one_stored_findmy_key_does_not_stand_for_the_others() -> None:
+    config = _secretive()
+    assert config.findmy_config_raw is not None
+    one = bytearray(config.findmy_config_raw)
+    one[5] = 2  # net_a_adv_key
+    there = dataclasses.replace(config, findmy_config_raw=bytes(one))
+    assert cli_migrate.missing_secrets(config, there) == ["FindMy keys"]
+    assert cli_migrate.missing_secrets(there, config) == []
+
+
 def test_another_network_does_not_count_as_the_stored_password() -> None:
     other = dataclasses.replace(_wifi(bytes(32)), ssid=b"cafe".ljust(32, b"\x00"), reserved=b"\x01" + bytes(28))
     config = _secretive()
@@ -856,6 +874,18 @@ def test_another_network_does_not_count_as_the_stored_password() -> None:
     assert cli_migrate.missing_secrets(config, dataclasses.replace(config, wifi_config=other)) == ["WiFi password"]
     # Firmware that returns the password deletes it when the config carries none.
     assert cli_migrate.missing_secrets(config, _plain(wifi_config=_wifi())) == ["WiFi password", "FindMy keys"]
+
+
+@pytest.mark.parametrize(
+    ("name", "same"), [(b"n" * 32, True), (b"n" * 31 + b"\x00", True), (b"n" * 31 + b"m", False), (bytes(32), False)]
+)
+def test_a_network_name_cut_to_31_bytes_is_the_same_network(name: bytes, same: bool) -> None:
+    config, there = (
+        _plain(wifi_config=dataclasses.replace(_wifi(bytes(32)), ssid=ssid, reserved=b"\x01" + bytes(28)))
+        for ssid in (b"n" * 32, name)
+    )
+    assert cli_migrate.missing_secrets(config, there) == ([] if same else ["WiFi password"])
+    assert cli_migrate.missing_secrets(there, config) == ([] if same else ["WiFi password"])
 
 
 async def test_offline_uses_the_bundled_drive_data() -> None:

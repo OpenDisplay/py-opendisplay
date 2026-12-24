@@ -1208,7 +1208,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
         if self._fw_version is not None:  # colour scheme 8 or 4 + HALVES, as this firmware takes it
             config = config_for_firmware(config, self._fw_version, self._ident)
-        config_data = serialize_config(checked_wifi_password(config, self._ident))
+        config_data = serialize_config(await checked_wifi_password(config, self._ident, self.read_ident))
 
         _LOGGER.info(
             "Serialized config: %d bytes (chunking %s)",
