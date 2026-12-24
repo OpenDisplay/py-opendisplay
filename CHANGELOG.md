@@ -1,5 +1,20 @@
 # Changelog
 
+## [8.16.1](https://github.com/OpenDisplay/py-opendisplay/compare/v8.16.0...v8.16.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **firmware:** check for nrf-ota before a USB install resets the display ([b14e4b9](https://github.com/OpenDisplay/py-opendisplay/commit/b14e4b9e867ad9e7e9ade6d68c21feb18814eb54))
+* photos on the 7.09" Spectra 6 have a green tint ([caf1ad5](https://github.com/OpenDisplay/py-opendisplay/commit/caf1ad52bc0cfee492f4c6697ed05d94126a2328))
+* reboot and sleep no longer hang when the display drops the link first ([9238748](https://github.com/OpenDisplay/py-opendisplay/commit/92387484bde5272c9149d7c81d19e475f7dc75a7))
+* report the press of another button that shares the byte ([ff615c0](https://github.com/OpenDisplay/py-opendisplay/commit/ff615c01354d0a8456124cf59bfc5dd33d577c72))
+* **sec2:** write the JSON key store on Windows without a directory fsync ([2ad8743](https://github.com/OpenDisplay/py-opendisplay/commit/2ad87439417ffe71397ff0918e588641c917ce9b))
+* **sec2:** write the JSON key store on Windows without a directory fsync ([e9b5081](https://github.com/OpenDisplay/py-opendisplay/commit/e9b5081692a6f5b0565a25efcc98411e09f2dc84)), refs [#348](https://github.com/OpenDisplay/py-opendisplay/issues/348)
+* **transport:** connect without WinRT's cached GATT services on Windows ([68af32e](https://github.com/OpenDisplay/py-opendisplay/commit/68af32e2a5085edf888eae20ad35a1e832745438))
+* **transport:** connect without WinRT's cached GATT services on Windows ([04234a6](https://github.com/OpenDisplay/py-opendisplay/commit/04234a61d891565d5e2c7269863da6e0fd9db841))
+* update the bundled panel drive database to release 3.4.0 ([b04806a](https://github.com/OpenDisplay/py-opendisplay/commit/b04806a4a13a2937806db04b0f683841e76fef71))
+
 ## [8.16.0](https://github.com/OpenDisplay/py-opendisplay/compare/v8.15.0...v8.16.0) (2026-12-13)
 
 
