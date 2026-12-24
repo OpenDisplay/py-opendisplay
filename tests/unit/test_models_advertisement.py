@@ -750,6 +750,32 @@ def test_button_tracker_starts_over_after_an_unconfigured_advertisement() -> Non
     assert tracker.update(_ADDRESS, after, timestamp=3.0) == []  # a first sighting again, no press reported
 
 
+@pytest.mark.parametrize(
+    ("raws", "presses"),
+    [
+        ((0x09, 0x00), []),  # id=1 up, then a start
+        ((0x0A, 0x00), []),  # id=2 up, then a start
+        ((0x09, 0x00, 0x08), [0]),  # the first press after the start
+        ((0x09, 0x00, 0x88, 0x08), [0]),
+        ((0x09, 0x00, 0x09), [1]),  # the same press as before the start
+        ((0x09, 0x08), [0]),  # the first advertisement seen after the start has the press
+        ((0x09, 0x11), [1]),
+    ],
+)
+def test_button_tracker_reports_only_the_presses_after_a_start(raws: tuple[int, ...], presses: list[int]) -> None:
+    """A display that starts or wakes advertises 0 until a button is pressed."""
+    tracker = AdvertisementTracker()
+    events = []
+    for raw in raws:
+        found = tracker.update(_ADDRESS, parse_advertisement(_v1_payload(bytes([raw]) + bytes(10))))
+        if raw == 0:
+            assert found == []  # the start itself gives no event of any kind
+        events += found
+
+    for edge in ("button_down", "button_up"):
+        assert [e.button_id for e in events if e.event_type == edge] == presses
+
+
 def test_touch_tracker_reports_nothing_when_a_touched_device_becomes_unconfigured() -> None:
     tracker = TouchTracker(instance=0, start_byte=0)
     assert tracker.update(_ADDRESS, _touching(), timestamp=1.0) == []
