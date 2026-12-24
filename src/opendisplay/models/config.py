@@ -300,10 +300,11 @@ class PowerOption:
     def deep_sleep_enabled(self) -> bool:
         """Return True if the device is configured for deep sleep.
 
-        Mirrors the firmware's own sleep-entry condition: battery power mode
-        (PowerMode.BATTERY) with a non-zero timer-wake interval.
+        Mirrors the firmware's own sleep-entry condition: battery or solar power
+        mode with a non-zero timer-wake interval. Older firmware stays awake on
+        solar power all the same.
         """
-        return self.power_mode == PowerMode.BATTERY and self.deep_sleep_time_seconds > 0
+        return self.power_mode in (PowerMode.BATTERY, PowerMode.SOLAR) and self.deep_sleep_time_seconds > 0
 
     @property
     def capacity_estimator_enum(self) -> CapacityEstimator | int:

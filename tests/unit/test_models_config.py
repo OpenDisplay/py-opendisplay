@@ -140,6 +140,14 @@ class TestPowerOptionDeepSleepEnabled:
         power = _power_option(power_mode=PowerMode.BATTERY, deep_sleep_time_seconds=0)
         assert power.deep_sleep_enabled is False
 
+    def test_enabled_when_solar_and_positive_interval(self):
+        power = _power_option(power_mode=PowerMode.SOLAR, deep_sleep_time_seconds=300)
+        assert power.deep_sleep_enabled is True
+
+    def test_disabled_when_solar_and_zero_interval(self):
+        power = _power_option(power_mode=PowerMode.SOLAR, deep_sleep_time_seconds=0)
+        assert power.deep_sleep_enabled is False
+
     def test_disabled_when_not_battery(self):
         power = _power_option(power_mode=PowerMode.USB, deep_sleep_time_seconds=300)
         assert power.deep_sleep_enabled is False
