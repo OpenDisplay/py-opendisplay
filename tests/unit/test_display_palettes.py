@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from importlib.resources import files
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from epaper_dithering import DitherMode, DitherOptions, Palette, dither_image
@@ -12,10 +14,12 @@ from opendisplay.device import prepare_image
 from opendisplay.display_palettes import (
     IDEAL_PALETTE_FILES,
     MEASURED_PALETTE_FILES,
+    MEASURED_PALETTE_FILES_SMALL,
     get_palette_for_display,
     load_palette_file,
 )
 from opendisplay.models.capabilities import DeviceCapabilities
+from opendisplay.models.config import GlobalConfig
 from opendisplay.models.enums import ColorScheme
 
 IDEAL_NAMES = {
@@ -56,6 +60,7 @@ def _stripe_indices(dithered: Image.Image, count: int) -> list[int]:
 def test_palette_files_ship_with_the_package() -> None:
     shipped = {p.name for p in files("opendisplay").joinpath("palettes").iterdir() if p.name.endswith(".json")}
     referenced = set(IDEAL_PALETTE_FILES.values()) | set(MEASURED_PALETTE_FILES.values())
+    referenced |= set(MEASURED_PALETTE_FILES_SMALL.values())
     assert referenced == shipped
     for name in referenced:
         assert len(load_palette_file(name)) >= 2
@@ -87,10 +92,44 @@ def test_measured_palettes(panel: int, scheme: ColorScheme) -> None:
     assert white == pytest.approx((100.0, 0.0, 0.0), abs=1e-6)
 
 
-def test_spectra_panels_share_v2() -> None:
-    a = get_palette_for_display(35, ColorScheme.BWGBRY).entries
-    b = get_palette_for_display(66, ColorScheme.BWGBRY).entries
-    assert [e.appearance for e in a] == [e.appearance for e in b]
+@pytest.mark.parametrize("scheme", [ColorScheme.BWGBRY, ColorScheme.BWGBRY_SPLIT])
+def test_the_7in09_and_13in3_share_an_id_but_not_their_inks(scheme: ColorScheme) -> None:
+    small = load_palette_file("spectra6_7in09.json")
+    large = load_palette_file("spectra6_13in3.json")
+    assert get_palette_for_display(66, scheme, size_mm=(108, 144)) == small
+    assert get_palette_for_display(66, scheme, size_mm=(144, 108)) == small
+    assert get_palette_for_display(66, scheme, size_mm=(203, 271)) == large
+    assert get_palette_for_display(66, scheme, size_mm=(0, 0)) == large
+    assert get_palette_for_display(66, scheme) == large
+    assert _names(small) == IDEAL_NAMES[ColorScheme.BWGBRY]
+    assert small.measured
+    assert small.entries[1].appearance == pytest.approx((100.0, 0.0, 0.0), abs=1e-6)
+
+
+def test_the_size_changes_nothing_for_the_other_panels() -> None:
+    assert get_palette_for_display(35, ColorScheme.BWGBRY, size_mm=(160, 96)) == load_palette_file(
+        "spectra6_7in3_v2.json"
+    )
+
+
+@pytest.mark.parametrize("name", ["spectra6_7in09.json", "spectra6_13in3.json"])
+def test_pure_inks_stay_solid_on_measured_spectra(name: str) -> None:
+    colors = [(0, 0, 0), (255, 255, 255), (255, 255, 0), (255, 0, 0), (0, 0, 255), (0, 255, 0)]
+    dithered = dither_image(_stripes(colors), load_palette_file(name), DitherOptions(mode=DitherMode.BURKES))
+    for row in _indices(dithered):
+        assert row == [i for i in range(len(colors)) for _ in range(4)]
+
+
+@pytest.mark.parametrize(
+    ("size_mm", "name"), [((108, 144), "spectra6_7in09.json"), ((203, 271), "spectra6_13in3.json")]
+)
+def test_prepare_image_takes_the_size_from_the_config(size_mm: tuple[int, int], name: str) -> None:
+    display = SimpleNamespace(panel_ic_type=66, color_scheme=4, active_width_mm=size_mm[0], active_height_mm=size_mm[1])
+    config = cast(GlobalConfig, SimpleNamespace(displays=[display]))
+    photo = Image.new("RGB", (32, 32), (70, 90, 130))
+    caps = DeviceCapabilities(width=32, height=32, color_scheme=ColorScheme.BWGBRY)
+    data, _, _ = prepare_image(photo, config, caps, compress=False)
+    assert data == prepare_image(photo, None, caps, compress=False, palette=load_palette_file(name))[0]
 
 
 @pytest.mark.parametrize(("panel", "scheme"), [(39, ColorScheme.MONO), (33, ColorScheme.BWR)])

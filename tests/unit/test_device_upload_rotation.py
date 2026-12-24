@@ -89,7 +89,7 @@ def _config(
 def _stub_prepare_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "opendisplay.device.imaging.get_palette_for_display",
-        lambda panel_ic_type, color_scheme, use_measured_palettes: None,
+        lambda panel_ic_type, color_scheme, use_measured_palettes, size_mm: None,
     )
     monkeypatch.setattr(
         "opendisplay.device.imaging.dither_image",

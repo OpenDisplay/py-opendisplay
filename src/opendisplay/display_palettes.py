@@ -76,11 +76,18 @@ IDEAL_PALETTE_FILES: dict[ColorScheme, str] = {
 MEASURED_PALETTE_FILES: dict[tuple[int, ColorScheme], str] = {
     # Spectra 6 7.3" (ep73_spectra_800x480).
     (35, ColorScheme.BWGBRY): "spectra6_7in3_v2.json",
-    # Spectra 6 13.3" dual-controller (T133A01, Seeed reTerminal E1004): same inks as the
-    # 7.3", so it borrows that measurement until the T133A01 is measured.
-    (66, ColorScheme.BWGBRY): "spectra6_7in3_v2.json",
+    # Spectra 6 13.3" dual-controller (T133A01, Seeed reTerminal E1004).
+    (66, ColorScheme.BWGBRY): "spectra6_13in3.json",
     # 3.97" BWRY (ep397yr_800x480).
     (55, ColorScheme.BWRY): "ep397yr_bwry.json",
+}
+
+# The same for a smaller panel that shares its panel_ic_type with one above but has other inks. It
+# is known by the longer side of its active area.
+SMALL_PANEL_MAX_MM = 200
+MEASURED_PALETTE_FILES_SMALL: dict[tuple[int, ColorScheme], str] = {
+    # Spectra 6 7.09" (GDEB0709E01), 108 x 144 mm; the 13.3" is 203 x 271 mm.
+    (66, ColorScheme.BWGBRY): "spectra6_7in09.json",
 }
 
 
@@ -94,12 +101,17 @@ def get_palette_for_display(
     panel_ic_type: int | None,
     color_scheme: ColorScheme | int,
     use_measured: bool = True,
+    *,
+    size_mm: tuple[int, int] | None = None,
 ) -> Palette:
     """Return the palette to dither to for a display.
 
     A measured palette for the panel and scheme when one exists (and ``use_measured``),
     otherwise the scheme's idealised palette. Either way, the scheme's pure inks are named,
     so colours that request them come out solid.
+
+    ``size_mm`` is the panel's active width and height from its config. It tells apart panels
+    that share a panel ID; without it (or with zeros) the larger one is assumed.
 
     Raises:
         ValueError: ``color_scheme`` is not a known wire value.
@@ -108,7 +120,10 @@ def get_palette_for_display(
     if scheme == ColorScheme.BWGBRY_SPLIT:  # BWGBRY in two halves: the same inks and measurements
         scheme = ColorScheme.BWGBRY
     if use_measured and panel_ic_type is not None:
-        measured = MEASURED_PALETTE_FILES.get((panel_ic_type, scheme))
+        key = (panel_ic_type, scheme)
+        measured = MEASURED_PALETTE_FILES.get(key)
+        if size_mm is not None and 0 < max(size_mm) < SMALL_PANEL_MAX_MM:
+            measured = MEASURED_PALETTE_FILES_SMALL.get(key, measured)
         if measured is not None:
             return load_palette_file(measured)
     return load_palette_file(IDEAL_PALETTE_FILES[scheme])

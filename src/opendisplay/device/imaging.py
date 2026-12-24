@@ -299,9 +299,14 @@ def prepare_image(
             panel_ic_type,
         )
 
-    if palette is None:
-        palette = get_palette_for_display(panel_ic_type, color_scheme, use_measured_palettes)
     display_cfg = config.displays[0] if config is not None and config.displays else None
+    if palette is None:
+        palette = get_palette_for_display(
+            panel_ic_type,
+            color_scheme,
+            use_measured_palettes,
+            size_mm=(display_cfg.active_width_mm, display_cfg.active_height_mm) if display_cfg is not None else None,
+        )
     dithered = dither_image(
         image,
         palette,

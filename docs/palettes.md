@@ -81,6 +81,10 @@ If you have absolute CIELAB (D65/2°) instead of sRGB, use
    (33, ColorScheme.BWR): "solum_2in6_bwr.json",
    ```
 
+   If a larger panel with other inks already has that ID, add yours to
+   `MEASURED_PALETTE_FILES_SMALL` instead. It is used when the longer side in the config is below
+   200 mm.
+
 2. Add the panel to `MEASURED` in `tests/unit/test_display_palettes.py`. That checks the file is
    marked measured, has the scheme's ink names in order, and that white is normalised.
 
