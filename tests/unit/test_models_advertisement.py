@@ -264,6 +264,21 @@ class TestParseAdvertisement:
         assert events[1].pressed is True
         assert events[2].pressed is False
 
+    def test_advertisement_tracker_reports_a_held_press_of_another_button(self):
+        """The first advert after a slot change may show the other button still held."""
+        tracker = AdvertisementTracker()
+        address = "AA:BB:CC:DD:EE:FF"
+        events = []
+        for loop, raw in enumerate((0x0A, 0x89, 0x09)):  # id=2 up; id=1 down; id=1 up
+            advertisement = parse_advertisement(_v1_payload(bytes([raw]) + bytes(10), loop_counter=loop))
+            events += tracker.update(address, advertisement, timestamp=float(loop))
+
+        assert [(e.event_type, e.button_id) for e in events] == [
+            ("button_slot_changed", 1),
+            ("button_down", 1),
+            ("button_up", 1),
+        ]
+
 
 class TestTouchEventData:
     """Test TouchEventData parsing from dynamic data bytes."""

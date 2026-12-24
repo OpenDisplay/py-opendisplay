@@ -400,7 +400,7 @@ class AdvertisementTracker:
                         timestamp=now,
                     )
                 )
-                if not prev.pressed and not curr.pressed:
+                if curr.pressed or not prev.pressed:
                     events.append(
                         ButtonChangeEvent(
                             address=address,
@@ -415,6 +415,7 @@ class AdvertisementTracker:
                             timestamp=now,
                         )
                     )
+                if not prev.pressed and not curr.pressed:
                     events.append(
                         ButtonChangeEvent(
                             address=address,
