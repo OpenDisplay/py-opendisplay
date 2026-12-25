@@ -27,7 +27,6 @@ from .cli_common import (
     _error,
     _handle_ble_error,
     _open_device,
-    _parse_hex_key,
     _run,
     _spinner,
     _stdout,
@@ -38,6 +37,7 @@ from .cli_migrate import add_backup_config_parser, add_migrate_parser
 from .cli_raw import add_raw_parser
 from .cli_sec2 import add_sec2_parsers
 from .cli_setup import add_setup_parsers
+from .cli_slideshow import add_slideshow_parser
 from .device import OpenDisplayDevice
 from .device.api import ONLY_WIRED_RECOVERY_WARNING
 from .discovery import discover_devices_with_adv
@@ -244,13 +244,7 @@ def _add_info_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
 
 
 def _cmd_info(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
-    _run(
-        _info(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
-            args.output_json,
-        )
-    )
+    _run(_info(_device_kwargs(args), args.output_json))
 
 
 async def _read_sensors(device: OpenDisplayDevice, progress: Progress, task: TaskID) -> dict[int, SensorReading]:
@@ -395,6 +389,17 @@ def _save_partial_state(path: str, state: PartialState) -> None:
     os.replace(tmp, p)
 
 
+def _save_partial_state_after(failure: BaseException, path: str, state: PartialState) -> None:
+    """Save the state after a failed upload; a failed save becomes a note on ``failure``."""
+    try:
+        _save_partial_state(path, state)
+    except OSError as err:
+        failure.add_note(
+            f"The state file {path} could not be saved ({err}) and may be out of date. "
+            "Delete it before the next upload."
+        )
+
+
 def _add_upload_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = subparsers.add_parser("upload", help="Upload an image to the device")
     _add_device_options(p)
@@ -472,12 +477,11 @@ def _cmd_upload(args: argparse.Namespace) -> None:
             _ROTATE_CHOICES[args.rotate],
         )
         return
-    key = _parse_hex_key(args.key)
     tone = _parse_compression_value("--tone", args.tone)
     gamut = _parse_compression_value("--gamut", args.gamut)
     _run(
         _upload(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
+            _device_kwargs(args),
             args.image,
             _REFRESH_CHOICES[args.refresh_mode],
             _DITHER_CHOICES[args.dither_mode],
@@ -562,24 +566,30 @@ async def _upload(
 
                 state = _load_partial_state(state_file) if state_file else None
 
-                await device.upload_image(
-                    image,
-                    refresh_mode=refresh_mode,
-                    dither_mode=dither_mode,
-                    compress=compress,
-                    serpentine=serpentine,
-                    exposure=exposure,
-                    saturation=saturation,
-                    shadows=shadows,
-                    highlights=highlights,
-                    tone=tone,
-                    gamut=gamut,
-                    fit=fit,
-                    rotate=rotate,
-                    progress_callback=on_progress,
-                    state=state,
-                )
-
+                try:
+                    await device.upload_image(
+                        image,
+                        refresh_mode=refresh_mode,
+                        dither_mode=dither_mode,
+                        compress=compress,
+                        serpentine=serpentine,
+                        exposure=exposure,
+                        saturation=saturation,
+                        shadows=shadows,
+                        highlights=highlights,
+                        tone=tone,
+                        gamut=gamut,
+                        fit=fit,
+                        rotate=rotate,
+                        progress_callback=on_progress,
+                        state=state,
+                    )
+                except BaseException as exc:
+                    # The upload may have cleared the state, and the file must not keep claiming the old
+                    # frame. A failed save must not hide why the upload failed.
+                    if state_file and state is not None:
+                        _save_partial_state_after(exc, state_file, state)
+                    raise
                 if state_file and state is not None:
                     _save_partial_state(state_file, state)
 
@@ -599,8 +609,7 @@ def _add_reboot_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _cmd_reboot(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
-    _run(_reboot(_device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store)))
+    _run(_reboot(_device_kwargs(args)))
 
 
 async def _reboot(device_kwargs: dict[str, Any]) -> None:
@@ -672,10 +681,9 @@ def _cmd_sleep(args: argparse.Namespace) -> None:
         first = _parse_first_sleep(args.first) if args.first is not None else None
     except ValueError as exc:
         _error(str(exc))
-    key = _parse_hex_key(args.key)
     _run(
         _sleep(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store),
+            _device_kwargs(args),
             first=first,
             every=args.every,
             save=args.save,
@@ -733,13 +741,8 @@ def _add_export_config_parser(subparsers: argparse._SubParsersAction[argparse.Ar
 
 
 def _cmd_export_config(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
     output = args.output or _default_export_path(args.device)
-    _run(
-        _export_config(
-            _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store), output
-        )
-    )
+    _run(_export_config(_device_kwargs(args), output))
 
 
 async def _export_config(device_kwargs: dict[str, Any], output_path: str) -> None:
@@ -782,8 +785,7 @@ def _add_write_config_parser(subparsers: argparse._SubParsersAction[argparse.Arg
 
 
 def _cmd_write_config(args: argparse.Namespace) -> None:
-    key = _parse_hex_key(args.key)
-    device_kwargs = _device_kwargs(args.device, key, args.timeout, args.host, args.port, args.tls, args.key_store)
+    device_kwargs = _device_kwargs(args)
     _run(_write_config(device_kwargs, args.input, args.unknown_packets))
 
 
@@ -902,6 +904,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_migrate_parser(subparsers)
     add_sec2_parsers(subparsers)
     add_setup_parsers(subparsers)
+    add_slideshow_parser(subparsers)
     add_raw_parser(subparsers)
     return parser
 

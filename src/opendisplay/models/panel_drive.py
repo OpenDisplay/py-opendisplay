@@ -21,14 +21,15 @@ These are read-only views. The bytes that are written back to a device are the
 packets themselves (``GlobalConfig.length_prefixed_packets``), untouched.
 
 Layout source: ``shared/protocol/opendisplay_structs.h`` in OpenDisplay/Firmware_Unified.
-The same range also carries ``0xB2`` action_table and ``0xB3`` display_controller, which this
-library keeps raw (see ``GlobalConfig.action_table`` and ``GlobalConfig.display_controllers``).
+The same range also carries ``0xB2`` action_table and ``0xB3`` display_controller. See
+``GlobalConfig.action_table``, ``GlobalConfig.display_controllers`` and ``protocol.actions``.
 """
 
 from __future__ import annotations
 
 import struct
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntFlag
 from typing import ClassVar, Final, Self
@@ -41,6 +42,9 @@ PACKET_TYPE_DISPLAY_CALIBRATION = 0xB0
 PACKET_TYPE_DISPLAY_PANEL = 0xB1
 PACKET_TYPE_ACTION_TABLE = 0xB2
 PACKET_TYPE_DISPLAY_CONTROLLER = 0xB3
+PACKET_TYPE_DISPLAY_CANDIDATE = 0xB4
+PACKET_TYPE_DISPLAY_ALT = 0xB5
+PANEL_CANDIDATE_TYPES = frozenset({PACKET_TYPE_DISPLAY_CANDIDATE, PACKET_TYPE_DISPLAY_ALT})
 
 #: First packet type of the length-prefixed range.
 LENGTH_PREFIXED_MIN_TYPE = 0x80
@@ -94,6 +98,24 @@ class LengthPrefixedPacket:
     def to_bytes(self) -> bytes:
         """Serialize the packet, header included."""
         return bytes([self.number, self.packet_type]) + len(self.body).to_bytes(2, "little") + self.body
+
+
+def _order_panel_candidates(packets: Sequence[LengthPrefixedPacket]) -> list[LengthPrefixedPacket]:
+    """Move candidates past the last 0xAE–0xB3, preserving order within both groups."""
+    boundary = next(
+        (
+            i + 1
+            for i in reversed(range(len(packets)))
+            if PACKET_TYPE_DISPLAY_MODE <= packets[i].packet_type <= PACKET_TYPE_DISPLAY_CONTROLLER
+        ),
+        0,
+    )
+    prefix = packets[:boundary]
+    return (
+        [p for p in prefix if p.packet_type not in PANEL_CANDIDATE_TYPES]
+        + [p for p in prefix if p.packet_type in PANEL_CANDIDATE_TYPES]
+        + list(packets[boundary:])
+    )
 
 
 def _crc16_ccitt_false(data: bytes) -> int:

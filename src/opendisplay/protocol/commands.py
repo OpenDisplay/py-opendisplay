@@ -24,6 +24,13 @@ class CommandCode(IntEnum):
     READ_MSD = 0x0044  # Read the 16-byte manufacturer-specific data record
     CONFIG_CLEAR = 0x0045  # Erase the stored config (claimed: keeps the 0x27 reset-pin fields)
     READ_IDENT = 0x0046  # Read device identity (plaintext; 3.0 adds a tail)
+    FLASH_INFO = 0x0047
+    FLASH_LIST = 0x0048
+    FLASH_ERASE = 0x0049
+    FLASH_PRELOAD = 0x004A
+    FLASH_DISPLAY = 0x004B
+    ACTION_INFO = 0x004C
+    ACTION_FIRE = 0x004D
     REBOOT = 0x000F  # Reboot device
 
     # Authentication command (firmware with encryption support)
@@ -47,6 +54,7 @@ class CommandCode(IntEnum):
     # still on 0x0052 for timer-wake sleep will now hit POWER_OFF instead.
     POWER_OFF = 0x0052  # Hard rail-cut via D-FF power latch; NACKs on latch-less boards
     DEEP_SLEEP = 0x0053  # Enter deep sleep now, optional [seconds:2 BE] one-shot wake timer
+    STORE = 0x0058  # Qualified image stores (protocol 2.10)
 
     # Sliding-window image transfer (PIPE_WRITE, firmware 2.x+)
     PIPE_WRITE_START = 0x0080  # Start + negotiate a sliding-window transfer
@@ -83,6 +91,7 @@ CHUNK_SIZE = 230  # Maximum data bytes per chunk (unencrypted)
 ENCRYPTED_CHUNK_SIZE = 154  # Maximum data bytes per chunk when session is active
 # Encrypted packet: cmd(2)+nonce(16)+len(1)+data(154)+tag(12) = 185 bytes
 CONFIG_CHUNK_SIZE = 200  # Maximum config chunk size (verified from firmware)
+MAX_CONFIG_CHUNKS = 20
 
 # Upload protocol constants
 MAX_COMPRESSED_SIZE = 50 * 1024  # Standard firmware buffer (nRF, ~50KB)
@@ -315,6 +324,7 @@ def build_direct_write_start_compressed(
 DRIVE_WRITE_FLAG_COMPRESSED = 0x01  # payload carries uncompressed_size + zlib stream
 DRIVE_WRITE_FLAG_ETAG = 0x08  # [old_etag:4 BE] follows the header (protocol 2.5)
 DRIVE_WRITE_FLAG_RECT = 0x10  # [x,y,w,h:2 LE] follows old_etag: the mode drawn on a rectangle
+DRIVE_WRITE_FLAG_STORE_ONLY = 0x20  # only inside STORE WRITE_START
 # DRIVE_WRITE_FLAG_PIPELINED (0x02) is never set: Firmware target only, and data goes over 0x71.
 
 

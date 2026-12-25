@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Final
 from ..exceptions import InvalidResponseError
 from . import kdf, wire
 from .errors import Sec2DeviceError, Sec2Error, typed_device_error
-from .keystore import KeyStore
+from .keystore import KeyStore, prepare_owner_update
 from .session import Sec2Session
 
 if TYPE_CHECKING:
@@ -70,11 +70,12 @@ async def rotate_key(
     if len(new_key) != _KEY_LEN:
         raise InvalidResponseError("ROTATE answered without a 16-byte key")
     store.stage(name, new_key, "rotation")
+    update = prepare_owner_update(store, name, uid)
     k_conf_new = kdf.key_hierarchy(new_key, uid).k_conf
     await _command(channel, wire.KeySub.ROTATE_CONFIRM, kdf.kdf(k_conf_new, "OD2/rotate-c", uid + sid))
     channel.reset()  # the device tears the session down after ROTATE_CONFIRM (§ 9.6)
     channel.session = await reauthenticate(new_key)
-    store.promote(name, new_key, uid=uid)
+    update(name, new_key)
     _LOGGER.info("Rotated the device key of %s", name)
     return new_key
 
@@ -89,7 +90,8 @@ async def unclaim(channel: SecureChannel, store: KeyStore, name: str) -> None:
         Sec2DeviceError: The device refused (for example STORAGE_ERROR); it is still claimed.
     """
     _sec2_session(channel)
+    update = prepare_owner_update(store, name, store.uid(name))
     await _command(channel, wire.KeySub.UNCLAIM, wire.UNCLAIM_GUARD)
     channel.reset()
-    store.forget(name)
+    update(name, None)
     _LOGGER.info("Unclaimed %s", name)

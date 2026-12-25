@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import struct
+from collections.abc import Iterator
 
 from ..exceptions import ConfigParseError
 from ..models.config import (
@@ -96,30 +97,14 @@ def parse_config_response(raw_data: bytes, *, require_display: bool = True) -> G
     return parse_tlv_config(packet_data, version=config_version, require_display=require_display)
 
 
-def _walk_packets(data: bytes) -> tuple[dict[tuple[int, int], bytes], bytes, list[LengthPrefixedPacket], bytes]:
-    """Split raw config data into its packets.
+def iter_config_packets(data: bytes) -> Iterator[tuple[int | None, bytes]]:
+    """Walk the unwrapped config, yielding packet type and original bytes.
 
-    Returns:
-        Legacy packets by (type, number), every FindMy packet (0x2D) verbatim and
-        in order with its header, the length-prefixed packets in order,
-        and the unparsed tail: everything from the first packet that could not
-        be read to the end of the data.
-
-    Raises:
-        ConfigParseError: If a known legacy packet is truncated
+    An unknown fixed-size packet or truncated extended packet yields an opaque
+    tail with no type. A single trailing byte is too short for a header.
     """
-    # Parse TLV packets (OEPL format: [packet_number:1][packet_id:1][fixed_data])
     offset = 0
-    packets: dict[tuple[int, int], bytes] = {}
-    length_prefixed_packets: list[LengthPrefixedPacket] = []
-    findmy_raw = b""
-    unparsed_tail = b""
-
     while offset < len(data) - 1:
-        if offset + 2 > len(data):
-            break  # Not enough data for packet header
-
-        packet_number = data[offset]
         packet_type = data[offset + 1]
 
         # Types 0x80+ carry their body length, so they are kept whole whether or
@@ -128,15 +113,15 @@ def _walk_packets(data: bytes) -> tuple[dict[tuple[int, int], bytes], bytes, lis
             body_start = offset + LengthPrefixedPacket.HEADER_SIZE
             body_end = body_start + int.from_bytes(data[offset + 2 : body_start], "little")
             if body_start > len(data) or body_end > len(data):
-                unparsed_tail = data[offset:]
                 _LOGGER.warning(
                     "Truncated length-prefixed packet 0x%02x at offset %d; keeping the remaining %d bytes unparsed",
                     packet_type,
                     offset,
-                    len(unparsed_tail),
+                    len(data) - offset,
                 )
+                yield None, data[offset:]
                 break
-            length_prefixed_packets.append(LengthPrefixedPacket(packet_number, packet_type, data[body_start:body_end]))
+            yield packet_type, data[offset:body_end]
             offset = body_end
             continue
 
@@ -145,13 +130,13 @@ def _walk_packets(data: bytes) -> tuple[dict[tuple[int, int], bytes], bytes, lis
         # Determine packet size based on type
         packet_size = _get_packet_size(packet_type)
         if packet_size is None:
-            unparsed_tail = data[offset - 2 :]
             _LOGGER.warning(
                 "Unknown packet type 0x%02x at offset %d; keeping the remaining %d bytes unparsed",
                 packet_type,
                 offset - 2,
-                len(unparsed_tail),
+                len(data) - offset + 2,
             )
+            yield None, data[offset - 2 :]
             break
 
         # Extract packet data
@@ -170,20 +155,28 @@ def _walk_packets(data: bytes) -> tuple[dict[tuple[int, int], bytes], bytes, lis
                     f"Packet type 0x{packet_type:02x} truncated: need {packet_size} bytes, have {remaining}"
                 )
 
-        packet_data = data[offset : offset + packet_size]
-        offset += packet_size
+        end = offset + packet_size
+        yield packet_type, data[offset - 2 : end]
+        offset = end
 
-        if packet_type == PACKET_TYPE_FINDMY:
-            # Not modelled and kept whole. Collected here, not in the dict, so that a config
-            # with more than one (a singleton violation) still loses none of them.
-            findmy_raw += bytes([packet_number, packet_type]) + packet_data
-            continue
 
-        # Store packet
-        key = (packet_type, packet_number)
-        packets[key] = packet_data
+def _walk_packets(data: bytes) -> tuple[dict[tuple[int, int], bytes], bytes, list[LengthPrefixedPacket], bytes]:
+    """Collect packets for the typed config parser, keeping opaque data verbatim."""
+    packets: dict[tuple[int, int], bytes] = {}
+    length_prefixed_packets: list[LengthPrefixedPacket] = []
+    findmy_raw = b""
+    unparsed_tail = b""
 
-        _LOGGER.debug("Parsed packet: type=0x%02x, num=%d, size=%d", packet_type, packet_number, packet_size)
+    for packet_type, packet in iter_config_packets(data):
+        if packet_type is None:
+            unparsed_tail = packet
+        elif packet_type >= LENGTH_PREFIXED_MIN_TYPE:
+            length_prefixed_packets.append(LengthPrefixedPacket(packet[0], packet_type, packet[4:]))
+        elif packet_type == PACKET_TYPE_FINDMY:
+            findmy_raw += packet
+        else:
+            packets[packet_type, packet[0]] = packet[2:]
+            _LOGGER.debug("Parsed packet: type=0x%02x, num=%d, size=%d", packet_type, packet[0], len(packet) - 2)
 
     return packets, findmy_raw, length_prefixed_packets, unparsed_tail
 
@@ -337,23 +330,10 @@ def _get_packet_size(packet_type: int) -> int | None:
 
 def _parse_system_config(data: bytes) -> SystemConfig:
     """Parse SystemConfig packet (0x01, 22 bytes)."""
-    if len(data) < 22:
+    if len(data) < SystemConfig.SIZE:
         raise ConfigParseError(f"SystemConfig too short: {len(data)} bytes (need 22)")
 
-    ic_type, comm_modes, dev_flags, pwr_pin = struct.unpack_from("<HBBB", data, 0)
-    reserved = data[5:20]
-    pwr_pin_2 = data[20]
-    pwr_pin_3 = data[21]
-
-    return SystemConfig(
-        ic_type=ic_type,
-        communication_modes=comm_modes,
-        device_flags=dev_flags,
-        pwr_pin=pwr_pin,
-        reserved=reserved,
-        pwr_pin_2=pwr_pin_2,
-        pwr_pin_3=pwr_pin_3,
-    )
+    return SystemConfig.from_bytes(data)
 
 
 def _parse_manufacturer_data(data: bytes) -> ManufacturerData:

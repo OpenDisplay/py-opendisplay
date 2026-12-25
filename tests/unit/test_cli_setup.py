@@ -48,6 +48,16 @@ def _answers(monkeypatch: pytest.MonkeyPatch, *typed: str) -> list[str]:
     return prompts
 
 
+def test_claim_code_cannot_use_the_generic_prompt(monkeypatch) -> None:
+    from opendisplay.setup import requests as rq
+
+    args = _args(["setup", "--device", "OD1", "--claim"])
+    monkeypatch.setattr(cli_setup, "_input", lambda _: "yes")
+    assert cli_setup._answer(rq.NeedClaimSelection("OD1"), args)
+    with pytest.raises(cli_setup.SetupError, match="live terminal session"):
+        cli_setup._answer(rq.NeedClaimCode(), args)
+
+
 def test_the_key_choice_options() -> None:
     assert _args(["setup", "--device", "OD1"]).want_key is None
     assert _args(["setup", "--device", "OD1", "--claim"]).want_key is True
@@ -131,15 +141,24 @@ async def test_a_config_file_answers_the_config_request(tmp_path: Path) -> None:
     assert config.displays[0].panel_ic_type == 0x0037
 
 
-async def test_a_claim_reads_the_code_from_the_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    world = _World(claim_mode=True, config=_keyed())
-    _answers(monkeypatch, "123 456")
+async def test_a_config_file_with_a_malformed_key_is_a_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exported = config_to_json(_keyed())
+    next(p for p in exported["packets"] if p["id"] == "39")["fields"]["encryption_key"] = "c0ffee"
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(exported))
+    world = _World(claim_mode=True, fresh=True, config=None)
 
-    await cli_setup._setup(
-        _args(["setup", "--device", "OD1", "--claim"]), open_device=_factory(world), releases=_Releases()
-    )
+    args = _args(["setup", "--device", "OD1", "--no-key", "--config", str(path)])
+    args.backup = str(tmp_path / "backup.json")
+    with pytest.raises(SystemExit) as exc:
+        await cli_setup._setup(args, open_device=_factory(world), releases=_Releases())
 
-    assert "claim_confirm" in world.calls
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Cannot read config file" in err and "encryption_key" in err and "c0ffee" not in err
+    assert "config_write" not in world.calls
 
 
 async def test_update_says_whether_the_device_can_roll_back_and_asks_on_a_bg22(
@@ -324,18 +343,3 @@ async def test_an_upgrade_with_a_usb_port_installs_without_pausing(
     assert "run the same command again" not in out
     assert "10%" in out and "50%" in out and "100%" in out  # in 10% steps: 55 shows as 50
     assert "set up" in out.lower()
-
-
-def test_a_button_claim_asks_for_both_holds(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from opendisplay.setup import requests as rq  # pylint: disable=import-outside-toplevel
-
-    prompts = _answers(monkeypatch, "", "123456")
-    args = _args(["setup", "--device", "OD1"])
-
-    assert cli_setup._answer(rq.NeedGesture("button_hold"), args) is None
-    assert cli_setup._answer(rq.NeedClaimCode(accept_hold=True), args) == "123456"
-
-    assert "hold its button" in prompts[0]
-    assert "hold the button again" in " ".join(capsys.readouterr().err.split())

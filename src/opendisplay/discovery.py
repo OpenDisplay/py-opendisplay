@@ -6,7 +6,7 @@ import logging
 
 from bleak import BleakScanner
 
-from .exceptions import BLETimeoutError
+from .exceptions import BLEConnectionError, BLETimeoutError
 from .models.advertisement import AdvertisementData, parse_advertisement
 from .protocol import MANUFACTURER_ID
 
@@ -45,7 +45,6 @@ async def discover_devices_with_adv(
         raise BLETimeoutError(f"BLE scan failed: {e}") from e
 
     result: dict[str, tuple[str, AdvertisementData | None]] = {}
-    name_counts: dict[str, int] = {}
 
     for device, adv_data in devices.values():
         if manufacturer_id not in adv_data.manufacturer_data:
@@ -58,10 +57,9 @@ async def discover_devices_with_adv(
             name = f"Unknown_{mac_suffix}"
 
         if name in result:
-            count = name_counts.get(name, 1) + 1
-            name_counts[name] = count
-            mac_suffix = device.address.replace(":", "")[-4:]
-            name = f"{name}_{mac_suffix}"
+            suffix = device.address.replace(":", "")
+            label = f"{name}_{suffix[-4:]}"
+            name = label if label not in result else f"{name}_{suffix}"
 
         raw = adv_data.manufacturer_data[manufacturer_id]
         try:
@@ -102,3 +100,15 @@ async def discover_devices(
         # Returns: {"OpenDisplay-A123": "AA:BB:CC:DD:EE:FF", ...}
     """
     return {name: mac for name, (mac, _) in (await discover_devices_with_adv(timeout, manufacturer_id)).items()}
+
+
+def unique_address(devices: dict[str, str], name: str) -> str:
+    """Require an address when multiple displays advertise the same name."""
+    matches = []
+    for label, addr in devices.items():
+        suffix = addr.replace(":", "")
+        if label in (name, f"{name}_{suffix[-4:]}", f"{name}_{suffix}"):
+            matches.append(addr)
+    if len(matches) > 1:
+        raise BLEConnectionError(f"Multiple displays named {name}. Select an address from {matches}")
+    return devices[name]

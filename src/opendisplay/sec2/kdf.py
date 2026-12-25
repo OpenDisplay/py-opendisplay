@@ -9,9 +9,14 @@ by a cryptographer, and it must not be "improved" here.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
 from dataclasses import dataclass, field
 from typing import Final
+
+from Crypto.Hash import SHA256
+from Crypto.Protocol.KDF import HKDF
 
 from .primitives import cmac
 
@@ -166,3 +171,85 @@ def session_keys(prk: bytes, transcript: bytes) -> SessionKeys:
         k_d2h=kdf(prk, "OD2/d2h", transcript),
         sid=kdf(prk, "OD2/sid", transcript),
     )
+
+
+def fields(*values: bytes) -> bytes:
+    """RFC 9382 length-prefixed transcript fields."""
+    return b"".join(len(value).to_bytes(8, "little") + value for value in values)
+
+
+def hkdf(data: bytes, info: bytes, size: int = 32) -> bytes:
+    """HKDF-SHA256 with absent salt."""
+    derived = HKDF(data, size, b"", SHA256, context=info)
+    if not isinstance(derived, bytes):
+        raise TypeError("Expected a single HKDF output")
+    return derived
+
+
+@dataclass(frozen=True, repr=False)
+class Proof:
+    """SPAKE2 proofs and the shared secret required after mutual confirmation."""
+
+    host: bytes
+    display: bytes
+    ke: bytes
+    aad: bytes
+
+    def verify(self, display: bytes) -> bytes:
+        """Derive the owner only after authenticating the display."""
+        from .errors import Sec2MutualAuthError
+
+        if not hmac.compare_digest(self.display, display):
+            raise Sec2MutualAuthError()
+        binding = hashlib.sha256(fields(self.aad, self.host, display)).digest()
+        return hkdf(self.ke, b"OD/claim/2/owner" + binding, 16)
+
+
+def confirmations(transcript: bytes, aad: bytes) -> Proof:
+    """RFC 9382 SHA-256/HKDF/HMAC profile."""
+    digest = hashlib.sha256(transcript).digest()
+    keys = hkdf(digest[16:], b"OD/claim/2/ConfirmationKeys" + aad)
+    return Proof(
+        hmac.digest(keys[:16], transcript, "sha256"), hmac.digest(keys[16:], transcript, "sha256"), digest[:16], aad
+    )
+
+
+@dataclass(frozen=True)
+class Challenge:
+    """Exact wire bytes, including the display's original timing values."""
+
+    uid: bytes
+    host_nonce: bytes
+    display_nonce: bytes
+    remaining: bytes
+
+    @property
+    def transaction(self) -> bytes:
+        """Persistent identity within one full UID."""
+        return self.host_nonce + self.display_nonce
+
+    def password(self, digits: bytes) -> bytes:
+        """C1 password mapping for this challenge."""
+        from .primitives import claim_password
+
+        return claim_password(hkdf(digits, b"OD/claim/2/password" + self.uid + self.display_nonce, 40))
+
+    def proof(self, attempt: bytes, host: bytes, display: bytes, joint: bytes, password: bytes) -> Proof:
+        """Bind RFC 9382 confirmations to all of OpenDisplay's transaction context."""
+        identities = (b"OD/claim/2/host", b"OD/claim/2/display" + self.uid)
+        transcript = fields(*identities, host, display, joint, password)
+        context = fields(
+            b"OD/claim/2/create-owner",
+            *identities,
+            b"\x02",
+            b"\x02",
+            b"\x01",
+            self.uid,
+            self.host_nonce,
+            self.display_nonce,
+            self.remaining,
+            attempt,
+            host,
+            display,
+        )
+        return confirmations(transcript, hashlib.sha256(context).digest())

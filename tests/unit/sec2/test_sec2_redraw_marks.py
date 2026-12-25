@@ -6,13 +6,12 @@ import secrets
 import types
 
 import pytest
-from refdevice import RefDevice
+from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
 from opendisplay import redraw
-from opendisplay.sec2 import wire
-from opendisplay.sec2.errors import ClaimAttemptsExhaustedError
-from opendisplay.sec2.keystore import MemoryKeyStore
+from opendisplay.sec2.claim import claim_time
+from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore
 
 NAME = "OD4064C9"
 ADDRESS = "AA:BB:CC:DD:EE:FF"
@@ -24,51 +23,21 @@ def _device(**kwargs: object) -> RefDevice:
     return device
 
 
-async def test_a_confirmed_claim_notes_the_reboot_into_normal_mode() -> None:
-    device = _device(claim_mode=True)
-
-    async with opendisplay.connect(transport=device, key_store=MemoryKeyStore()) as dev:
-        flow = await dev.security.claim()
-        await flow.begin()
-        code = await flow.exchange_nonces()
-        assert redraw.remaining(ADDRESS) == 0  # nothing ends claim mode before CONFIRM
-        await flow.confirm(code.display)
-
-    assert redraw.remaining(ADDRESS) > 0
-
-
-async def test_a_wrong_code_notes_nothing() -> None:
-    device = _device(claim_mode=True)
-
-    async with opendisplay.connect(transport=device, key_store=MemoryKeyStore()) as dev:
-        flow = await dev.security.claim()
-        await flow.begin()
-        code = await flow.exchange_nonces()
-        with pytest.raises(Exception, match="does not match"):
-            await flow.confirm(f"{(int(code.code) + 1) % 1_000_000:06d}")
-
-    assert redraw.remaining(ADDRESS) == 0  # ABORT keeps claim mode: no reboot
+async def test_claim_keeps_verified_link_without_reboot_or_delayed_retry(tmp_path) -> None:
+    device = ClaimPeer()
+    device.mac_address = ADDRESS
+    async with opendisplay.connect(transport=device, key_store=JsonFileKeyStore(tmp_path / "keys.json")) as dev:
+        flow = await dev.security.claim(selected_at=claim_time())
+        await flow.start()
+        assert not await flow.submit("000000")
+        assert redraw.remaining(ADDRESS) == 0
+        assert await flow.submit("004729")
+        assert dev.security.sec2_session_open and redraw.remaining(ADDRESS) == 0
 
 
 async def test_using_the_display_without_a_key_notes_the_reboot() -> None:
     async with opendisplay.connect(transport=_device(claim_mode=True)) as dev:
         await dev.security.use_without_key()
-
-    assert redraw.remaining(ADDRESS) > 0
-
-
-async def test_attempts_exhausted_notes_the_reboot() -> None:
-    device = _device(claim_mode=True)
-
-    def exhausted(sub: int, body: bytes) -> None:
-        device._error(0x55, sub, wire.SecErr.ATTEMPTS_EXHAUSTED)  # noqa: SLF001
-
-    device._claim = exhausted  # type: ignore[method-assign]  # noqa: SLF001
-
-    async with opendisplay.connect(transport=device, key_store=MemoryKeyStore()) as dev:
-        flow = await dev.security.claim()
-        with pytest.raises(ClaimAttemptsExhaustedError):
-            await flow.begin()
 
     assert redraw.remaining(ADDRESS) > 0
 

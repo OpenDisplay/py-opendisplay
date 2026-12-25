@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import struct
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
 
-from opendisplay.models.config import GlobalConfig
-from opendisplay.models.enums import ICType
+from opendisplay.models.config import GlobalConfig, ManufacturerData
+from opendisplay.models.enums import ColorScheme, ICType
 from opendisplay.models.firmware import FirmwareVersion
+from opendisplay.models.ident import FirmwareTarget
 from opendisplay.models.panel_drive import DisplayMode, LengthPrefixedPacket
 from opendisplay.models.profile import build_profile
 from opendisplay.panels import PanelDatabase, PanelEntry, TargetClass
@@ -21,6 +24,7 @@ from opendisplay.panels.migration import (
     apply_migration,
     check_fits,
     plan_migration,
+    plan_move,
     without_experimental_modes,
 )
 from opendisplay.protocol.config_parser import parse_config_response
@@ -299,18 +303,284 @@ def test_apply_keeps_packets_that_are_not_drive_data() -> None:
     assert other in apply_migration(config, plan).length_prefixed_packets
 
 
+def _alternate(instance: int) -> list[LengthPrefixedPacket]:
+    return [LengthPrefixedPacket(7, kind, bytes([instance, 0])) for kind in (0xB4, 0xB5)]
+
+
+@pytest.mark.parametrize("two_displays", [False, True])
+def test_replacing_drive_data_drops_only_its_own_alternate(two_displays: bool) -> None:
+    entry = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT)
+    assert entry is not None
+    own = _alternate(0)
+    config = _esp32(length_prefixed_packets=[*entry.packets, *own])
+    other = []
+    if two_displays:
+        config.displays.append(_display(instance_number=1, panel_ic_type=EQUIVALENT_PANEL))
+        other = [dataclasses.replace(p, body=b"\x01" + p.body[1:]) for p in entry.packets] + _alternate(1)
+        config.length_prefixed_packets.extend(other)
+    plan = plan_migration(config, build_profile(FW3, config, None), DB, panel_ic_type=EQUIVALENT_PANEL)
+
+    assert not plan.blocked
+    assert plan.remove == (*entry.packets, *own)
+    written = apply_migration(config, plan).length_prefixed_packets
+    assert all(p in written for p in other)
+    assert all(p not in written for p in own)
+
+
+def test_apply_drops_the_alternate_when_a_plan_only_lists_a_new_mode() -> None:
+    config = _esp32(length_prefixed_packets=_alternate(0))
+    plan = plan_migration(config, build_profile(FW3, config, None), DB)
+    assert not plan.blocked
+    mode = next(p for p in plan.add if p.packet_type == 0xAE)
+    config.length_prefixed_packets.insert(0, mode)
+    renamed = dataclasses.replace(mode, body=mode.body[:2] + b"F" + mode.body[3:])
+    assert apply_migration(
+        config, dataclasses.replace(plan, remove=(mode,), add=(renamed,))
+    ).length_prefixed_packets == [renamed]
+
+
+def test_alternates_follow_drive_actions_and_controllers() -> None:
+    alternate = _alternate(1)
+    actions = LengthPrefixedPacket(0, 0xB2, b"\x01\x02")
+    controller = LengthPrefixedPacket(1, 0xB3, bytes([1]) + bytes(11))
+    config = _esp32(length_prefixed_packets=[alternate[0], actions, alternate[1], controller])
+    config.displays.append(_display(instance_number=1))
+    assert parse_config_response(serialize_config(config)).length_prefixed_packets == [actions, controller, *alternate]
+    plan = plan_migration(config, build_profile(FW3, config, None), DB)
+    written = parse_config_response(serialize_config(apply_migration(config, plan)))
+    assert written.length_prefixed_packets == [actions, controller, *plan.add, *alternate]
+
+
+def _sticky(board_type: int = 9, board_index: int = 0, display_index: int = 0) -> GlobalConfig:
+    return _config(
+        manufacturer=ManufacturerData(
+            1, board_type, 1, simple_config_driver_index=board_index, simple_config_display_index=display_index
+        ),
+        displays=[_display(panel_ic_type=0x0045, color_scheme=ColorScheme.MONO)],
+    )
+
+
+def _sticky_alternate() -> list[LengthPrefixedPacket]:
+    presets = json.loads(files("opendisplay.panels").joinpath("panel_candidates.json").read_bytes())
+    preset = next(p for p in presets if (p["board"], p["display"]) == ("reterminal-sticky", "ep397-800x480"))
+    return [LengthPrefixedPacket(p["number"], p["id"], bytes.fromhex(p["body_hex"])) for p in preset["packets"]]
+
+
+@pytest.mark.parametrize(("board_index", "display_index", "instance"), [(0, 0, 0), (20, 40, 0), (0, 0, 1)])
+def test_sticky_move_and_migration_write_the_generated_preset(
+    board_index: int, display_index: int, instance: int
+) -> None:
+    config = _sticky(board_index=board_index, display_index=display_index)
+    config.displays[0].instance_number = instance
+    if instance:
+        # Earlier writers could stamp the preset for instance 0 even when only instance 1 exists.
+        entry = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT)
+        assert entry is not None
+        config.length_prefixed_packets.extend((*entry.packets, *_alternate(0)))
+    plan = plan_migration(config, build_profile(FW3, config, None), DB)
+    assert plan_move(config, DB, firmware=FW3) == plan
+    assert plan.needed and not plan.blocked
+    assert plan.remove == tuple(config.length_prefixed_packets)
+
+    written = parse_config_response(serialize_config(apply_migration(config, plan)))
+    assert [m.mode_index for m in written.display_modes] == [0, 1, 2]
+    alternate = [p for p in written.length_prefixed_packets if p.packet_type in (0xB4, 0xB5)]
+    owner = bytes([instance])
+    assert all(p.body[:1] == owner for p in written.length_prefixed_packets)
+    assert all(p.body[2:3] == owner for p in alternate if p.packet_type == 0xB5)
+    original = (
+        [
+            dataclasses.replace(
+                p, body=b"\0" + (p.body[1:2] + b"\0" + p.body[3:] if p.packet_type == 0xB5 else p.body[1:])
+            )
+            for p in alternate
+        ]
+        if instance
+        else alternate
+    )
+    assert original == _sticky_alternate()
+
+
+@pytest.mark.parametrize("broken_sequence", [b"", b"\x00\x7f\x00\x00"], ids=["short", "unknown-escape"])
+def test_migration_removes_orphaned_modes(broken_sequence: bytes) -> None:
+    head = _mode(0).body[1:35] + struct.pack("<H", len(broken_sequence)) if broken_sequence else b""
+    orphan = LengthPrefixedPacket(0, 0xAE, b"\x01" + head + broken_sequence)
+    config = _esp32(length_prefixed_packets=[orphan, *_alternate(1)])
+    plan = plan_move(config, DB)
+    assert plan.needed and not plan.blocked
+    assert plan.remove == tuple(config.length_prefixed_packets)
+    assert apply_migration(config, plan).length_prefixed_packets == list(plan.add)
+
+
+@pytest.mark.parametrize("with_alternate", [False, True])
+def test_sticky_with_drive_data_needs_no_migration(with_alternate: bool) -> None:
+    config = _sticky()
+    config = apply_migration(config, plan_move(config, DB, firmware=FW3))
+    if not with_alternate:
+        config.length_prefixed_packets = [
+            p for p in config.length_prefixed_packets if p.packet_type not in (0xB4, 0xB5)
+        ]
+    config.length_prefixed_packets.extend(_alternate(1))
+    plan = plan_migration(config, build_profile(FW3, config, None), DB)
+    assert not plan.needed and not plan.remove and not plan.add
+    assert apply_migration(config, plan) is config
+
+
+@pytest.mark.parametrize("mismatch", ["gray4_map", "code_map", "mode_tail", "mode_passes"])
+def test_mismatching_default_omits_alternate_and_reports_removal(
+    monkeypatch: pytest.MonkeyPatch, mismatch: str
+) -> None:
+    entry = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT)
+    assert entry is not None
+    panel, mode, *rest = entry.packets
+    if mismatch == "gray4_map":
+        panel = dataclasses.replace(panel, body=panel.body[:1] + bytes([panel.body[1] ^ 4]) + panel.body[2:])
+    elif mismatch == "code_map":
+        panel = dataclasses.replace(panel, body=panel.body[:7] + b"\x03" + panel.body[8:])
+    elif mismatch == "mode_tail":
+        mode = dataclasses.replace(mode, body=mode.body + b"\x02\x00")
+    else:
+        mode = dataclasses.replace(mode, body=mode.body[:15] + b"\x02" + mode.body[16:])
+    monkeypatch.setattr(DB, "entry_for", lambda *_: dataclasses.replace(entry, packets=(panel, mode, *rest)))
+    config = _sticky()
+    config.length_prefixed_packets.extend(_alternate(0))
+    plan = plan_migration(config, build_profile(FW3, config, None), DB)
+
+    assert not plan.blocked and "Alternate panel data left out" in plan.reason
+    assert plan.remove == tuple(_alternate(0))
+    assert apply_migration(config, plan).length_prefixed_packets == [panel, mode, *rest]
+
+
+@pytest.mark.parametrize("packet_type", [0xAE, 0xB1])
+def test_alternate_checks_the_first_default_packet(monkeypatch: pytest.MonkeyPatch, packet_type: int) -> None:
+    entry = DB.entry_for(EQUIVALENT_PANEL, TargetClass.DEFAULT)
+    assert entry is not None
+    good = next(p for p in entry.packets if p.packet_type == packet_type)
+    offset, mask = (15, 3) if packet_type == 0xAE else (1, 4)
+    bad = dataclasses.replace(
+        good, body=good.body[:offset] + bytes([good.body[offset] ^ mask]) + good.body[offset + 1 :]
+    )
+    config = _sticky()
+    for packets, expected in [((*entry.packets, bad), True), ((bad, *entry.packets), False)]:
+        monkeypatch.setattr(DB, "entry_for", lambda *_, packets=packets: dataclasses.replace(entry, packets=packets))
+        plan = plan_move(config, DB)
+        assert not plan.blocked
+        assert any(p.packet_type == 0xB4 for p in plan.add) is expected
+
+
+@pytest.mark.parametrize("instance", [0, 1])
+def test_only_a_same_display_controller_packet_prevents_an_alternate(instance: int) -> None:
+    config = _sticky()
+    config.displays.append(_display(instance_number=1))
+    config.length_prefixed_packets.append(LengthPrefixedPacket(0, 0xB3, bytes([instance]) + bytes(11)))
+
+    plan = plan_move(config, DB)
+    assert not plan.blocked and not plan.remove
+    assert any(p.packet_type == 0xB4 for p in plan.add) is bool(instance)
+    assert ("controller packet (0xB3)" in plan.reason) is (instance == 0)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "explains"),
+    [
+        ("manufacturer", "manufacturer_id", 3, False),
+        ("manufacturer", "board_type", 8, False),
+        ("manufacturer", "board_revision", 0, True),
+        ("manufacturer", "simple_config_driver_index", 19, True),
+        ("manufacturer", "simple_config_display_index", 39, True),
+        ("system", "ic_type", ICType.ESP32_C6, True),
+        ("profile", "target", FirmwareTarget.EFR32BG22, True),
+        ("selection", "panel_ic_type", GLASS_PANEL, False),
+        ("display", "panel_ic_type", GLASS_PANEL, True),
+        ("display", "pixel_width", 799, True),
+        ("display", "pixel_height", 479, True),
+        ("display", "color_scheme", 5, True),
+    ],
+)
+def test_alternate_requires_matching_board_and_panel_fields(
+    section: str, field: str, value: int, explains: bool
+) -> None:
+    config = _sticky()
+    panel = EQUIVALENT_PANEL
+    if section == "display":
+        setattr(config.displays[0], field, value)
+    elif section == "selection":
+        panel = value
+    elif section != "profile":
+        setattr(getattr(config, section), field, value)
+    profile = build_profile(FW3, config, None)
+    if section == "profile":
+        profile = dataclasses.replace(profile, target=value)
+        field = "drive class"
+
+    plan = plan_migration(config, profile, DB, panel_ic_type=panel)
+    assert plan.needed and not plan.blocked
+    assert all(p.packet_type not in (0xB4, 0xB5) for p in plan.add)
+    assert ("Alternate panel data left out" in plan.reason) is explains
+    if explains:
+        assert field in plan.reason
+
+
+def test_sticky_alternate_counts_towards_the_device_size_limit() -> None:
+    config = _sticky()
+    other_board = _sticky(8)
+    default = apply_migration(other_board, plan_move(other_board, DB))
+    cap = len(serialize_config(default))
+    assert IDENT_MAX_CONFIG_600 is not None
+    ident = dataclasses.replace(IDENT_MAX_CONFIG_600, max_config=cap)
+    plan = plan_migration(config, build_profile(FW3, config, ident), DB)
+
+    assert plan.blocked and f"at most {cap} bytes" in plan.reason
+    with pytest.raises(ValueError, match="blocked"):
+        apply_migration(config, plan)
+
+
+@pytest.mark.parametrize("size", [4001, 4097])
+def test_sticky_move_refuses_an_oversized_write_without_read_ident(size: int) -> None:
+    config = _sticky()
+    base_size = len(serialize_config(apply_migration(config, plan_move(config, DB))))
+    config.length_prefixed_packets.append(LengthPrefixedPacket(0, 0xFE, bytes(size - base_size - 4)))
+    plan = plan_move(config, DB)
+    assert plan.blocked and f"{size} bytes" in plan.reason
+
+
+def test_sticky_alternate_counts_towards_the_firmware_index_but_the_probe_does_not() -> None:
+    config = _sticky()
+    indexed = sum(p.packet_type != 0xB4 for p in plan_move(config, DB).add)
+    config.displays.append(_display(instance_number=1))
+    config.length_prefixed_packets = [LengthPrefixedPacket(i, 0xB0, b"\x01") for i in range(32 - indexed)]
+    assert not plan_move(config, DB).blocked
+    config.length_prefixed_packets.append(LengthPrefixedPacket(0, 0xB2, b"\x00"))
+    plan = plan_move(config, DB)
+    assert plan.blocked and "33 packet index entries" in plan.reason
+
+
+@pytest.mark.parametrize("target", [FirmwareTarget.ESP32, FirmwareTarget.NRF52840])
+def test_controller_packet_uses_an_index_entry_only_on_esp32(target: FirmwareTarget) -> None:
+    controller = LengthPrefixedPacket(0, 0xB3, bytes(12))
+    config = _esp32(length_prefixed_packets=[*(_palette(i) for i in range(32)), controller])
+    profile = dataclasses.replace(build_profile(FW3, config, None), target=target)
+    problems = check_fits(config, profile)
+    assert bool(problems) is (target == FirmwareTarget.ESP32)
+    if problems:
+        assert "33 packet index entries" in problems[0]
+
+
 def test_it8951_controller_packet_is_replaced_when_the_firmware_does_not_use_it() -> None:
     # Identity flags 0x29: BUILTIN_DRIVER (0x04) clear, so the stored 0xB3 is not in force.
     native = DB.native_controller_for(3000)
     assert native is not None
     old = LengthPrefixedPacket(number=7, packet_type=0xB3, body=bytes(12))
-    config = _esp32(panel_ic_type=3000, length_prefixed_packets=[old])
+    other = dataclasses.replace(old, body=b"\x01" + old.body[1:])
+    config = _esp32(panel_ic_type=3000, length_prefixed_packets=[other, old])
+    config.displays.append(_display(instance_number=1))
 
     plan = plan_migration(config, build_profile(FW3, config, IDENT_MAX_STEPS_3), DB)
 
     assert (plan.needed, plan.blocked) == (True, False)
     assert plan.remove == (old,)
     assert plan.add == native.packets
+    assert other in apply_migration(config, plan).display_controllers
 
 
 def test_naming_the_configured_panel_rewrites_its_drive_data() -> None:
@@ -548,8 +818,6 @@ def _bg22_2x_config() -> GlobalConfig:
 
 
 def test_a_2x_config_plans_as_it_will_after_the_move() -> None:
-    from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
-
     plan = plan_move(_bg22_2x_config(), DB)
 
     assert plan.needed and not plan.blocked
@@ -566,8 +834,6 @@ def test_the_same_config_on_2x_plans_nothing() -> None:
 
 
 def test_a_panel_without_drive_data_blocks_the_move() -> None:
-    from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
-
     config = _bg22_2x_config()
     # 0x0001 is a panel with no 3.x drive data; 0 would mean "not driven by drive packets".
     config = dataclasses.replace(config, displays=[dataclasses.replace(config.displays[0], panel_ic_type=0x0001)])
@@ -576,15 +842,13 @@ def test_a_panel_without_drive_data_blocks_the_move() -> None:
 
 
 def test_a_display_without_a_config_blocks_the_move() -> None:
-    from opendisplay.panels import plan_move  # pylint: disable=import-outside-toplevel
-
     assert plan_move(None, DB).blocked is True
 
 
 def test_the_move_is_planned_for_a_firmware_that_runs_every_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Planned for 3.0.0, compressed modes (3.3+) and the 3.2 frame layout would be left out."""
     from opendisplay.models.firmware_form import knows_frame_layout  # pylint: disable=import-outside-toplevel
-    from opendisplay.panels import migration, plan_move  # pylint: disable=import-outside-toplevel
+    from opendisplay.panels import migration  # pylint: disable=import-outside-toplevel
 
     seen: list[FirmwareVersion] = []
     real = migration.plan_migration

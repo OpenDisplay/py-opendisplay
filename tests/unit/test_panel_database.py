@@ -35,6 +35,10 @@ def test_packaged_files_match_the_recorded_sha256() -> None:
     for name, entry in record["files"].items():
         data = gzip.decompress(_PANELS.joinpath(name).read_bytes())
         assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+    assert (
+        hashlib.sha256(_PANELS.joinpath("panel_candidates.json").read_bytes()).hexdigest()
+        == (record["panel_candidates"]["sha256"])
+    )
 
 
 def test_database_loads_and_declares_its_schema() -> None:

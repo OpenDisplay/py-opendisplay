@@ -41,7 +41,6 @@ from .enums import (
 )
 from .frame_layout import FrameLayout
 from .panel_drive import (
-    PACKET_TYPE_ACTION_TABLE,
     PACKET_TYPE_DISPLAY_CALIBRATION,
     PACKET_TYPE_DISPLAY_CONTROLLER,
     PACKET_TYPE_DISPLAY_LUT,
@@ -76,18 +75,17 @@ def _decode_c_string(value: bytes) -> str:
 
 @dataclass
 class SystemConfig:
-    """System configuration (TLV packet type 0x01).
-
-    Size: 22 bytes (packed struct from firmware)
-    """
+    """System configuration (TLV type 0x01, 22-byte packed firmware struct)."""
 
     ic_type: int  # uint16
     communication_modes: int  # uint8 bitfield
     device_flags: int  # uint8 bitfield
     pwr_pin: int  # uint8 (0xFF = none)
-    reserved: bytes = b""  # 15 bytes; empty = all zero
+    reserved: bytes = b""  # Bytes 14–19. Legacy 15-byte blobs carry pins, mask and tail if the hold fields are unused.
     pwr_pin_2: int = 0xFF  # uint8 (0xFF = firmware default)
     pwr_pin_3: int = 0xFF  # uint8 (0xFF = firmware default)
+    sleep_hold_pins: tuple[int, ...] = ()  # Wire order. 0/0xFF unused. Reads yield 8 slots, short tuples pad on write.
+    sleep_hold_high: int = 0  # bit i selects high for slot i, clear selects low. Unused slots ignore their bits.
 
     @property
     def has_pwr_pin(self) -> bool:
@@ -154,10 +152,27 @@ class SystemConfig:
             communication_modes=data[2],
             device_flags=data[3],
             pwr_pin=data[4],
-            reserved=data[5:20],
+            reserved=data[14:20],
             pwr_pin_2=data[20],
             pwr_pin_3=data[21],
+            sleep_hold_pins=tuple(data[5:13]),
+            sleep_hold_high=data[13],
         )
+
+    def pack_hold_and_reserved(self) -> bytes:
+        """Pack the hold slots, mask and reserved tail into wire bytes 5–19."""
+        if len(self.sleep_hold_pins) > 8:
+            raise ValueError("sleep_hold_pins accepts at most 8 slots")
+        if not 0 <= (mask := self.sleep_hold_high) <= 0xFF:
+            raise ValueError("sleep_hold_high must be a uint8 mask")
+        hold = bytes(self.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask])
+        if len(self.reserved) <= 6:
+            return hold + self.reserved.ljust(6, b"\x00")
+        legacy = self.reserved[:15].ljust(15, b"\x00")
+        has_settings = mask != 0 or any(pin not in (0, 0xFF) for pin in self.sleep_hold_pins)
+        if has_settings and not legacy.startswith(hold):
+            raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
+        return legacy
 
 
 @dataclass
@@ -1186,14 +1201,14 @@ class NfcConfig:
 
 @dataclass
 class FlashConfig:
-    """External flash configuration (TLV packet type 0x2b, repeatable max 4).
+    """External storage configuration (TLV packet type 0x2b).
 
-    Enables flash deep-sleep pin sequencing using SPI-like pins; ignored when disabled.
+    Writers should emit at most two records total, including at most one SD-card record.
 
     Size: 32 bytes (packed struct from firmware)
     """
 
-    instance_number: int  # uint8 (0-3)
+    instance_number: int  # uint8 (0-based flash-block index)
     flash_ic_type: int  # uint8
     bus_instance: int  # uint8 (reserved for future bus binding)
     flags: int  # uint8 bitfield (bit 0 = enabled)
@@ -1205,9 +1220,20 @@ class FlashConfig:
     power_on_delay_ms: int  # uint8 (reserved in current firmware)
     power_off_delay_ms: int  # uint8 (reserved in current firmware)
     mode: int  # uint8 (reserved for future)
-    reserved: bytes = b""  # 20 bytes; empty = all zero
+    reserved: bytes = b""  # Wire bytes 12-31, including the pin bytes at 12-15; empty = all zero
 
     SIZE: ClassVar[int] = 32
+
+    @property
+    def card_detect_pin(self) -> int:
+        """SD card-detect pin at byte 15 (0 or 0xFF if unwired)."""
+        return self.reserved[3] if len(self.reserved) > 3 else 0
+
+    @card_detect_pin.setter
+    def card_detect_pin(self, pin: int) -> None:
+        if isinstance(pin, bool) or not isinstance(pin, int) or not 0 <= pin <= 255:
+            raise ValueError("card_detect_pin must be an integer from 0 to 255")
+        self.reserved = self.reserved[:3].ljust(3, b"\x00") + bytes([pin]) + self.reserved[4:]
 
     @property
     def enabled(self) -> bool:
@@ -1396,7 +1422,7 @@ class GlobalConfig:
     manufacturer: ManufacturerData
     power: PowerOption
 
-    # Optional repeatable packets (max 4 each)
+    # Optional repeatable packets (max 4 each; NFC and flash max 2)
     displays: list[DisplayConfig] = field(default_factory=list)
     leds: list[LedConfig] = field(default_factory=list)
     sensors: list[SensorData] = field(default_factory=list)
@@ -1407,7 +1433,7 @@ class GlobalConfig:
     touch_controllers: list[TouchController] = field(default_factory=list)
     buzzers: list[PassiveBuzzer] = field(default_factory=list)
     nfc_configs: list[NfcConfig] = field(default_factory=list)
-    flash_configs: list[FlashConfig] = field(default_factory=list)
+    flash_configs: list[FlashConfig] = field(default_factory=list)  # Write at most two, including at most one SD
     data_extended: DataExtended | None = None
 
     # The FindMy packet (legacy type 0x2D), which this library does not model: the whole
@@ -1444,8 +1470,8 @@ class GlobalConfig:
 
     @property
     def action_table(self) -> LengthPrefixedPacket | None:
-        """The action table (packet 0xB2), raw. A config has at most one; the first wins."""
-        return next((p for p in self.length_prefixed_packets if p.packet_type == PACKET_TYPE_ACTION_TABLE), None)
+        """The first non-empty action table (packet 0xB2), raw."""
+        return next((p for p in self.length_prefixed_packets if p.packet_type == 0xB2 and p.body), None)
 
     @property
     def display_controllers(self) -> list[LengthPrefixedPacket]:

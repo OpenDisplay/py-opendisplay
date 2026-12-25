@@ -1,0 +1,419 @@
+{
+  "legacy": {
+    "info_request": "00 47",
+    "list_request": "00 48",
+    "erase_all_request": "00 49 FF",
+    "raw_info": "00 47 01 02 00 10 00 00 00 20 00 00",
+    "raw_list": "00 48 02 00 FC 40 30 20 10 01 FF 00 00 00 00",
+    "absent_sd_info": "00 47 00 00 00 00 00 00 00 00 00 00 01",
+    "absent_sd_list": "FF 48",
+    "absent_sd_erase_all": "FF 49",
+    "raw_after_sd_erase_attempt": "00 48 02 00 FC 40 30 20 10 01 FF 00 00 00 00",
+    "erase_all_ack": "00 49 FF",
+    "legacy_decrypt_refusal": "00 49 FF",
+    "verify_erase_list": "00 48 02 00 FF 00 00 00 00 01 FF 00 00 00 00",
+    "adopted_erase_all_unowned": "00 49 FE",
+    "adopted_preload_arm_request": "00 4A 00",
+    "adopted_preload_arm_unowned": "00 4A FE"
+  },
+  "downgrade": {
+    "ident_reply": "00 46 09 01 00",
+    "info_reply": "00 47 01 02 00 10 00 00 00 20 00 00",
+    "list_reply": "00 48 02 00 FC 40 30 20 10 01 FF 00 00 00 00",
+    "admitted_store_probe_reply": "FF 58"
+  },
+  "exchanges": {
+    "inventory_page": {
+      "subcommand": 1,
+      "request_fields": [0, 2],
+      "request": "00 58 01 00 02",
+      "reply_fields": [0, 8, 2, "02 07"],
+      "reply": "00 58 01 00 00 08 02 02 07"
+    },
+    "inventory_tail": {
+      "subcommand": 1,
+      "request_fields": [8, 2],
+      "request": "00 58 01 08 02",
+      "reply_fields": [0, 255, 1, "FE"],
+      "reply": "00 58 01 00 00 FF 01 FE"
+    },
+    "empty_inventory": {
+      "subcommand": 1,
+      "request_fields": [0, 2],
+      "request": "00 58 01 00 02",
+      "reply_fields": [0, 255, 0, ""],
+      "reply": "00 58 01 00 00 FF 00"
+    },
+    "available_info": {
+      "subcommand": 2,
+      "request_fields": [7],
+      "request": "00 58 02 07",
+      "reply_fields": [7, 1, 2, 4, 4070, 240, 4032, 4096, 983040, 4096, "11 22 33 44 55 66 77 88"],
+      "reply": "00 58 02 07 01 02 04 E6 0F F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88"
+    },
+    "initialized_info": {
+      "subcommand": 2,
+      "request_fields": [7],
+      "request": "00 58 02 07",
+      "reply_fields": [7, 1, 2, 4, 4070, 240, 4032, 4096, 983040, 4096, "91 82 73 64 55 46 37 28"],
+      "reply": "00 58 02 07 01 02 04 E6 0F F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 91 82 73 64 55 46 37 28"
+    },
+    "unadopted_info": {
+      "subcommand": 2,
+      "request_fields": [7],
+      "request": "00 58 02 07",
+      "reply_fields": [7, 1, 2, 5, 14, 240, 4032, 4096, 983040, 4096, "11 22 33 44 55 66 77 88"],
+      "reply": "00 58 02 07 01 02 05 0E 00 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88"
+    },
+    "adopted_read_only_info": {
+      "subcommand": 2,
+      "request_fields": [7],
+      "request": "00 58 02 07",
+      "reply_fields": [7, 1, 2, 5, 2054, 240, 4032, 4096, 983040, 4096, "11 22 33 44 55 66 77 88"],
+      "reply": "00 58 02 07 01 02 05 06 08 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88"
+    },
+    "blank_info": {
+      "subcommand": 2,
+      "request_fields": [7],
+      "request": "00 58 02 07",
+      "reply_fields": [7, 1, 2, 1, 16, 0, 0, 0, 983040, 4096, "11 22 33 44 55 66 77 88"],
+      "reply": "00 58 02 07 01 02 01 10 00 00 00 00 00 00 00 00 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88"
+    },
+    "absent_info": {
+      "subcommand": 2,
+      "request_fields": [2],
+      "request": "00 58 02 02",
+      "reply_fields": [2, 2, 4, 0, 1, 0, 0, 0, 0, 0, "00 00 00 00 00 00 00 00"],
+      "reply": "00 58 02 02 02 04 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+    },
+    "slot_list": {
+      "subcommand": 3,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 238, 2],
+      "request": "00 58 03 07 11 22 33 44 55 66 77 88 EE 02",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 238, 2, "EE FC 40 30 20 10 EF F8 00 00 00 00"],
+      "reply": "00 58 03 07 11 22 33 44 55 66 77 88 EE 02 EE FC 40 30 20 10 EF F8 00 00 00 00"
+    },
+    "slot_list_end": {
+      "subcommand": 3,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 240, 2],
+      "request": "00 58 03 07 11 22 33 44 55 66 77 88 F0 02",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 240, 0, ""],
+      "reply": "00 58 03 07 11 22 33 44 55 66 77 88 F0 00"
+    },
+    "slot_detail": {
+      "subcommand": 4,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 239],
+      "request": "00 58 04 07 11 22 33 44 55 66 77 88 EF",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 239, 248, 2, 238, 1, 2, 10, 0, 270544960, 1349554336, 20, 29],
+      "reply": "00 58 04 07 11 22 33 44 55 66 77 88 EF F8 02 EE 01 02 0A 00 40 30 20 10 A0 90 70 50 14 1D"
+    },
+    "adopt": {
+      "subcommand": 5,
+      "request_fields": [7, "11 22 33 44 55 66 77 88"],
+      "request": "00 58 05 07 11 22 33 44 55 66 77 88",
+      "reply_fields": [7, "21 32 43 54 65 76 87 98"],
+      "reply": "00 58 05 07 21 32 43 54 65 76 87 98"
+    },
+    "initialize": {
+      "subcommand": 6,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 1, 0],
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 01 00",
+      "reply_fields": [7, "91 82 73 64 55 46 37 28"],
+      "reply": "00 58 06 07 91 82 73 64 55 46 37 28"
+    },
+    "initialize_scrub": {
+      "subcommand": 6,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 2, 1],
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 02 01",
+      "reply_fields": [7, "91 82 73 64 55 46 37 28"],
+      "reply": "00 58 06 07 91 82 73 64 55 46 37 28"
+    },
+    "write_direct": {
+      "subcommand": 8,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 1, 0, 0, 0, "00 70", ""],
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 01 00 00 00 00 00 00 00 00 00 00 70",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 1, "00 70", ""],
+      "reply": "00 58 08 07 11 22 33 44 55 66 77 88 01 00 70"
+    },
+    "write_direct_compressed": {
+      "subcommand": 8,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 1, 0, 0, 0, "00 70", "C0 0F 00 00"],
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 01 00 00 00 00 00 00 00 00 00 00 70 C0 0F 00 00",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 1, "00 70", ""],
+      "reply": "00 58 08 07 11 22 33 44 55 66 77 88 01 00 70"
+    },
+    "write_pipe": {
+      "subcommand": 8,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 2, 0, 0, 0, "00 80", "01 00 04 02 C8 00 C0 0F 00 00"],
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 02 00 00 00 00 00 00 00 00 00 00 80 01 00 04 02 C8 00 C0 0F 00 00",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 2, "00 80", "01 04 02 C8 00 01"],
+      "reply": "00 58 08 07 11 22 33 44 55 66 77 88 02 00 80 01 04 02 C8 00 01"
+    },
+    "write_named": {
+      "subcommand": 8,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 10, 0, 0, 0, "00 85", "01 00 20 0A 02 12 34 56 78"],
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 0A 00 00 00 00 00 00 00 00 00 00 85 01 00 20 0A 02 12 34 56 78",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 10, "00 85", "01 02 7F"],
+      "reply": "00 58 08 07 11 22 33 44 55 66 77 88 0A 00 85 01 02 7F"
+    },
+    "write_direct_exact": {
+      "subcommand": 8,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 0, 1, 270544960, 0, "00 70", ""],
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 00 01 40 30 20 10 00 00 00 00 00 70",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 0, "00 70", ""],
+      "reply": "00 58 08 07 11 22 33 44 55 66 77 88 00 00 70"
+    },
+    "write_named_restart": {
+      "subcommand": 8,
+      "request_fields": [2, "21 32 43 54 65 76 87 98", 10, 2, 0, 1349554336, "00 85", "01 00 21 0A 02 80 1F 00 00 12 34 56 78"],
+      "request": "00 58 08 02 21 32 43 54 65 76 87 98 0A 02 00 00 00 00 A0 90 70 50 00 85 01 00 21 0A 02 80 1F 00 00 12 34 56 78",
+      "reply_fields": [2, "21 32 43 54 65 76 87 98", 10, "00 85", "01 02 7F"],
+      "reply": "00 58 08 02 21 32 43 54 65 76 87 98 0A 00 85 01 02 7F"
+    },
+    "display": {
+      "subcommand": 9,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 238, 270544960, 1349554336],
+      "request": "00 58 09 07 11 22 33 44 55 66 77 88 EE 40 30 20 10 A0 90 70 50",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 238],
+      "reply": "00 58 09 07 11 22 33 44 55 66 77 88 EE"
+    },
+    "erase": {
+      "subcommand": 10,
+      "request_fields": [7, "11 22 33 44 55 66 77 88", 238, 252, 270544960, 1349554336],
+      "request": "00 58 0A 07 11 22 33 44 55 66 77 88 EE FC 40 30 20 10 A0 90 70 50",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88", 238],
+      "reply": "00 58 0A 07 11 22 33 44 55 66 77 88 EE"
+    },
+    "erase_all": {
+      "subcommand": 11,
+      "request_fields": [7, "11 22 33 44 55 66 77 88"],
+      "request": "00 58 0B 07 11 22 33 44 55 66 77 88",
+      "reply_fields": [7, "11 22 33 44 55 66 77 88"],
+      "reply": "00 58 0B 07 11 22 33 44 55 66 77 88"
+    }
+  },
+  "classified_replies": {
+    "old_peer_unknown_opcode": ["inventory_page", "FF 58", "unsupported"],
+    "old_peer_silent": ["inventory_page", null, "timeout"],
+    "discovery_auth_required": ["inventory_page", "00 58 FE", "auth"],
+    "write_auth_required": ["write_named", "00 58 FE", "auth"],
+    "write_claim_refusal": ["write_named", "FF 58 FD", "gate"],
+    "old_owner_in_claim_mode": ["adopt", "FF 58 FD", "gate"],
+    "initialize_unchanged_binding_ack": ["initialize", "00 58 06 07 11 22 33 44 55 66 77 88", "invalid"],
+    "initialize_ack_seventeen_byte_body": ["initialize", "00 58 06 07 11 22 33 44 55 66 77 88 0D 1C 2B 3A 49 58 67 76", "invalid"],
+    "wrong_operation_ack": ["display", "00 58 0A 07 11 22 33 44 55 66 77 88 EE", "invalid"],
+    "wrong_echo_ack": ["display", "00 4B EE", "invalid"],
+    "legacy_decrypt_collision": ["erase_all", "00 49 FF", "invalid"],
+    "wrong_operation_nack": ["display", "FF 58 05 0A", "invalid"],
+    "unknown_subcommand_nack": ["inventory_page", "FF 58 02 80", "invalid"],
+    "short_echo_only_ack": ["display", "00 58 09", "invalid"],
+    "bare_nack_to_mutation": ["erase_all", "FF 58", "invalid"],
+    "sealed_record_nack": ["write_named", "FF 58 F3", "gate"],
+    "sealed_replay_nack": ["write_named", "FF 58 F2", "gate"],
+    "trailing_ack_byte": ["erase_all", "00 58 0B 07 11 22 33 44 55 66 77 88 00", "invalid"],
+    "wrong_binding_ack": ["erase_all", "00 58 0B 07 21 32 43 54 65 76 87 98", "invalid"],
+    "different_store_ack": ["adopt", "00 58 05 02 21 32 43 54 65 76 87 98", "invalid"],
+    "unchanged_binding_ack": ["adopt", "00 58 05 07 11 22 33 44 55 66 77 88", "invalid"],
+    "short_inventory_count": ["inventory_page", "00 58 01 07 00 FF 02 02", "invalid"],
+    "unsorted_inventory": ["inventory_page", "00 58 01 07 00 FF 02 07 02", "invalid"],
+    "reserved_capability_bits_ignored": ["inventory_page", "00 58 01 07 00 08 02 02 07", "ack"],
+    "available_unadopted": ["available_info", "00 58 02 07 01 02 04 0E 00 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88", "invalid"],
+    "operations_without_binding": ["adopted_read_only_info", "00 58 02 07 01 02 05 06 08 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 00 00 00 00 00 00 00 00", "invalid"],
+    "unadopted_display_flag": ["unadopted_info", "00 58 02 07 01 02 05 0E 01 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88", "invalid"],
+    "read_only_write_flag": ["adopted_read_only_info", "00 58 02 07 01 02 05 E6 0F F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88", "invalid"],
+    "absent_with_operation_flag": ["absent_info", "00 58 02 02 02 04 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 11 22 33 44 55 66 77 88", "invalid unavailable state advertised operations"],
+    "foreign_with_slot_flag": ["unadopted_info", "00 58 02 07 01 02 02 02 00 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88", "invalid unusable layout advertised image operations"],
+    "unknown_with_init_flag": ["blank_info", "00 58 02 07 01 02 07 10 00 00 00 00 00 00 00 00 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88", "invalid unavailable state advertised operations"],
+    "reserved_state_with_slot_flag": ["unadopted_info", "00 58 02 07 01 02 06 02 00 F0 C0 0F 00 00 00 10 00 00 00 00 0F 00 00 10 00 00 11 22 33 44 55 66 77 88", "invalid unavailable state advertised operations"],
+    "sd_with_init_flag": ["blank_info", "00 58 02 07 02 04 02 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 11 22 33 44 55 66 77 88", "invalid SD store advertised raw initialization"],
+    "wrong_list_cursor": ["inventory_page", "00 58 01 07 00 09 02 02 07", "invalid"],
+    "wrong_slot_index": ["slot_list", "00 58 03 07 11 22 33 44 55 66 77 88 EE 01 EF FC 40 30 20 10", "invalid"],
+    "wrong_write_start_echo": ["write_direct", "00 58 08 07 11 22 33 44 55 66 77 88 01 00 85 01 02 7F", "invalid"]
+  },
+  "refusal_exchanges": {
+    "empty_subcommand": {
+      "request": "00 58",
+      "reply": "FF 58 01 00"
+    },
+    "unknown_subcommand": {
+      "request": "00 58 80",
+      "reply": "FF 58 02 80"
+    },
+    "trailing_info_byte": {
+      "request": "00 58 02 07 00",
+      "reply": "FF 58 01 02"
+    },
+    "zero_list_limit": {
+      "request": "00 58 01 00 00",
+      "reply": "FF 58 01 01"
+    },
+    "large_list_limit": {
+      "request": "00 58 01 00 21",
+      "reply": "FF 58 01 01"
+    },
+    "short_binding": {
+      "request": "00 58 0B 07 11 22 33 44 55 66 77",
+      "reply": "FF 58 01 0B"
+    },
+    "reserved_store": {
+      "request": "00 58 02 FF",
+      "reply": "FF 58 01 02"
+    },
+    "zero_binding": {
+      "request": "00 58 0B 07 00 00 00 00 00 00 00 00",
+      "reply": "FF 58 01 0B"
+    },
+    "direct_inline_data": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 01 00 00 00 00 00 00 00 00 00 00 70 C0 0F 00 00 78",
+      "reply": "FF 58 01 08"
+    },
+    "wrong_endian_start": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 01 00 00 00 00 00 00 00 00 00 70 00",
+      "reply": "FF 58 02 08"
+    },
+    "pipe_partial_missing_rect": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 02 00 00 00 00 00 00 00 00 00 00 80 01 02 04 02 C8 00 C0 0F 00 00",
+      "reply": "FF 58 01 08"
+    },
+    "pipe_partial": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 02 00 00 00 00 00 00 00 00 00 00 80 01 02 04 02 C8 00 02 00 00 00 09 00 00 00 00 00 00 00 08 00 01 00",
+      "reply": "FF 58 02 08"
+    },
+    "live_drive_start": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 0A 00 00 00 00 00 00 00 00 00 00 85 01 00 00 00 00",
+      "reply": "FF 58 02 08"
+    },
+    "live_drive_optional_suffix_not_examined": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 0A 00 00 00 00 00 00 00 00 00 00 85 01 00 01 00 00",
+      "reply": "FF 58 02 08"
+    },
+    "named_wrong_slot": {
+      "request": "00 58 08 07 11 22 33 44 55 66 77 88 0A 00 00 00 00 00 00 00 00 00 00 85 01 00 20 0B 02 12 34 56 78",
+      "reply": "FF 58 01 08"
+    },
+    "reserved_0c_subcommand": {
+      "request": "00 58 0C 00 00 02",
+      "reply": "FF 58 02 0C"
+    },
+    "reserved_0d_subcommand": {
+      "request": "00 58 0D 00 00 02",
+      "reply": "FF 58 02 0D"
+    },
+    "reserved_0e_subcommand": {
+      "request": "00 58 0E 00 00 02",
+      "reply": "FF 58 02 0E"
+    },
+    "initialize_nine_byte_body": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88",
+      "reply": "FF 58 01 06"
+    },
+    "initialize_ten_byte_body": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 01",
+      "reply": "FF 58 01 06"
+    },
+    "initialize_reserved_option": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 01 02",
+      "reply": "FF 58 01 06"
+    },
+    "initialize_trailing_byte": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 01 00 00",
+      "reply": "FF 58 01 06"
+    },
+    "reserved_07_seventeen_byte_body": {
+      "request": "00 58 07 07 11 22 33 44 55 66 77 88 0D 1C 2B 3A 49 58 67 76",
+      "reply": "FF 58 02 07"
+    },
+    "initialize_available_state": {
+      "request": "00 58 06 07 11 22 33 44 55 66 77 88 04 00",
+      "reply": "FF 58 01 06"
+    }
+  },
+  "state_exchanges": {
+    "unknown_store": ["available_info", "unknown", "FF 58 03 02"],
+    "stale_deconfigured_binding": ["erase_all", "unknown", "FF 58 05 0B"],
+    "stale_removed_binding": ["erase_all", "removed", "FF 58 05 0B"],
+    "temporarily_inaccessible_store": ["erase_all", "temporary_down", "FF 58 04 0B"],
+    "stale_after_reboot": ["erase_all", "new_session", "FF 58 05 0B"],
+    "stale_after_reformat": ["erase_all", "new_incarnation", "FF 58 05 0B"],
+    "unadopted_busy_write": ["write_direct", "busy", "FF 58 06 08"],
+    "unadopted_write": ["write_direct", "unadopted", "FF 58 06 08"],
+    "unadopted_display": ["display", "unadopted", "FF 58 06 09"],
+    "non_owner_display": ["display", "non_owner", "FF 58 06 09"],
+    "unadopted_erase": ["erase", "unadopted", "FF 58 06 0A"],
+    "old_guard_digest": ["erase", "changed_slot", "FF 58 08 0A"],
+    "old_guard_state": ["erase", "changed_slot_state", "FF 58 08 0A"],
+    "old_display_fingerprint": ["display", "changed_group", "FF 58 08 09"],
+    "empty_guard_occupied": ["write_direct", "occupied", "FF 58 08 08"],
+    "exact_guard_changed": ["write_direct_exact", "changed_ordinary_slot", "FF 58 08 08"],
+    "restart_guard_wrong_medium": ["write_named_restart", "not_sd_reservation", "FF 58 08 08"],
+    "already_adopted": ["adopt", "adopted", "FF 58 08 05"],
+    "owner_required": ["adopt", "non_owner", "FF 58 06 05"],
+    "mark_pages_full": ["adopt", "mark_pages_full", "FF 58 09 05"],
+    "initialize_compatible_store": ["initialize", "compatible_layout", "FF 58 08 06"],
+    "initialize_offer_missing": ["initialize", "no_offer", "FF 58 0C 06"],
+    "initialize_sd_store": ["initialize", "sd_initialize", "FF 58 02 06"],
+    "initialize_format_sector_changed": ["initialize", "changed_format_sector", "FF 58 05 06"],
+    "temporary_display_refusal": ["display", "display_identification_pending", "FF 58 04 09"],
+    "adoption_busy": ["adopt", "busy", "FF 58 07 05"],
+    "slot_page_io_failure": ["slot_list", "read_error", "FF 58 0A 03"],
+    "detail_slot_outside_store": ["slot_detail", "one_slot", "FF 58 08 04"],
+    "busy_before_slot_guard": ["write_direct", "one_busy_slot", "FF 58 07 08"],
+    "write_slot_outside_store": ["write_direct", "one_slot", "FF 58 08 08"],
+    "display_slot_outside_store": ["display", "one_slot", "FF 58 08 09"],
+    "erase_slot_outside_store": ["erase", "one_slot", "FF 58 08 0A"],
+    "detail_mtu_shortfall": ["slot_detail", "small_mtu", "FF 58 0D 04"]
+  },
+  "initialization_refusals": {
+    "changed_medium": "FF 58 05 06",
+    "known_stale_while_busy": "FF 58 05 06",
+    "unavailable_continuity_proven": "FF 58 04 06",
+    "unavailable_continuity_uncertain": "FF 58 05 06",
+    "busy": "FF 58 07 06",
+    "lock_stale_while_busy": "FF 58 07 06",
+    "read_failure_continuity_proven": "FF 58 0A 06",
+    "read_failure_continuity_lost": "FF 58 05 06",
+    "changed_format_sector": "FF 58 05 06",
+    "wrong_expected_state": "FF 58 08 06",
+    "info_refused": "FF 58 0C 06",
+    "current_adoption": "FF 58 08 06",
+    "old_reference_after_success": "FF 58 05 06",
+    "different_session": "FF 58 0C 06",
+    "sleep": "FF 58 0C 06",
+    "offer_replaced": "FF 58 0C 06",
+    "not_offered": "FF 58 0C 06",
+    "auth_before_shape": "FF 58 06 06",
+    "malformed": "FF 58 01 06",
+    "replay": "FF 58 0C 06",
+    "replay_stale": "FF 58 05 06"
+  },
+  "ownership_marks": {
+    "device": "49 A4 C1 38 12 34 56 00 00 00 00 00 00 00 00 00",
+    "raw": {
+      "medium": "E4 60 0B 00 01 02 03 04 05 06 07 08 85 60 15 00",
+      "prefix": "49 44 49 53 02 F0 00 00 00 10 00 00 44 33 22 11 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "start": 917504,
+      "length": 1048576,
+      "bind": 2283135842
+    },
+    "sd": {
+      "medium": "03 53 44 53 44 33 32 47 80 12 34 56 78 01 4A F1",
+      "capacity": 31914983424,
+      "fat_serial": 305441741,
+      "bind": 1900401905
+    },
+    "marks": {
+      "raw_adopted": {
+        "kind": 1,
+        "nonce": "5A 1B 2C 3D 4E 5F 60 71",
+        "medium": "raw",
+        "bytes": "4F 44 4F 57 01 01 00 00 49 A4 C1 38 12 34 56 00 00 00 00 00 00 00 00 00 5A 1B 2C 3D 4E 5F 60 71 E4 60 0B 00 01 02 03 04 05 06 07 08 85 60 15 00 62 E3 15 88 00 00 00 00 00 00 00 00 0E CD FB 7D"
+      },
+      "sd_adopted": {
+        "kind": 1,
+        "nonce": "81 92 A3 B4 C5 D6 E7 F8",
+        "medium": "sd",
+        "bytes": "4F 44 4F 57 01 01 00 00 49 A4 C1 38 12 34 56 00 00 00 00 00 00 00 00 00 81 92 A3 B4 C5 D6 E7 F8 03 53 44 53 44 33 32 47 80 12 34 56 78 01 4A F1 F1 D4 45 71 00 00 00 00 00 00 00 00 B2 5E 01 CE"
+      }
+    }
+  }
+}

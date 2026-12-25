@@ -108,9 +108,10 @@ opendisplay migrate --device OD4064C9                     # write it, then read 
   that cannot inflate them: Firmware_Unified before 3.3.0 and nRF52811 firmware. That firmware
   would treat them as absent. The plan names them (`plan.unsupported_left_out`).
 - `--from-backup FILE` restores a backup instead of starting from the device's config. A backup
-  that carries secrets (the 2.x key, a WiFi password, FindMy keys) is written inside the session
-  of a claimed device; an unclaimed device does not store secrets, so it is refused there unless
-  `--strip-secrets` writes the backup without them. Claim the display first to keep them.
+  that carries secrets (the 2.x key, a WiFi password, FindMy keys) is written to a claimed device
+  over its owner's connection (Bluetooth, or WiFi with `--tls`); an unclaimed device does not store
+  secrets, so it is refused there unless `--strip-secrets` writes the backup without them. Claim the
+  display first to keep them.
 
 In Python, `dev.config.plan_migration()` returns the plan and `dev.config.write(config)` writes a
 config and reads it back. `plan_migration(experimental=False)` leaves the experimental modes out,
@@ -206,6 +207,10 @@ In Python the flow is `opendisplay.setup`:
   (`NeedClaimCode`, `NeedConfirmation`, `NeedWiredInstall`, ...), or `None` once the display is
   set up or the user declined a confirmation. `answer(request, value)` answers it.
 - `on_step`, if set, is called with each step just before it runs.
+- Answer `NeedClaimSelection` with `True` only after selecting the indicated BLE display.
+  Answer each `NeedClaimCode` with the six digits in a private input. On a retry,
+  keep the current run and link open. Call `await run.abort_claim()` when dismissing
+  the prompt. A restarted run requires a new selection. See [BLE claiming](security.md#claiming-a-display-over-ble).
 - `to_json()` / `from_json()` save and restore a run across a restart; the saved run never holds a
   secret. A resumed run reads the device again, so it never repeats a step the device shows as done.
 

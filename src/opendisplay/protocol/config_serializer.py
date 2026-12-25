@@ -5,6 +5,9 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING
 
+from ..models.panel_drive import _order_panel_candidates
+from ..models.stores import PACKET_TYPE_STORE_BINDINGS
+
 if TYPE_CHECKING:
     from ..models.config import (
         BinaryInputs,
@@ -41,6 +44,7 @@ PACKET_TYPE_PASSIVE_BUZZER = 0x29
 PACKET_TYPE_NFC_CONFIG = 0x2A
 PACKET_TYPE_FLASH_CONFIG = 0x2B
 PACKET_TYPE_DATA_EXTENDED = 0x2C
+MAX_CONFIG_SIZE = 4096
 
 
 def calculate_config_crc(data: bytes) -> int:
@@ -92,7 +96,9 @@ def serialize_system_config(config: SystemConfig) -> bytes:
     - communication_modes: uint8
     - device_flags: uint8
     - pwr_pin: uint8
-    - reserved: 15 bytes
+    - sleep_hold_pins: 8 bytes
+    - sleep_hold_high: uint8
+    - reserved: 6 bytes
     - pwr_pin_2: uint8
     - pwr_pin_3: uint8
 
@@ -110,8 +116,7 @@ def serialize_system_config(config: SystemConfig) -> bytes:
         config.pwr_pin,
     )
 
-    reserved = config.reserved if config.reserved else b"\x00" * 15
-    data += reserved[:15].ljust(15, b"\x00")
+    data += config.pack_hold_and_reserved()
     data += bytes([config.pwr_pin_2 & 0xFF, config.pwr_pin_3 & 0xFF])
     return data
 
@@ -589,10 +594,10 @@ def serialize_config(config: GlobalConfig) -> bytes:
         config: GlobalConfig to serialize
 
     Returns:
-        Complete config data ready to send to device
+        Serialized config. The write protocol transfers up to 4,000 bytes, subject to the device's storage limit.
 
     Raises:
-        ValueError: If config exceeds maximum size (4096 bytes)
+        ValueError: If the serialized config exceeds 4,096 bytes or required packets are missing.
     """
     if config.system is None or config.manufacturer is None or config.power is None:
         raise ValueError("Config is missing required packets")
@@ -690,7 +695,8 @@ def serialize_config(config: GlobalConfig) -> bytes:
     # Length-prefixed packets (0x80+) go back verbatim. Writers must place them
     # after every legacy packet: a legacy reader stops at the first id it does not
     # know, so with these last it still sees the whole config it understands.
-    for packet in config.length_prefixed_packets:
+    ordered = _order_panel_candidates(config.length_prefixed_packets)
+    for packet in sorted(ordered, key=lambda packet: packet.packet_type == PACKET_TYPE_STORE_BINDINGS):
         packet_data += packet.to_bytes()
 
     # Packets the parser could not read go back verbatim, after everything else for
@@ -699,8 +705,8 @@ def serialize_config(config: GlobalConfig) -> bytes:
 
     # Validate size (max 4096 bytes including wrapper and CRC)
     total_size = len(packet_data) + 2  # +2 for CRC
-    if total_size > 4096:
-        raise ValueError(f"Config size {total_size} bytes exceeds maximum 4096 bytes")
+    if total_size > MAX_CONFIG_SIZE:
+        raise ValueError(f"Config size {total_size} bytes exceeds maximum {MAX_CONFIG_SIZE} bytes")
 
     # Calculate CRC over packet data (excluding CRC itself)
     crc16 = calculate_config_crc(packet_data)

@@ -11,6 +11,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  claim-platform:
+    name: Native claim checks (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python-version: ["3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Verify the claim clock, native arithmetic, JSON storage, recovery and code input
+        run: >-
+          uv run --locked --no-default-groups --group test --extra cli
+          --python ${{ matrix.python-version }} python -m pytest -q --tb=short
+          tests/unit/sec2/test_claim_platform.py
+          tests/unit/sec2/test_sec2_keystore.py
+          tests/unit/sec2/test_claim_credentials.py
+          tests/unit/sec2/test_claim_recovery.py
+          tests/unit/sec2/test_sec2_claim.py::test_vector
+          tests/unit/sec2/test_sec2_claim.py::test_claim_requires_store_and_valid_selection_time
+          tests/unit/sec2/test_sec2_claim.py::test_password_reduction_uses_the_full_40_bytes
+          tests/unit/sec2/test_sec2_primitives.py
+          tests/unit/sec2/test_claim_input.py
+
   test:
     name: Test Suite (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest

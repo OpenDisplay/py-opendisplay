@@ -5,6 +5,8 @@ Compatible with the Open Display Config Builder web tool format.
 
 from __future__ import annotations
 
+import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -27,6 +29,8 @@ from .config import (
     WifiConfig,
 )
 from .panel_drive import LENGTH_PREFIXED_MIN_TYPE, LengthPrefixedPacket
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _renamed(fields: dict[str, Any], name: str, old_name: str, default: str = "0") -> Any:
@@ -71,6 +75,74 @@ def _parse_hex_bytes(value: str | int, size: int) -> bytes:
     return raw[:size].ljust(size, b"\x00")
 
 
+def _parse_encryption_key(value: object) -> bytes:
+    """Decode the 16-byte master key; absent, empty or zero (such as ``0x0``) means no key.
+
+    Unlike ``_parse_hex_bytes`` this never pads, truncates or falls back to zero: an all-zero key
+    turns encryption off. Spaces and colons are ignored, as in the CLI's ``--key``. The errors do
+    not repeat the value, which is a secret.
+    """
+    if value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0):
+        return bytes(16)
+    if not isinstance(value, str):
+        raise ValueError(f"security_config encryption_key must be a hex string, not {type(value).__name__}")
+    if re.fullmatch(r"\s*(?:0[xX])?0*\s*", value):
+        return bytes(16)
+    text = "".join(value.split()).replace(":", "")
+    if text[:2] in ("0x", "0X"):
+        text = text[2:]
+    if len(text) != 32:
+        raise ValueError(f"security_config encryption_key must be 32 hex characters (16 bytes), got {len(text)}")
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        raise ValueError("security_config encryption_key is not a hex string") from None
+
+
+def _system_config_from_json(fields: dict[str, Any]) -> SystemConfig:
+    """Read named hold fields or the Config Builder's original 15-byte blob."""
+    blob = _parse_hex_bytes(fields.get("reserved", "0x0"), 15)
+    raw_pins = fields.get("sleep_hold_pins", list(blob[:8]))
+    if not isinstance(raw_pins, list):
+        raise ValueError("sleep_hold_pins must be a list of GPIO slots")
+    system = SystemConfig(
+        ic_type=_parse_int(fields.get("ic_type", "0")),
+        communication_modes=_parse_int(fields.get("communication_modes", "0")),
+        device_flags=_parse_int(fields.get("device_flags", "0")),
+        pwr_pin=_parse_int(fields.get("pwr_pin", "0xff")),
+        reserved=blob[9:],
+        pwr_pin_2=_parse_int(fields.get("pwr_pin_2", "0xff")),
+        pwr_pin_3=_parse_int(fields.get("pwr_pin_3", "0xff")),
+        sleep_hold_pins=tuple(_parse_int(pin) for pin in raw_pins),
+        sleep_hold_high=_parse_int(fields.get("sleep_hold_high", blob[8])),
+    )
+    packed = system.pack_hold_and_reserved()
+    if any(blob) and packed[:9] != blob[:9]:
+        _LOGGER.warning("Ignoring hold bytes from system_config reserved blob in favor of named sleep hold fields")
+    return system
+
+
+def _system_config_to_json(system: SystemConfig) -> dict[str, Any]:
+    """Export system fields and include the Config Builder blob when populated."""
+    fields: dict[str, Any] = {
+        "ic_type": str(system.ic_type),
+        "communication_modes": f"0x{system.communication_modes:x}",
+        "device_flags": f"0x{system.device_flags:x}",
+        "pwr_pin": f"0x{system.pwr_pin:02x}",
+        "pwr_pin_2": f"0x{system.pwr_pin_2:02x}",
+        "pwr_pin_3": f"0x{system.pwr_pin_3:02x}",
+        "reserved": "0x0",
+    }
+    blob = system.pack_hold_and_reserved()
+    if any(blob):
+        pins = blob[:8] if len(system.reserved) > 6 else system.sleep_hold_pins
+        fields["sleep_hold_pins"] = list(pins)
+        fields["sleep_hold_high"] = blob[8]
+        # The Config Builder serializes the 15-byte field as unprefixed hex.
+        fields["reserved"] = blob.hex()
+    return fields
+
+
 _LAYOUT_FIELDS: tuple[str, ...] = (
     "frame_split",
     "frame_scan",
@@ -103,6 +175,32 @@ def _display_layout_fields(fields: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {name: _parse_int(fields.get(name, "0")) for name in _LAYOUT_FIELDS}
     out["reserved"] = _parse_hex_bytes(fields.get("reserved", "0x0"), 4)
     return out
+
+
+def _flash_tail_to_json(flash: FlashConfig) -> dict[str, str]:
+    """Export wire offsets 15–31 in the Config Builder's opaque field."""
+    tail = flash.reserved[3:20]
+    # The Config Builder reads bare hex in wire order. Keep the slot for the detect pin,
+    # even when we also name that byte, and retain the legacy spelling for all zeros.
+    fields = {"reserved": tail.ljust(17, b"\x00").hex() if any(tail) else "0x0"}
+    if flash.card_detect_pin:
+        fields["card_detect_pin"] = f"0x{flash.card_detect_pin:02x}"
+    return fields
+
+
+def _flash_tail_from_json(fields: dict[str, Any]) -> bytes:
+    """Decode wire offsets 12–31 from the Config Builder blob and named pins."""
+    spi_pins = bytes(_parse_int(fields.get(name, "0")) & 0xFF for name in ("miso_pin", "wp_pin", "hold_pin"))
+    reserved = "".join(str(fields.get("reserved", "0x0")).split())
+    blob = _parse_hex_bytes(reserved, 17)
+    if "card_detect_pin" not in fields:
+        return spi_pins + blob
+    detect = _parse_int(fields["card_detect_pin"]) & 0xFF
+    if reserved.lower() != "0x0" and detect != blob[0]:
+        _LOGGER.warning(
+            "Ignoring card detect byte from flash_config reserved blob in favor of named card_detect_pin field"
+        )
+    return spi_pins + bytes([detect]) + blob[1:]
 
 
 def _parse_unparsed_tail(value: object) -> bytes:
@@ -171,20 +269,11 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
     packets = []
 
     # System config (packet type 0x01 = 1)
-    sys = config.system
     packets.append(
         {
             "id": "1",  # Decimal string
             "name": "system_config",
-            "fields": {
-                "ic_type": str(sys.ic_type),
-                "communication_modes": f"0x{sys.communication_modes:x}",
-                "device_flags": f"0x{sys.device_flags:x}",
-                "pwr_pin": f"0x{sys.pwr_pin:02x}",
-                "pwr_pin_2": f"0x{sys.pwr_pin_2:02x}",
-                "pwr_pin_3": f"0x{sys.pwr_pin_3:02x}",
-                "reserved": "0x0",
-            },
+            "fields": _system_config_to_json(config.system),
         }
     )
 
@@ -478,6 +567,7 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
 
     # Flash configs (packet type 0x2b = 43)
     for flash in config.flash_configs:
+        miso_pin, wp_pin, hold_pin = flash.reserved[:3].ljust(3, b"\x00")
         packets.append(
             {
                 "id": "43",
@@ -495,11 +585,10 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
                     "power_on_delay_ms": f"0x{flash.power_on_delay_ms:x}",
                     "power_off_delay_ms": f"0x{flash.power_off_delay_ms:x}",
                     "mode": f"0x{flash.mode:x}",
-                    # model: reserved[0..2]
-                    "miso_pin": f"0x{flash.reserved[0]:02x}",
-                    "wp_pin": f"0x{flash.reserved[1]:02x}",
-                    "hold_pin": f"0x{flash.reserved[2]:02x}",
-                    "reserved": "0x0",
+                    "miso_pin": f"0x{miso_pin:02x}",
+                    "wp_pin": f"0x{wp_pin:02x}",
+                    "hold_pin": f"0x{hold_pin:02x}",
+                    **_flash_tail_to_json(flash),
                 },
             }
         )
@@ -589,15 +678,7 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
         fields = packet.get("fields", {})
 
         if packet_id == 1:  # 0x01 = system_config
-            system = SystemConfig(
-                ic_type=_parse_int(fields.get("ic_type", "0")),
-                communication_modes=_parse_int(fields.get("communication_modes", "0")),
-                device_flags=_parse_int(fields.get("device_flags", "0")),
-                pwr_pin=_parse_int(fields.get("pwr_pin", "0xff")),
-                reserved=bytes(15),  # Fixed size
-                pwr_pin_2=_parse_int(fields.get("pwr_pin_2", "0xff")),
-                pwr_pin_3=_parse_int(fields.get("pwr_pin_3", "0xff")),
-            )
+            system = _system_config_from_json(fields)
 
         elif packet_id == 2:  # 0x02 = manufacturer_data
             manufacturer = ManufacturerData(
@@ -740,14 +821,9 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
             )
 
         elif packet_id == 39:  # 0x27 = security_config
-            key_hex = fields.get("encryption_key", "")
-            try:
-                key = bytes.fromhex(key_hex) if key_hex else b"\x00" * 16
-            except ValueError:
-                key = b"\x00" * 16
             security_config = SecurityConfig(
                 encryption_enabled=_parse_int(fields.get("encryption_enabled", "0")),
-                encryption_key=key[:16].ljust(16, b"\x00"),
+                encryption_key=_parse_encryption_key(fields.get("encryption_key")),
                 session_timeout_seconds=_parse_int(fields.get("session_timeout_seconds", "0")),
                 flags=_parse_int(fields.get("flags", "0")),
                 reset_pin=_parse_int(fields.get("reset_pin", "0xff")),
@@ -822,11 +898,7 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
                     power_on_delay_ms=_parse_int(fields.get("power_on_delay_ms", "0")),
                     power_off_delay_ms=_parse_int(fields.get("power_off_delay_ms", "0")),
                     mode=_parse_int(fields.get("mode", "0")),
-                    # miso_pin / wp_pin / hold_pin are reserved[0..2] in the model
-                    reserved=bytes(
-                        _parse_int(fields.get(name, "0")) & 0xFF for name in ("miso_pin", "wp_pin", "hold_pin")
-                    )
-                    + bytes(17),
+                    reserved=_flash_tail_from_json(fields),
                 )
             )
 

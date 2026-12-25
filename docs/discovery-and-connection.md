@@ -31,10 +31,26 @@ async with opendisplay.connect(host=info.host, port=info.port) as dev:
     await dev.display.show(image)
 ```
 
-TLS-PSK is supported for firmware 3.0 devices: the pre-shared key is derived from the device's
-master key. Connect with `tls=True` (the mDNS `tls` TXT flag tells you a device offers it) and pass
-`psk=` when it is not derivable from a key you hold. Note that firmware 3.0 claiming, sessions and
-key changes currently run over Bluetooth only — TLS with a firmware 3.0 key is not supported yet.
+An encrypted or claimed display serves LAN over TLS-PSK instead (the mDNS `tls` TXT flag says so).
+Connect with `tls=True` and the display's key; the pre-shared key is derived from it, or pass your own
+as `psk=`.
+
+- **Claimed firmware 3.0 display:** the derivation also needs the display's 8-byte UID, which mDNS does
+  not carry. Pass `uid=` with a `DeviceKey` or a `key_store=` that holds the owner key. Read the UID
+  once over Bluetooth from `dev.security.status.uid`; new claims store it in the index `uid:<16 hex digits>`.
+  If the store keeps the key under the display's Bluetooth address, `mac=info.mac` finds the key and
+  the UID instead. A missing or contradicting UID raises `Sec2Error` before connecting.
+- **Encrypted firmware 2.x display:** pass a `LegacyKey`. Plain bytes without a known UID are also taken
+  as a 2.x key.
+
+```python
+async with opendisplay.connect(
+    host=info.host, port=info.port, tls=True, key_store=store, uid=bytes.fromhex("000102aabbccddff")
+) as dev:
+    await dev.display.show(image)
+```
+
+Claiming and key changes run over Bluetooth only.
 
 The CLI scans LAN devices with `opendisplay scan --lan`.
 
@@ -103,7 +119,7 @@ While a display redraws its panel it goes silent: no advertisements, and command
 the refresh ends. A colour (Spectra) panel takes about 30 s. This is the firmware's design, so the
 library waits for it:
 
-- After the library itself makes the panel redraw (a config write, `reboot()`, the end of a claim,
+- After the library itself makes the panel redraw (a config write, `reboot()`, leaving legacy claim mode,
   a key rotation while the key is shown on screen), the next replies, scans and connects to that
   display wait up to 60 s for it, in the same process. A command is never sent twice: the firmware
   answers it after the refresh. Waiting ends as soon as the display answers.

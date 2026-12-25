@@ -19,29 +19,19 @@ class NeedKeyChoice:
 
 
 @dataclass(frozen=True)
-class NeedGesture:
-    """The user must act on the device; answer ``None`` once done.
+class NeedClaimSelection:
+    """Select this display over BLE (True) or stop (False). Selection is never saved."""
 
-    ``gesture`` is ``"claim_mode"``: power-cycle it twice quickly to enter claim mode; or
-    ``"button_hold"`` (a display with a button, firmware 3.5): hold its button for about 5 seconds
-    and let go. The run keeps the link open for the hold, which resets the display into claim mode.
-    """
-
-    gesture: str = "claim_mode"
-    kind: ClassVar[str] = "gesture"
+    uid: str
+    kind: ClassVar[str] = "claim_selection"
 
 
 @dataclass(frozen=True)
 class NeedClaimCode:
-    """The six-digit code the display shows; answer it as typed. ``retry``: the last one was wrong.
+    """The six-digit code the display shows; answer it as typed. ``retry``: the last one was wrong."""
 
-    ``accept_hold``: the claim completes only after the user holds the display's button again,
-    once the code is entered; the run waits up to a minute for it.
-    """
-
-    has_panel: bool = True
+    remaining_s: float = 0.0
     retry: bool = False
-    accept_hold: bool = False
     kind: ClassVar[str] = "claim_code"
 
 
@@ -59,7 +49,8 @@ class NeedConfirmation:
     """A yes/no before going on; ``False`` stops the run (it asks again when run next).
 
     ``reason`` is one of ``untested_panel`` (drive data nobody has seen draw), ``no_rollback`` (a
-    BG22 install: no old image to return to), ``panel_ok`` (does the test pattern look right).
+    BG22 install: no old image to return to), ``quarantine`` (ready to retry after waiting or
+    cycling power), ``panel_ok`` (does the test pattern look right).
     """
 
     reason: str
@@ -121,7 +112,7 @@ class NeedConfig:
 
 Request = (
     NeedKeyChoice
-    | NeedGesture
+    | NeedClaimSelection
     | NeedClaimCode
     | NeedPanelChoice
     | NeedConfirmation
@@ -135,7 +126,7 @@ _KINDS: dict[str, type[Any]] = {
     cls.kind: cls
     for cls in (
         NeedKeyChoice,
-        NeedGesture,
+        NeedClaimSelection,
         NeedClaimCode,
         NeedPanelChoice,
         NeedConfirmation,

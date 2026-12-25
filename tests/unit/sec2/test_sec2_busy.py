@@ -5,13 +5,14 @@ from __future__ import annotations
 import secrets
 
 import pytest
-from refdevice import RefDevice
+from refdevice import ClaimPeer, RefDevice
 
 import opendisplay
 from opendisplay import redraw
 from opendisplay.sec2 import wire
+from opendisplay.sec2.claim import claim_time
 from opendisplay.sec2.errors import RateLimitedError, Sec2BusyError
-from opendisplay.sec2.keystore import MemoryKeyStore
+from opendisplay.sec2.keystore import JsonFileKeyStore, MemoryKeyStore
 
 NAME = "OD4064C9"
 
@@ -73,14 +74,13 @@ async def test_rate_limited_is_never_retried(slept: list[float]) -> None:
     assert device.handshake_starts == 1 and slept == []
 
 
-async def test_busy_begin_is_retried(slept: list[float]) -> None:
-    device = RefDevice(claim_mode=True)
-    device.busy_replies = 1
+async def test_busy_claim_needs_a_fresh_selection(tmp_path, slept: list[float]) -> None:
+    device = ClaimPeer()
+    device.refuse = 5
+    async with opendisplay.connect(transport=device, key_store=JsonFileKeyStore(tmp_path / "keys.json")) as dev:
+        flow = await dev.security.claim(selected_at=claim_time())
+        from opendisplay.sec2.errors import Sec2Error
 
-    async with opendisplay.connect(transport=device, key_store=MemoryKeyStore()) as dev:
-        flow = await dev.security.claim()
-        await flow.begin()
-        code = await flow.exchange_nonces()
-        await flow.confirm(code.display)
-
-    assert device.claimed and slept == [10.0]
+        with pytest.raises(Sec2Error, match="BUSY"):
+            await flow.start()
+    assert device.events == ["start"] and not slept

@@ -6,11 +6,16 @@ must survive a binary -> JSON -> binary round-trip instead of being zeroed.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import logging
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from test_device_upload_flow import _FakeConnection
 
+from opendisplay import OpenDisplayDevice
 from opendisplay.models.config import (
     BinaryInputs,
     DisplayConfig,
@@ -18,12 +23,34 @@ from opendisplay.models.config import (
     GlobalConfig,
     ManufacturerData,
     PowerOption,
+    SecurityConfig,
     SystemConfig,
     TouchController,
 )
 from opendisplay.models.config_json import config_from_json, config_to_json
-from opendisplay.protocol.config_parser import _parse_power_option
-from opendisplay.protocol.config_serializer import serialize_config, serialize_power_option
+from opendisplay.protocol.config_parser import _parse_power_option, parse_config_response
+from opendisplay.protocol.config_serializer import (
+    calculate_config_crc,
+    serialize_config,
+    serialize_power_option,
+    serialize_system_config,
+)
+
+# SystemConfig packet bodies from Firmware_Unified/presets/generated/simple_config_presets.json.
+_E1003_SYSTEM = bytes.fromhex("02000100ff27260b150e000000000000000000000000")
+_E1001_SYSTEM = bytes.fromhex("02000101ff100e000000000000000000000000000000")
+# Exercise both unused markers, an active last slot, and a nonzero reserved tail.
+_SPARSE_SYSTEM = bytes.fromhex("02000100ff27ff150000000005840001020304050000")
+# Firmware ignores bit 7 when that slot is unused. The library must still preserve it.
+_UNUSED_SLOT_MASK_SYSTEM = bytes.fromhex("02000100ff2700000000000000800000000000000000")
+
+
+@pytest.fixture(
+    params=[_E1003_SYSTEM, _E1001_SYSTEM, _SPARSE_SYSTEM, _UNUSED_SLOT_MASK_SYSTEM],
+    ids=["E1003", "E1001", "sparse", "unused-slot-mask"],
+)
+def hold_pins_payload(request: pytest.FixtureRequest) -> bytes:
+    return request.param
 
 
 def _base_config(**overrides) -> GlobalConfig:
@@ -86,6 +113,244 @@ def _display() -> DisplayConfig:
         row_order=2,
         reserved=bytes(range(1, 5)),
     )
+
+
+def _with_system_payload(payload: bytes) -> bytes:
+    blob = bytearray(serialize_config(_base_config(displays=[_display()])))
+    assert blob[3:5] == b"\x00\x01"
+    blob[5:27] = payload
+    blob[-2:] = calculate_config_crc(blob[:-2]).to_bytes(2, "little")
+    return bytes(blob)
+
+
+def test_system_hold_pins_binary_roundtrip(hold_pins_payload: bytes) -> None:
+    blob = _with_system_payload(hold_pins_payload)
+
+    config = parse_config_response(blob)
+    assert serialize_config(config) == blob
+    assert config.system == SystemConfig.from_bytes(hold_pins_payload)
+    assert config.system.sleep_hold_pins == tuple(hold_pins_payload[5:13])
+    assert config.system.sleep_hold_high == hold_pins_payload[13]
+    assert config.system.reserved == hold_pins_payload[14:20]
+
+
+def test_system_hold_pins_json_roundtrip(hold_pins_payload: bytes) -> None:
+    config = parse_config_response(_with_system_payload(hold_pins_payload))
+    exported = config_to_json(config)
+
+    assert serialize_system_config(config_from_json(exported).system) == hold_pins_payload
+    fields = exported["packets"][0]["fields"]
+    assert fields["reserved"] == hold_pins_payload[5:20].hex()
+    assert fields["sleep_hold_pins"] == list(hold_pins_payload[5:13])
+    assert fields["sleep_hold_high"] == hold_pins_payload[13]
+
+
+async def test_system_hold_pins_survive_device_read_modify_write(hold_pins_payload: bytes) -> None:
+    blob = _with_system_payload(hold_pins_payload)
+    read_reply = b"\x00\x40\x00\x00" + len(blob).to_bytes(2, "little") + blob
+    connection = _FakeConnection([read_reply, b"\x00\x41"])
+    device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
+    device._attach(connection)
+
+    config = await device.interrogate()
+    await device.write_config(replace(config, system=replace(config.system, pwr_pin=23)))
+
+    changed = hold_pins_payload[:4] + b"\x17" + hold_pins_payload[5:]
+    assert connection.written == [b"\x00\x40", b"\x00\x41" + _with_system_payload(changed)]
+
+
+def test_system_hold_pins_import_from_config_builder(hold_pins_payload: bytes) -> None:
+    # The Config Builder exports the old 15-byte field as unprefixed wire-order hex.
+    exported = config_to_json(_base_config(displays=[_display()]))
+    exported["packets"][0]["fields"] = {
+        "ic_type": "0x2",
+        "communication_modes": "0x1",
+        "device_flags": hex(hold_pins_payload[3]),
+        "pwr_pin": "0xff",
+        "reserved": hold_pins_payload[5:20].hex().upper(),
+        "pwr_pin_2": "0x0",
+        "pwr_pin_3": "0x0",
+    }
+
+    assert serialize_system_config(config_from_json(exported).system) == hold_pins_payload
+
+
+@pytest.mark.parametrize(
+    "reserved_fields",
+    [{}, {"reserved": "0x0"}, {"reserved": "00" * 15}],
+    ids=["no-blob", "legacy-zero", "zero-blob"],
+)
+def test_system_hold_pins_import_from_named_preset_fields(
+    reserved_fields: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    exported = config_to_json(_base_config(displays=[_display()]))
+    exported["packets"][0]["fields"] = {
+        "ic_type": 2,
+        "communication_modes": 1,
+        "device_flags": 0,
+        "pwr_pin": 255,
+        "pwr_pin_2": 0,
+        "pwr_pin_3": 0,
+        "sleep_hold_pins": [39, 38, 11, 21, 14],
+        "sleep_hold_high": 0,
+        **reserved_fields,
+    }
+
+    assert serialize_system_config(config_from_json(exported).system) == _E1003_SYSTEM
+    assert not caplog.records
+
+
+def test_system_hold_pins_named_fields_can_edit_combined_json(caplog: pytest.LogCaptureFixture) -> None:
+    config = parse_config_response(_with_system_payload(_SPARSE_SYSTEM))
+    exported = config_to_json(config)
+    fields = exported["packets"][0]["fields"]
+    fields["sleep_hold_pins"] = [7, 16]
+    fields["sleep_hold_high"] = "0x2"
+
+    expected = _SPARSE_SYSTEM[:5] + bytes([7, 16]) + bytes(6) + b"\x02" + _SPARSE_SYSTEM[14:]
+    assert serialize_system_config(config_from_json(exported).system) == expected
+    assert caplog.record_tuples == [
+        (
+            "opendisplay.models.config_json",
+            logging.WARNING,
+            "Ignoring hold bytes from system_config reserved blob in favor of named sleep hold fields",
+        )
+    ]
+
+
+def test_system_hold_pins_matching_named_fields_and_blob_do_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+    config = parse_config_response(_with_system_payload(_E1001_SYSTEM))
+    exported = config_to_json(config)
+    exported["packets"][0]["fields"]["sleep_hold_pins"] = [16, 14]
+
+    assert serialize_system_config(config_from_json(exported).system) == _E1001_SYSTEM
+    assert not caplog.records
+
+
+def test_system_hold_pins_json_without_hold_fields() -> None:
+    config = _base_config(displays=[_display()])
+    exported = config_to_json(config)
+    exported["packets"][0]["fields"] = {"pwr_pin": "0xff", "reserved": "0x0"}
+
+    expected = bytes.fromhex("00000000ff000000000000000000000000000000ffff")
+    assert serialize_system_config(config_from_json(exported).system) == expected
+    assert serialize_system_config(config.system) == expected
+
+
+def test_system_hold_pins_empty_json_matches_release() -> None:
+    config = _base_config(displays=[_display()])
+    release_packet = {
+        "id": "1",
+        "name": "system_config",
+        "fields": {
+            "ic_type": "0",
+            "communication_modes": "0x0",
+            "device_flags": "0x0",
+            "pwr_pin": "0xff",
+            "pwr_pin_2": "0xff",
+            "pwr_pin_3": "0xff",
+            "reserved": "0x0",
+        },
+    }
+    assert json.dumps(config_to_json(config)["packets"][0]) == json.dumps(release_packet)
+
+    # Device reads have eight zero slots and a six-byte zero tail.
+    parsed = parse_config_response(serialize_config(config))
+    assert json.dumps(config_to_json(parsed)["packets"][0]) == json.dumps(release_packet)
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [b"\xff" * 8 + bytes(7), bytes(8) + b"\x80" + bytes(6), bytes(14) + b"\x01"],
+    ids=["ff-slots", "mask-only", "tail-only"],
+)
+def test_system_hold_pins_export_preserves_nonzero_blob_without_active_pins(blob: bytes) -> None:
+    payload = _E1003_SYSTEM[:5] + blob + _E1003_SYSTEM[20:]
+    config = parse_config_response(_with_system_payload(payload))
+    exported = config_to_json(config)
+    fields = exported["packets"][0]["fields"]
+
+    assert fields["reserved"] == blob.hex()
+    assert fields["sleep_hold_pins"] == list(blob[:8])
+    assert fields["sleep_hold_high"] == blob[8]
+    assert serialize_system_config(config_from_json(exported).system) == payload
+
+
+@pytest.mark.parametrize("extra", [b"", b"\xaa\xbb"], ids=["15-bytes", "17-bytes"])
+def test_system_hold_pins_accept_legacy_reserved_blob(extra: bytes) -> None:
+    config = _base_config(displays=[_display()])
+    blob = _SPARSE_SYSTEM[5:20]
+    config.system = SystemConfig(0, 0, 0, 0xFF, blob + extra)
+    expected = bytes.fromhex("00000000ff") + blob + b"\xff\xff"
+
+    assert serialize_system_config(config.system) == expected
+    exported = config_to_json(config)
+    fields = exported["packets"][0]["fields"]
+    assert fields["reserved"] == blob.hex()
+    assert fields["sleep_hold_pins"] == list(blob[:8])
+    assert fields["sleep_hold_high"] == blob[8]
+    assert serialize_system_config(config_from_json(exported).system) == expected
+
+
+@pytest.mark.parametrize("slots", [bytes(8), b"\xff" * 8, b"\x00\xff" * 4])
+@pytest.mark.parametrize("legacy", [bytes(15), _SPARSE_SYSTEM[5:20]])
+def test_legacy_reserved_replaces_unused_slots(slots: bytes, legacy: bytes) -> None:
+    config = parse_config_response(_with_system_payload(_SPARSE_SYSTEM[:5] + slots + bytes(9)))
+    config.system = replace(config.system, reserved=legacy)
+    expected = _SPARSE_SYSTEM[:5] + legacy + bytes(2)
+    assert serialize_system_config(config.system) == expected
+    assert serialize_system_config(config_from_json(config_to_json(config)).system) == expected
+
+
+def test_legacy_reserved_may_match_active_holds() -> None:
+    system = SystemConfig.from_bytes(_SPARSE_SYSTEM)
+    assert serialize_system_config(replace(system, reserved=_SPARSE_SYSTEM[5:14])) == _SPARSE_SYSTEM[:14] + bytes(8)
+
+
+@pytest.mark.parametrize("reserved", [b"", bytes(range(1, 7))], ids=["empty", "six-byte-tail"])
+def test_system_hold_pins_write_zero_pads_short_constructor_tuple(reserved: bytes) -> None:
+    system = SystemConfig(0, 0, 0, 0xFF, reserved=reserved, sleep_hold_pins=(39, 38), sleep_hold_high=0x02)
+    expected = bytes.fromhex("00000000ff272600000000000002") + reserved.ljust(6, b"\x00") + b"\xff\xff"
+
+    assert system.sleep_hold_pins == (39, 38)
+    assert serialize_system_config(system) == expected
+    assert SystemConfig.from_bytes(expected).sleep_hold_pins == (39, 38, 0, 0, 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("size", [7, 15, 17])
+@pytest.mark.parametrize(("pins", "high"), [((39,), 0), ((), 0x80)], ids=["active-slot", "mask"])
+def test_system_hold_pins_reject_ambiguous_legacy_reserved(size: int, pins: tuple[int, ...], high: int) -> None:
+    config = _base_config(displays=[_display()])
+    config.system = replace(config.system, reserved=bytes(size), sleep_hold_pins=pins, sleep_hold_high=high)
+
+    with pytest.raises(ValueError, match="legacy reserved bytes are ambiguous"):
+        serialize_system_config(config.system)
+    with pytest.raises(ValueError, match="legacy reserved bytes are ambiguous"):
+        config_to_json(config)
+
+
+@pytest.mark.parametrize(
+    ("pins", "high", "error"),
+    [
+        ((1,) * 9, 0, "at most 8 slots"),
+        ((-1,), 0, "bytes must be in range"),
+        ((256,), 0, "bytes must be in range"),
+        ((1,), -1, "uint8 mask"),
+        ((1,), 0x100, "uint8 mask"),
+    ],
+)
+def test_system_hold_pins_reject_invalid_slots(pins: tuple[int, ...], high: int, error: str) -> None:
+    config = _base_config(displays=[_display()])
+    exported = config_to_json(config)
+    exported["packets"][0]["fields"].update(sleep_hold_pins=list(pins), sleep_hold_high=high)
+
+    with pytest.raises(ValueError, match=error):
+        config_from_json(exported)
+    config.system = replace(config.system, reserved=b"", sleep_hold_pins=pins, sleep_hold_high=high)
+    with pytest.raises(ValueError, match=error):
+        serialize_system_config(config.system)
+    with pytest.raises(ValueError, match=error):
+        config_to_json(config)
 
 
 def _binary_input() -> BinaryInputs:
@@ -210,6 +475,17 @@ def test_touch_enable_pin_and_flash_spi_pins_survive_json_roundtrip() -> None:
     assert back.touch_controllers[0].reserved[0] == 0x2A
     assert back.flash_configs[0].reserved[:3] == bytes([0x0B, 0x0C, 0x0D])
     assert serialize_config(back) == serialize_config(cfg)
+
+
+def test_import_and_serialization_are_quiet_with_excess_flash_records(caplog: pytest.LogCaptureFixture) -> None:
+    records = [dataclasses.replace(_flash(), instance_number=i, flash_ic_type=1, flags=0) for i in (2, 0, 1)]
+    config = _base_config(displays=[_display()], flash_configs=records)
+
+    imported = config_from_json(config_to_json(config))
+
+    assert imported.flash_configs == records
+    assert serialize_config(imported) == serialize_config(config)
+    assert not caplog.messages
 
 
 def test_toolbox_field_names_import() -> None:
@@ -372,3 +648,80 @@ def test_the_new_name_wins_when_both_are_present() -> None:
 
     assert config.binary_inputs[0].input_flags == _binary_input().input_flags
     assert config.binary_inputs[0].reserved_pins == _binary_input().reserved_pins
+
+
+# ─── The encryption key (0x27) ───────────────────────────────────────────────
+
+_KEY = bytes(range(0xA0, 0xB0))
+
+
+def _exported_with_key(key: object) -> dict:
+    security = SecurityConfig(
+        encryption_enabled=1, encryption_key=_KEY, session_timeout_seconds=0, flags=0, reset_pin=0xFF
+    )
+    exported = config_to_json(replace(_base_config(displays=[_display()]), security_config=security))
+    assert _packet(exported, "39")["encryption_key"] == _KEY.hex()
+    _packet(exported, "39")["encryption_key"] = key
+    return exported
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _KEY.hex(),
+        _KEY.hex().upper(),  # the Config Builder, for a key read from a device
+        "0x" + _KEY.hex(),
+        "0X" + _KEY.hex().upper(),
+        f" {_KEY.hex(' ')}\n",  # the Config Builder keeps the field as typed
+        _KEY.hex(":"),
+    ],
+)
+def test_encryption_key_is_read_in_every_spelling(text: str) -> None:
+    security = config_from_json(_exported_with_key(text)).security_config
+
+    assert security is not None
+    assert security.encryption_key == _KEY
+    assert security.encryption_enabled_flag is True
+
+
+@pytest.mark.parametrize("value", [None, "", " ", "0x", "0", "0x0", "0x00", 0, "0" * 32, "0x" + "0" * 32])
+def test_empty_or_zero_encryption_key_means_no_key(value: object) -> None:
+    security = config_from_json(_exported_with_key(value)).security_config
+
+    assert security is not None
+    assert security.encryption_key == bytes(16)
+
+
+def test_absent_encryption_key_means_no_key() -> None:
+    exported = _exported_with_key("")
+    del _packet(exported, "39")["encryption_key"]
+
+    security = config_from_json(exported).security_config
+
+    assert security is not None
+    assert security.encryption_key == bytes(16)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("zz" + _KEY.hex()[2:], "not a hex string"),
+        (_KEY.hex()[:-2], "got 30"),
+        (_KEY.hex()[:-1], "got 31"),
+        (_KEY.hex() + "b0", "got 34"),
+        ("0x1", "got 1"),
+        (int.from_bytes(_KEY), "not int"),
+        (list(_KEY), "not list"),
+        (False, "not bool"),
+        (0.0, "not float"),
+        (":", "got 0"),
+        ("0x:", "got 0"),
+    ],
+)
+def test_malformed_encryption_key_is_rejected_without_repeating_it(value: object, message: str) -> None:
+    """It must not become the all-zero key: that turns encryption off."""
+    with pytest.raises(ValueError, match=f"encryption_key .*{message}$") as exc:
+        config_from_json(_exported_with_key(value))
+
+    assert str(value) not in str(exc.value)
+    assert exc.value.__cause__ is None

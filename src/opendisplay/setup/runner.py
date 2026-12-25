@@ -7,8 +7,7 @@ asking for a wired install, resumed after the device was updated some other way,
 image confirm) are remembered as done.
 
 A claim code is confirmed on the link that asked for it: the run holds that link open across the
-``NeedClaimCode`` request, and across a ``NeedGesture`` for a button hold, which must happen while
-a link is open. A saved run does not keep it; resumed, it starts the claim again.
+``NeedClaimCode`` request. A saved run does not keep it; resuming requires a new selection.
 
 Secrets never enter the saved run: the backup goes to the caller's ``backup_sink`` as it is, and
 the run keeps a copy without secrets to configure the device from if its config is lost.
@@ -16,6 +15,7 @@ the run keeps a copy without secrets to configure the device from if its config 
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -28,6 +28,8 @@ from epaper_dithering import DitherMode
 from PIL import Image, ImageDraw
 
 from .. import redraw
+from ..device.api import Device
+from ..device.config_write import warn_flash_config_counts
 from ..display_palettes import IDEAL_PALETTE_FILES, load_palette_file
 from ..exceptions import OpenDisplayError
 from ..firmware import smp
@@ -42,7 +44,9 @@ from ..models.firmware import FirmwareVersion
 from ..models.firmware_form import config_for_firmware
 from ..panels import PanelDatabase, apply_migration, plan_migration, plan_move
 from ..protocol.config_serializer import serialize_config
-from ..sec2.errors import ClaimNotAcceptedError, Sec2CodeMismatchError
+from ..sec2.claim import ClaimFlow, InvalidClaimCode, claim_time
+from ..sec2.errors import ClaimQuarantinedError
+from ..sec2.wire import DFLAG_HOLD, SecState
 from . import requests as rq
 from .configure import strip_secrets, write_and_verify
 from .planner import Step, plan_setup
@@ -54,7 +58,6 @@ INSTALL_URL: Final = "https://opendisplay.org/firmware/install/"
 RELEASES_URL: Final = "https://github.com/OpenDisplay/Firmware_Unified/releases/tag/"
 _REBOOT_ALLOWANCE_S: Final = 180.0
 _MAX_STEPS: Final = 24
-_HOLD_SETTLE_S: Final = 15.0  # a button hold answered as done: the reset that drops the link follows
 _FORMAT: Final = 1
 _USB_SERIAL_DFU: Final = "adafruit-serial-dfu"
 _REMEMBERED: Final = frozenset({Step.BACK_UP, Step.CONFIRM_IMAGE, Step.VERIFY_PANEL, Step.SECRETS})
@@ -130,7 +133,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self._panel: int | None = None
         self._accepted: set[str] = set()
         self._claim_code: str | None = None
-        self._claim_retry = False
+        self._selection: tuple[str, float] | None = None
         self._live: tuple[AsyncExitStack, Any] | None = None  # the claim link and its device
         self._live_flow: Any = None
         self._stop_pending = False
@@ -145,6 +148,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         self.notes: tuple[str, ...] = ()
         #: Called with each step just before it runs (a step that pauses runs again on resume).
         self.on_step: Callable[[Step], None] | None = None
+        #: Optional live UI for selection, input and verification on this step's connection.
+        self.on_claim: Callable[[ClaimFlow], Awaitable[None]] | None = None
         #: Called with the percentage (0-100) of an install over USB sent so far.
         self.on_progress: Callable[[float], None] | None = None
 
@@ -201,7 +206,6 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 "board": self._board,
                 "panel": self._panel,
                 "accepted": sorted(self._accepted),
-                "claim_retry": self._claim_retry,
                 "pending": rq.to_dict(self.pending) if self.pending is not None else None,
                 "stopped": self.stopped,
                 "stop_pending": self._stop_pending,
@@ -246,8 +250,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         run._board = doc["board"]
         run._panel = doc["panel"]
         run._accepted = set(doc["accepted"])
-        run._claim_retry = doc["claim_retry"]
-        run.pending = rq.from_dict(doc["pending"]) if doc["pending"] is not None else None
+        if doc["pending"] and doc["pending"]["kind"] not in ("gesture", "claim_code", "claim_selection"):
+            run.pending = rq.from_dict(doc["pending"])
         run.stopped = doc["stopped"]
         run._stop_pending = doc["stop_pending"]
         run._verify_owed = doc.get("verify_owed", False)
@@ -263,6 +267,8 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         Raises:
             ValueError: ``request`` is not the pending one.
         """
+        if isinstance(request, (rq.NeedClaimSelection, rq.NeedClaimCode)) and request is not self.pending:
+            raise ValueError("Stale claim response")
         if request is None or request != self.pending:
             raise ValueError(f"{request!r} is not the pending request ({self.pending!r})")
         self.pending = None
@@ -272,6 +278,11 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             self._board = str(value)
         elif isinstance(request, rq.NeedPanelChoice):
             self._panel = int(value)
+        elif isinstance(request, rq.NeedClaimSelection):
+            if value is True:
+                self._selection = (request.uid, claim_time())
+            else:
+                self.stopped, self._stop_pending = "claim_selection", True
         elif isinstance(request, rq.NeedClaimCode):
             self._claim_code = str(value)
         elif isinstance(request, rq.NeedUsbPort):
@@ -290,7 +301,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                     self._done.add(Step.VERIFY_PANEL)
             else:
                 self.stopped, self._stop_pending = request.reason, True
-        # NeedGesture and NeedWiredInstall need no value: the device shows what was done.
+        # NeedWiredInstall needs no value: the device shows what was done.
 
     # ── running ──────────────────────────────────────────────────────────────
 
@@ -308,13 +319,28 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             self._stop_pending = False
             return None
         self.stopped = None
-        await self._finish_claim()
+        if self._live:
+            retry = await self._finish_claim()
+            if retry:
+                self.pending = retry
+                return retry
         last: Step | None = None
+        step: Step | None
         for _ in range(_MAX_STEPS):
             async with AsyncExitStack() as stack:
-                dev = await stack.enter_async_context(device_factory())
-                step, request = await self._next(dev, stack.aclose)
-                if isinstance(request, rq.NeedClaimCode) or request == rq.NeedGesture("button_hold"):
+                if self._selection is not None:
+                    uid, selected = self._selection
+                    self._selection = None
+                    connection = device_factory()
+                    if isinstance(connection, Device):
+                        connection.select_claim(selected, bytes.fromhex(uid))
+                    dev = await stack.enter_async_context(connection)
+                    step = Step.CLAIM
+                    request = await self._claim(dev, uid, selected)
+                else:
+                    dev = await self._open_for_step(stack, device_factory)
+                    step, request = await self._next(dev, stack.aclose)
+                if isinstance(request, rq.NeedClaimCode):
                     self._live = (stack.pop_all(), dev)
             if step is None or request is not None:
                 self.pending = request
@@ -323,6 +349,24 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
                 raise SetupError(f"The step '{step.value}' did not take; the device still needs it")
             last = step
         raise SetupError("The setup did not finish within its step limit")
+
+    async def _open_for_step(self, stack: AsyncExitStack, device_factory: DeviceFactory) -> Any:
+        """Allow one reconnect if the claim is still finishing when a panel check is due."""
+        for attempt in range(2):
+            dev = await stack.enter_async_context(device_factory())
+            status = dev.security.status
+            if not (
+                self._verify_owed
+                and Step.VERIFY_PANEL not in self._done
+                and status is not None
+                and status.claim_mode
+                and status.state == SecState.CLAIMED
+            ):
+                return dev
+            await stack.aclose()
+            if attempt == 0:
+                await asyncio.sleep(1)  # firmware keeps claim mode active for a 500 ms flush
+        raise SetupError("The display is still leaving claim mode. Resume setup after it restarts to check the panel.")
 
     async def _next(self, dev: Any, close: Callable[[], Awaitable[None]]) -> tuple[Step | None, rq.Request | None]:
         """Plan from the device and perform the first step not done: (step, request)."""
@@ -339,9 +383,17 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         )
         self.notes = plan.notes
         steps = plan.steps
+        # Firmware 3.0 refuses both over LAN: say so before an earlier step changes the display.
+        if not legacy and dev.security.over_lan and {Step.CLAIM, Step.ROTATE_KEY} & set(steps):
+            raise SetupError(
+                "This setup claims the display or replaces its 2.x key, which runs over Bluetooth only. "
+                "Connect to the display over Bluetooth and run the setup again."
+            )
         if self._verify_owed and Step.VERIFY_PANEL not in steps and Step.VERIFY_PANEL not in self._done:
-            # Once configured, the device no longer plans the check of the config this run wrote.
-            steps = (Step.VERIFY_PANEL, *(steps or (Step.DONE,)))
+            # HOLD skips the setup screen. Keep the check owed until we can draw a pattern
+            # after claiming or leaving claim mode without a key.
+            if not (status is not None and status.claim_mode and status.dflags & DFLAG_HOLD):
+                steps = (Step.VERIFY_PANEL, *(steps or (Step.DONE,)))
         if not steps:
             if "claim_choice" in plan.notes:
                 return None, rq.NeedKeyChoice()
@@ -377,7 +429,10 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         if step is Step.VERIFY_PANEL:
             return await self._verify(dev)
         if step is Step.CLAIM:
-            return await self._claim(dev)
+            status = dev.security.status
+            if not status:
+                raise SetupError("Compatible SEC2 firmware required")
+            return rq.NeedClaimSelection(status.uid.hex())
         if step is Step.ROTATE_KEY:
             await dev.security.rotate_key()
             return None
@@ -498,7 +553,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
 
         The first boot stores an install-time config and skips claim mode (Firmware_Unified 3.4,
         ``factory_config``), so the display comes back configured. Only for a run that uses it
-        without a key (claiming needs claim mode), from the backup planned for the release's
+        without a key, from the backup planned for the release's
         firmware, and never with drive data the user has not accepted yet: then the install goes
         without it and the 3.0 steps configure it over Bluetooth, as before.
         """
@@ -519,6 +574,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         except ValueError as err:
             _LOGGER.warning("The config is not installed with the firmware (%s); it is written afterwards", err)
             return packages, False
+        warn_flash_config_counts(config)
         return [*packages[:-1], last], True
 
     async def _image(self, name: str) -> bytes:
@@ -538,7 +594,7 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
         stores the 0x27 in its unclaimed form (show-key flag cleared), which ``strip_secrets``
         gave it already.
         """
-        if dev.security.sec2_session_open:
+        if dev.security.connected_as_owner:
             return dataclasses.replace(config, security_config=None)
         return config
 
@@ -578,45 +634,60 @@ class SetupRun:  # pylint: disable=too-many-instance-attributes
             )
         profile = dev.profile
         image, names = panel_pattern(profile.width or 400, profile.height or 300, profile.color_scheme)
-        await dev.display.show(image, dither_mode=DitherMode.NONE)
+        try:
+            await dev.display.show(image, dither_mode=DitherMode.NONE)
+        except ClaimQuarantinedError as exc:
+            return rq.NeedConfirmation(reason="quarantine", detail=str(exc))
         return rq.NeedConfirmation(
             reason="panel_ok",
             detail="The display shows bands, left to right: " + ", ".join(names) + ". Do they look right?",
         )
 
-    async def _claim(self, dev: Any) -> rq.Request:
+    async def _claim(self, dev: Any, uid: str, selected: float) -> rq.Request | None:
         status = dev.security.status
-        if status is None or not status.claim_mode:
-            return rq.NeedGesture("button_hold" if status is not None and status.button_claim else "claim_mode")
-        flow = await dev.security.claim()
-        await flow.begin()
-        code = await flow.exchange_nonces()
+        if status and uid != status.uid.hex():
+            raise SetupError("Selected display changed")
+        if dev.security.sec2_session_open:
+            return None
+        flow = await dev.security.claim(selected_at=selected, expected_uid=bytes.fromhex(uid))
+        if self.on_claim is not None:
+            await self.on_claim(flow)
+            return None
+        await flow.start()
         self._live_flow = flow
-        return rq.NeedClaimCode(has_panel=bool(code.has_panel), retry=self._claim_retry, accept_hold=code.accept_hold)
+        return rq.NeedClaimCode(remaining_s=flow.remaining)
 
-    async def _finish_claim(self) -> None:
-        """Confirm a claim on the link that asked for the code, then close it."""
-        if self._live is None:
-            return
-        stack, dev = self._live
-        flow, self._live, self._live_flow = self._live_flow, None, None
-        if flow is None:  # a button hold: the display resets into claim mode, which drops the link
+    async def abort_claim(self) -> None:
+        """Close the live setup link when the input UI is dismissed."""
+        if self._live:
+            stack, _ = self._live
+            self._live = None
+            self._claim_code = None
+            self.pending = None
             try:
-                await dev.security.wait_for_button_hold(_HOLD_SETTLE_S)
+                await self._live_flow.abort()
             finally:
+                self._live_flow = None
                 await stack.aclose()
-            return
+
+    async def _finish_claim(self) -> rq.NeedClaimCode | None:
+        """Keep the same connection and transaction open through corrections."""
+        assert self._live
+        stack, _ = self._live
+        flow = self._live_flow
         code, self._claim_code = self._claim_code, None
+        if code is None:
+            return rq.NeedClaimCode(remaining_s=flow.remaining, retry=bool(flow.attempts))
         try:
-            if code is None:
-                await flow.abort()  # run again without an answer: start the claim over
-                return
             try:
-                await flow.confirm(code)
-                self._claim_retry = False
-            except Sec2CodeMismatchError:
-                self._claim_retry = True  # confirm() sent ABORT; the next claim asks again
-            except ClaimNotAcceptedError as err:
-                raise SetupError(str(err)) from err
-        finally:
-            await stack.aclose()
+                verified = await flow.submit(code)
+            except InvalidClaimCode:
+                return rq.NeedClaimCode(remaining_s=flow.remaining, retry=True)
+            if not verified:
+                return rq.NeedClaimCode(remaining_s=flow.remaining, retry=True)
+        except BaseException:
+            await self.abort_claim()
+            raise
+        self._live = self._live_flow = None
+        await stack.aclose()
+        return None

@@ -43,6 +43,7 @@ from ..models.firmware_form import config_for_firmware, honours_frame_layout
 from ..models.frame_layout import FrameLayout
 from ..models.ident import DeviceIdent
 from ..partial import (
+    ERR_PARTIAL_UNSUPPORTED,
     PARTIAL_FLAG_COMPRESSED,
     PartialRegion,
     PartialState,
@@ -59,6 +60,7 @@ from ..protocol import (
     PIPE_FLAG_PARTIAL,
     PIPE_MAX_RETX_FRACTION,
     PIPE_RETX_ACK_SPACING,
+    PIPE_VERSION,
     TIMEOUT_PIPE_START,
     CommandCode,
     PipeParams,
@@ -88,10 +90,15 @@ from ..protocol.responses import (
     PIPE_START_NACK_ETAG_MISMATCH,
     PIPE_START_NACK_PARTIAL_UNSUPPORTED,
     PIPE_START_NACK_RECT_INVALID,
+    PIPE_START_NACK_SIZE,
+    UPLOAD_START_NACK_NEEDS_MIGRATION,
+    UPLOAD_START_NACK_PANEL_BUSY,
+    UPLOAD_START_NACK_STORE_FAILED,
     check_response_type,
     is_compressed_failure_frame,
     raise_for_upload_start_refusal,
 )
+from ..protocol.slots import validate_named_store_data_response
 from .channel import SecureChannel
 
 _LOGGER = logging.getLogger(__name__)
@@ -132,6 +139,14 @@ class UploadTarget:
     """The READ_IDENT answer; ``None`` when it was not asked or not answered."""
     frame_layout: FrameLayout | None = None
     """The layout frames are packed in (display 0's); ``None`` when the capabilities are not known."""
+
+
+@dataclass(frozen=True)
+class ArmedUpload:
+    """START timeout and arm bookkeeping for a stored upload."""
+
+    start_timeout: float
+    mark_arm_spent: Callable[[], None]
 
 
 class UploadTimeouts(Protocol):  # pylint: disable=too-few-public-methods
@@ -214,18 +229,29 @@ class Uploader:
         # bit1: None = unknown, True = confirmed, False = rejected this connection
         # (older pipe-capable firmware NACKs the partial flag with 0x02).
         self.pipe_partial_supported: bool | None = None
+        self._partial_unavailable_config: GlobalConfig | None = None
 
     def reset_pipe_state(self) -> None:
-        """Forget what this connection learned about PIPE_WRITE.
-
-        All pipe negotiation/capability state is per-connection (Part 1 §1.1).
-        """
+        """Forget what this connection learned about PIPE_WRITE and partial updates."""
         self.pipe_probed = False
         self.pipe_supported = False
         self.pipe_partial_supported = None
+        self._partial_unavailable_config = None
+
+    def _remember_partial_unavailable(self, display: DisplayConfig) -> None:
+        config = self._target().config
+        # Firmware also reports partial as unsupported outside a required temperature window.
+        if config is not None and not any(
+            mode.instance_number == display.instance_number
+            and mode.name.lower() == "partial"
+            and mode.temp_policy != 0
+            and (mode.temp_min_c, mode.temp_max_c) != (0, 0)
+            for mode in config.display_modes
+        ):
+            self._partial_unavailable_config = config
 
     @staticmethod
-    def _raise_for_start_refusal(response: bytes) -> None:
+    def _raise_for_start_refusal(response: bytes, *, stored: bool = False) -> None:
         """Raise the typed error if ``response`` is a START NACK that names its reason.
 
         Checked before the generic handling so that "needs migration" or "panel busy" on a
@@ -233,7 +259,7 @@ class Uploader:
         """
         nack = parse_nack(response)
         if nack is not None:
-            raise_for_upload_start_refusal(*nack)
+            raise_for_upload_start_refusal(*nack, stored=stored)
 
     def _color_scheme(self) -> ColorScheme:
         """The device's color scheme, raising RuntimeError when capabilities are unknown."""
@@ -347,6 +373,12 @@ class Uploader:
         be a partial one against this frame. It refreshes in the requested mode;
         PARTIAL is not a mode for a whole new frame, so that request refreshes FULL.
 
+        ``state`` is invalidated just before the first frame is sent and holds a frame again only
+        after a success. From that first frame on, a lost reply or a cancelled call says nothing
+        about what the panel shows, and a state that still named the old frame would let its next
+        upload be skipped as unchanged. A refused START is not told apart: that costs one full
+        update. An upload that fails before anything is sent leaves ``state`` as it was.
+
         Raises:
             ProtocolError: The stored config is in a form this firmware cannot draw
                 (``refuse_config_in_other_form``).
@@ -360,22 +392,23 @@ class Uploader:
             _LOGGER.info("Image upload complete")
             return
 
-        partial_outcome = await self.maybe_upload_partial(processed_image, state, progress_callback)
-        if partial_outcome == "success":
-            _LOGGER.info("Image upload complete (partial path)")
-            return
-        if partial_outcome == "no_change":
-            _LOGGER.info("No pixels changed; skipping upload")
-            return
-        _LOGGER.info("Partial path unavailable or etag mismatch; continuing with full upload")
+        with self._channel.before_next_write(state.invalidate):
+            partial_outcome = await self.maybe_upload_partial(processed_image, state, progress_callback)
+            if partial_outcome == "success":
+                _LOGGER.info("Image upload complete (partial path)")
+                return
+            if partial_outcome == "no_change":
+                _LOGGER.info("No pixels changed; skipping upload")
+                return
+            _LOGGER.info("Partial path unavailable or etag mismatch; continuing with full upload")
 
-        full_refresh_mode = RefreshMode.FULL if refresh_mode is RefreshMode.PARTIAL else refresh_mode
-        new_etag = _generate_etag()
-        etag_committed = await self.dispatch_upload(
-            image_data, full_refresh_mode, compress, compressed_data, progress_callback, new_etag=new_etag
-        )
-        _LOGGER.info("Image upload complete")
-        self.update_partial_state(state, processed_image, new_etag if etag_committed else None)
+            full_refresh_mode = RefreshMode.FULL if refresh_mode is RefreshMode.PARTIAL else refresh_mode
+            new_etag = _generate_etag()
+            etag_committed = await self.dispatch_upload(
+                image_data, full_refresh_mode, compress, compressed_data, progress_callback, new_etag=new_etag
+            )
+            _LOGGER.info("Image upload complete")
+            self.update_partial_state(state, processed_image, new_etag if etag_committed else None)
 
     async def dispatch_upload(
         self,
@@ -385,6 +418,8 @@ class Uploader:
         compressed_data: bytes | None,
         progress_callback: Callable[[int, int], None] | None,
         new_etag: int | None = None,
+        *,
+        armed: ArmedUpload | None = None,
     ) -> bool:
         """Choose compressed or uncompressed upload protocol and execute it.
 
@@ -426,6 +461,7 @@ class Uploader:
                 uncompressed_size=len(image_data),
                 progress_callback=progress_callback,
                 new_etag=new_etag,
+                armed=armed,
             )
 
         # 4-gray ships the same two split planes (plane0 ++ plane1) over either
@@ -443,6 +479,7 @@ class Uploader:
             use_compression=False,
             progress_callback=progress_callback,
             new_etag=new_etag,
+            armed=armed,
         )
 
     @staticmethod
@@ -510,14 +547,19 @@ class Uploader:
         """Try a partial upload using the 0x76 single-rectangle protocol."""
         # Resolve all partial-update preconditions in one pass (support checks,
         # state validation, diff computation, and region alignment).
-        region = compute_partial_region(processed_image, state, self._target().config, self._color_scheme())
+        config = self._target().config
+        region = compute_partial_region(processed_image, state, config, self._color_scheme())
+        if not isinstance(region, str) and config is self._partial_unavailable_config:
+            _LOGGER.info("Partial updates were refused on this connection; falling back to full upload")
+            region = "fallback_full"
         if isinstance(region, str):
             return region
 
         display = region.display
+        old_etag = state.etag  # sending the first START clears it from the state
         _LOGGER.debug(
             "Partial path diff: old_etag=0x%08x, image=%dx%d, rect=(%d,%d,%d,%d)",
-            state.etag,
+            old_etag,
             region.width,
             region.height,
             region.rx,
@@ -575,7 +617,7 @@ class Uploader:
         )
 
         new_etag = _generate_etag()
-        _LOGGER.debug("Partial upload: old_etag=0x%08x new_etag=0x%08x", state.etag, new_etag)
+        _LOGGER.debug("Partial upload: old_etag=0x%08x new_etag=0x%08x", old_etag, new_etag)
 
         # Pipe-first: ride the sliding window when PIPE_WRITE is allowed and
         # pipe-partial has not been disabled this connection. partial_update_support
@@ -584,7 +626,7 @@ class Uploader:
         if self.pipe_write_allowed(display) and self.pipe_partial_supported is not False:
             total_size = len(logical_stream)
             try:
-                params = await self.negotiate_pipe_partial(use_compression, total_size, state.etag, region)
+                params = await self.negotiate_pipe_partial(use_compression, total_size, old_etag, region)
             except _PipePartialEtagMismatch:
                 # Device already cleared its etag — a 0x76 retry would mismatch
                 # again, so skip straight to a full upload.
@@ -633,7 +675,7 @@ class Uploader:
         # with partial refresh.
         max_start = self._channel.start_payload_limit()
         start_pkt, remaining = build_direct_write_partial_start(
-            old_etag=state.etag,
+            old_etag=old_etag,
             new_etag=new_etag,
             flags=flags,
             x=region.rx,
@@ -650,6 +692,8 @@ class Uploader:
             if nack is not None:
                 opcode, err = nack
                 raise_for_upload_start_refusal(opcode, err)
+                if nack == (CommandCode.DIRECT_WRITE_PARTIAL_START, ERR_PARTIAL_UNSUPPORTED):
+                    self._remember_partial_unavailable(display)
                 # No partial data has been applied yet, so any pre-refresh 0x76
                 # NACK (etag mismatch, rect OOB/align, flags, unsupported, ...) is
                 # safe to recover from by falling back to a full upload rather than
@@ -677,7 +721,7 @@ class Uploader:
         state.commit(new_etag, region.new_palette, region.width, region.height)
         return "success"
 
-    async def _write_start(self, start_cmd: bytes) -> bytes:
+    async def _write_start(self, start_cmd: bytes, *, armed: ArmedUpload | None = None) -> bytes:
         """Write a DIRECT_WRITE START and return the answer; a busy panel gets one more try.
 
         ``[FF][70][09][00]`` (panel busy) is retried once after ``PANEL_BUSY_RETRY_S``
@@ -687,6 +731,13 @@ class Uploader:
             NeedsMigrationError, PanelBusyError: A START refusal that names its reason.
         """
         await self._channel.write(start_cmd)
+        if armed is not None:
+            response = await self._channel.read(armed.start_timeout)
+            if response != b"\x00\x70":
+                self._check_armed_start_refusal(response, CommandCode.DIRECT_WRITE_START, armed)
+                raise InvalidResponseError(f"Armed DIRECT_WRITE START refused or malformed: {response.hex(' ')}")
+            armed.mark_arm_spent()
+            return response
         response = await self._channel.read(self._timeouts.TIMEOUT_FIRST_CHUNK)
         try:
             self._raise_for_start_refusal(response)
@@ -707,6 +758,8 @@ class Uploader:
         uncompressed_size: int | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
         new_etag: int | None = None,
+        *,
+        armed: ArmedUpload | None = None,
     ) -> bool:
         """Execute image upload using compressed or uncompressed protocol.
 
@@ -727,9 +780,10 @@ class Uploader:
         # 0. Sliding-window (PIPE_WRITE) attempt (see _pipe_write_allowed). The
         # 0x0080 negotiation below remains authoritative for the transfer
         # parameters when the gate passes.
+        stored = armed is not None
         if self.pipe_write_allowed(self._display_config):
             total_size = len(image_data)
-            params = await self.negotiate_pipe(use_compression, total_size)
+            params = await self.negotiate_pipe(use_compression, total_size, armed=armed)
             self.pipe_probed = True
             if params is not None:
                 self.pipe_supported = True
@@ -741,7 +795,9 @@ class Uploader:
                     if params.compressed:
                         # Contract: use_compression implies compressed_data; guard anyway.
                         params = PipeParams(params.window, params.ack_every, params.max_frame, params.selective, False)
-                return await self.run_pipe_upload(payload, params, refresh_mode, progress_callback, new_etag)
+                return await self.run_pipe_upload(
+                    payload, params, refresh_mode, progress_callback, new_etag, stored=stored
+                )
             self.pipe_supported = False
             _LOGGER.info("PIPE_WRITE unavailable on %s; using legacy direct-write flow", self._target().name)
             # Fall through to the untouched legacy flow below.
@@ -759,11 +815,11 @@ class Uploader:
             remaining_compressed = None
 
         # 2. Wait for START ACK — firmware initializes display hardware here, which can be slow
-        response = await self._write_start(start_cmd)
+        response = await self._write_start(start_cmd, armed=armed)
         try:
             validate_ack_response(response, CommandCode.DIRECT_WRITE_START)
         except InvalidResponseError:
-            # If we weren't using compression there's nothing to fall back to.
+            # _write_start has already rejected any non-ACK for a stored upload.
             if not use_compression:
                 raise
             # Device rejected the compressed START. Fall back to the uncompressed
@@ -811,19 +867,22 @@ class Uploader:
             )
             response = await self._channel.read(end_ack_timeout)
             validate_ack_response(response, CommandCode.DIRECT_WRITE_END)
-        await self.await_refresh_complete()
+        await self.await_refresh_complete(stored=stored)
 
         # The etag is only committed on the device when we send END-with-etag;
         # a firmware auto-END (auto_completed) never sets displayed_etag.
         return not auto_completed and new_etag is not None
 
-    async def await_refresh_complete(self) -> None:
+    async def await_refresh_complete(self, *, stored: bool = False) -> None:
         """Wait for the panel refresh that follows a completed transfer (0x73).
 
         Raises:
             RefreshTimeoutError: If the device reports a refresh timeout (0x74)
             ProtocolError: If any other frame arrives instead
         """
+        if stored:
+            await self._await_store_complete()
+            return
         _LOGGER.debug("Display refresh started, waiting for completion...")
         response = await self._channel.read(self._timeouts.TIMEOUT_REFRESH)
         command, _ = check_response_type(response)
@@ -833,10 +892,23 @@ class Uploader:
             raise ProtocolError(f"Unexpected response waiting for refresh: {command.name} (0x{command:04x})")
         _LOGGER.info("Display refresh complete")
 
+    async def _await_store_complete(self) -> None:
+        """Require the slot commit notification, including after an accepted END."""
+        try:
+            response = await self._channel.read(max(130.0, self._timeouts.TIMEOUT_REFRESH))
+        except OpenDisplayTimeoutError as err:
+            raise OpenDisplayTimeoutError("Image slot completion timed out; check the slot with FLASH_LIST") from err
+        if response != b"\x00\x73":
+            raise ProtocolError(f"Image slot commit failed ({response.hex(' ')}); check the slot with FLASH_LIST")
+        _LOGGER.info("Image slot committed")
+
     async def send_data_chunks(
         self,
         image_data: bytes,
         progress_callback: Callable[[int, int], None] | None = None,
+        *,
+        named_store_timeout: float | None = None,
+        max_frame: int | None = None,
     ) -> bool:
         """Send image data chunks, waiting for ACK after each.
 
@@ -857,7 +929,8 @@ class Uploader:
         bytes_sent = 0
         chunks_sent = 0
 
-        chunk_size = self._channel.direct_chunk_size()
+        chunk_size = self._channel.direct_chunk_size(max_frame)
+        timeout = self._timeouts.TIMEOUT_DIRECT_WRITE_DATA_ACK if named_store_timeout is None else named_store_timeout
         while bytes_sent < len(image_data):
             chunk_data = image_data[bytes_sent : bytes_sent + chunk_size]
 
@@ -873,7 +946,10 @@ class Uploader:
             if progress_callback is not None:
                 progress_callback(bytes_sent, len(image_data))
 
-            response = await self._channel.read(self._timeouts.TIMEOUT_DIRECT_WRITE_DATA_ACK)
+            response = await self._channel.read(timeout)
+            if named_store_timeout is not None:
+                validate_named_store_data_response(response)
+                continue
             command, _ = check_response_type(response)
 
             if command == CommandCode.DIRECT_WRITE_END:
@@ -900,8 +976,21 @@ class Uploader:
         _LOGGER.debug("All data chunks sent (%d chunks total)", chunks_sent)
         return False
 
+    def qualified_pipe_start(self, total_size: int, max_frame: int, *, compressed: bool) -> bytes:
+        """Build a full-frame PIPE START with a DATA ACK for every frame."""
+        frame = min(max_frame, DEFAULT_MAX_FRAME)
+        if self._channel.pipe_data_size(frame) < 1:
+            raise ProtocolError("The connection cannot carry qualified PIPE_WRITE DATA")
+        window = max(1, min(self._max_queue_size, 32))
+        return build_pipe_write_start_command(compressed, window, 1, frame, total_size)
+
     async def negotiate_pipe(
-        self, compressed: bool, total_size: int, _retry_uncompressed: bool = True
+        self,
+        compressed: bool,
+        total_size: int,
+        _retry_uncompressed: bool = True,
+        *,
+        armed: ArmedUpload | None = None,
     ) -> PipeParams | None:
         """Probe + negotiate a sliding-window transfer via 0x0080.
 
@@ -919,11 +1008,13 @@ class Uploader:
         req_frame = self._channel.transport.max_frame  # transport frame ceiling; our client_max_frame (BLE=244)
         # The 0x0080 is the single pre-stream write; _write re-authenticates here
         # (once, never again mid-stream).
+        # Stored uploads cannot probe a compressed tail by retransmitting it.
+        ack_every = self._blocks_per_ack if armed is None else 1
         await self._channel.write(
-            build_pipe_write_start_command(
-                compressed, self._max_queue_size, self._blocks_per_ack, req_frame, total_size
-            )
+            build_pipe_write_start_command(compressed, self._max_queue_size, ack_every, req_frame, total_size)
         )
+        if armed is not None:
+            return await self._read_armed_pipe_start(compressed, armed)
         try:
             resp = await self._channel.read(TIMEOUT_PIPE_START)
         except OpenDisplayTimeoutError:
@@ -947,13 +1038,61 @@ class Uploader:
 
         return self.effective_pipe_params(cast("tuple[int, int, int, int, int]", payload), compressed, partial=False)
 
+    def _check_armed_start_refusal(self, response: bytes, opcode: CommandCode, armed: ArmedUpload) -> None:
+        """Record refusals known to follow the arm take before reporting the error."""
+        nack = parse_nack(response)
+        err = nack[1] if nack is not None and nack[0] == opcode else None
+        if err == UPLOAD_START_NACK_STORE_FAILED:
+            # 0x0A is emitted only after taking an arm, even without READ_IDENT.
+            armed.mark_arm_spent()
+        else:
+            ident = self._target().ident
+            if ident is not None and ident.proto_minor >= 10:
+                # 2.10 moved arm taking before validation. PIPE BAD_HEADER also covers
+                # unclassified or wrong-origin STARTs, so it cannot prove the arm was taken.
+                if opcode == CommandCode.DIRECT_WRITE_START:
+                    spent = response == b"\xff\x70" or err in (
+                        UPLOAD_START_NACK_NEEDS_MIGRATION,
+                        UPLOAD_START_NACK_PANEL_BUSY,
+                    )
+                else:
+                    spent = err in (
+                        PIPE_START_NACK_COMPRESSION,
+                        PIPE_START_NACK_SIZE,
+                        UPLOAD_START_NACK_NEEDS_MIGRATION,
+                    )
+                if spent:
+                    armed.mark_arm_spent()
+        if err is not None:
+            raise_for_upload_start_refusal(opcode, err, stored=True)
+
+    async def _read_armed_pipe_start(self, compressed: bool, armed: ArmedUpload) -> PipeParams:
+        """Require a full-frame START ACK; every refusal stops the stored upload."""
+        response = await self._channel.read(armed.start_timeout)
+        self._check_armed_start_refusal(response, CommandCode.PIPE_WRITE_START, armed)
+        ok, payload = parse_pipe_start_response(response)
+        if not ok or len(response) != 8:
+            raise InvalidResponseError(f"Armed PIPE_WRITE START refused or malformed: {response.hex(' ')}")
+        ack = cast("tuple[int, int, int, int, int]", payload)
+        version, window, cadence, frame, flags = ack
+        if (
+            version != PIPE_VERSION
+            or not all(1 <= value <= 32 for value in (window, cadence))
+            or frame > DEFAULT_MAX_FRAME
+            or self._channel.pipe_data_size(frame) < 1
+            or flags & PIPE_FLAG_PARTIAL
+        ):
+            raise InvalidResponseError(f"Malformed armed PIPE_WRITE START ACK: {response.hex(' ')}")
+        armed.mark_arm_spent()
+        return self.effective_pipe_params(ack, compressed, partial=False, ack_every=1)
+
     def effective_pipe_params(
-        self, ack: tuple[int, int, int, int, int], compressed: bool, *, partial: bool
+        self, ack: tuple[int, int, int, int, int], compressed: bool, *, partial: bool, ack_every: int | None = None
     ) -> PipeParams:
         """Apply the min-rule (Part 1 §1.1) to a 0x0080 ACK — computed identically to firmware."""
         ver, dev_max_window, dev_max_ack_every, dev_max_frame, flags = ack
         w_eff = max(1, min(self._max_queue_size, dev_max_window, 32))
-        n_eff = max(1, min(self._blocks_per_ack, dev_max_ack_every, w_eff))
+        n_eff = max(1, min(ack_every or self._blocks_per_ack, dev_max_ack_every, w_eff))
         frame_eff = min(self._channel.transport.max_frame, dev_max_frame)
         selective = bool(flags & 0x01)
         _LOGGER.info(
@@ -1046,8 +1185,9 @@ class Uploader:
                 raise _PipePartialEtagMismatch("Device rejected pipe-partial START: displayed etag mismatch (0x05)")
             if err_code in (PIPE_START_NACK_PARTIAL_UNSUPPORTED, PIPE_START_NACK_RECT_INVALID):
                 if err_code == PIPE_START_NACK_PARTIAL_UNSUPPORTED:
-                    # bpp/driver can't do partial at all — never retry this connection.
                     self.pipe_partial_supported = False
+                    if parse_nack(resp) == (CommandCode.PIPE_WRITE_START, err_code):
+                        self._remember_partial_unavailable(region.display)
                 raise _PipePartialRejected(f"Device rejected pipe-partial START (err 0x{err_code:02x})")
             _LOGGER.info("pipe-partial START NACK (err 0x%02x); falling back to legacy", err_code)
             return None
@@ -1073,6 +1213,8 @@ class Uploader:
         refresh_mode: RefreshMode,
         progress_callback: Callable[[int, int], None] | None,
         new_etag: int | None,
+        *,
+        stored: bool = False,
     ) -> bool:
         """Split, stream, END, and await refresh for a sliding-window transfer.
 
@@ -1095,7 +1237,7 @@ class Uploader:
             else self._timeouts.TIMEOUT_PIPE_DATA_UNCOMPRESSED
         )
 
-        auto_completed = await self.send_pipe_chunks(chunks, params, chunk_timeout, progress_callback)
+        auto_completed = await self.send_pipe_chunks(chunks, params, chunk_timeout, progress_callback, stored=stored)
         # Uncompressed full-frame transfers ALWAYS auto-complete (firmware
         # resets pipe state and sends an unsolicited END_ACK once total_size is
         # reached), so the explicit END path below is skipped there. Compressed
@@ -1110,7 +1252,7 @@ class Uploader:
         if not auto_completed:
             await self.await_pipe_end_ack(refresh_mode, new_etag, params)
 
-        await self.await_refresh_complete()
+        await self.await_refresh_complete(stored=stored)
         return not auto_completed and new_etag is not None
 
     async def send_pipe_chunks(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
@@ -1119,6 +1261,9 @@ class Uploader:
         params: PipeParams,
         chunk_timeout: float,
         progress_callback: Callable[[int, int], None] | None = None,
+        *,
+        stored: bool = False,
+        qualified: bool = False,
     ) -> bool:
         """QUIC-style selective-repeat sender for PIPE_WRITE data frames.
 
@@ -1204,8 +1349,12 @@ class Uploader:
             )
             read_timeout = self._timeouts.TIMEOUT_PIPE_TAIL_FLUSH if tail_flush else chunk_timeout
             try:
-                resp = await self._channel.read(read_timeout)
+                # START was answered. Keep both DATA and tail timeouts short for loss recovery.
+                with redraw.no_wait():
+                    resp = await self._channel.read(read_timeout)
             except OpenDisplayTimeoutError:
+                if stored:
+                    raise
                 if window_base >= n:
                     # Uncompressed with everything acked: firmware owes the
                     # unsolicited END_ACK; there is nothing left to probe.
@@ -1226,6 +1375,8 @@ class Uploader:
                 err, _hs, _mask = parse_pipe_data_nack(resp)
                 raise ProtocolError(f"PIPE_WRITE data NACK err=0x{err:02x} (fatal)")
             if kind == PIPE_FRAME_END_ACK:
+                if qualified and (explicit_end or next_to_send != n):
+                    raise ProtocolError("Unexpected END ACK during qualified PIPE_WRITE DATA")
                 # Unsolicited auto-complete: the receiver confirms it holds the full
                 # image (accepted total reached total_size), so it is authoritative
                 # and terminal — even if a final local ACK was lost. Mirrors legacy
@@ -1267,6 +1418,8 @@ class Uploader:
                 if stall_acks > max_retx:
                     raise ProtocolError(f"PIPE_WRITE aborted: {stall_acks} consecutive ACKs without progress")
                 continue
+            if stored:
+                raise ProtocolError("Stored PIPE_WRITE aborted: device reported missing DATA")
 
             if params.selective:
                 # Selective repeat, oldest first. pending_retx counts ACKs seen
