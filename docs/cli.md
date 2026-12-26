@@ -45,6 +45,8 @@ opendisplay write-config --device AA:BB:CC:DD:EE:FF config.json
 
 `export-config` keeps config packets this library does not recognise in an `unparsed_tail` field, so writing the file back restores them. If a file has lost that field (for example after editing it in another tool) and the device has such packets, `write-config` refuses to write. Pass `--keep-unknown-packets` to carry the device's packets over unchanged, or `--discard-unknown-packets` to delete them.
 
+Newer firmware (READ_IDENT level 11, shown by `opendisplay info`) does not give out the WiFi password and the FindMy keys, so a file saved from such a display does not hold them. Writing the file keeps what the display still stores. After a reset you have to enter the rest again: `migrate --from-backup` asks for the WiFi password, for `write-config` put it into the file.
+
 ## Moving to firmware 3.0 and setup
 
 ```bash

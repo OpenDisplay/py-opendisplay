@@ -36,7 +36,7 @@ from ..models.config import GlobalConfig
 from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.enums import BoardManufacturer, ColorScheme, FitMode, NfcRecordType, RefreshMode, Rotation
 from ..models.firmware import FirmwareVersion
-from ..models.firmware_form import config_for_firmware
+from ..models.firmware_form import checked_wifi_password, config_for_firmware
 from ..models.ident import IDENT_MIN_MAJOR, DeviceIdent
 from ..models.led_flash import LedFlashConfig
 from ..partial import (
@@ -1182,11 +1182,11 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         ``config=`` or ``capabilities=`` to skip interrogation).
 
         Args:
-            config: GlobalConfig to write to device; written in the form the firmware takes
-                (``config_for_firmware``: colour scheme 8 or 4 + frame_split HALVES)
+            config: GlobalConfig to write, sent in the form the firmware takes (``config_for_firmware``)
 
         Raises:
             ValueError: If config serialization fails or exceeds size limit
+            NotPermittedError: The firmware does not take a WiFi password this long; nothing was sent
             OpenDisplayConnectionError: If write fails
             ProtocolError: If device returns error response
         """
@@ -1208,7 +1208,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
         if self._fw_version is not None:  # colour scheme 8 or 4 + HALVES, as this firmware takes it
             config = config_for_firmware(config, self._fw_version, self._ident)
-        config_data = serialize_config(config)
+        config_data = serialize_config(await checked_wifi_password(config, self._ident, self.read_ident))
 
         _LOGGER.info(
             "Serialized config: %d bytes (chunking %s)",

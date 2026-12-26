@@ -110,7 +110,9 @@ opendisplay migrate --device OD4064C9                     # write it, then read 
 - `--from-backup FILE` restores a backup instead of starting from the device's config. A backup
   that carries secrets (the 2.x key, a WiFi password, FindMy keys) is written inside the session
   of a claimed device; an unclaimed device does not store secrets, so it is refused there unless
-  `--strip-secrets` writes the backup without them. Claim the display first to keep them.
+  `--strip-secrets` writes the backup without them. Claim the display first to keep them. A backup
+  of a display that does not give out its secrets (READ_IDENT level 11) holds none: `migrate` asks
+  for the WiFi password when the claimed display does not have it any more.
 
 In Python, `dev.config.plan_migration()` returns the plan and `dev.config.write(config)` writes a
 config and reads it back. `plan_migration(experimental=False)` leaves the experimental modes out,

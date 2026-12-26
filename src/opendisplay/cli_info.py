@@ -326,6 +326,11 @@ def _wifi_server(ctx: _InfoContext) -> str | None:
     return f"{wifi.server_url_text}:{wifi.server_port}"
 
 
+def _wifi_password_set(ctx: _InfoContext) -> bool | None:
+    wifi = ctx.config.wifi_config if ctx.config else None
+    return None if wifi is None else any(wifi.password) or wifi.password_stored
+
+
 def _has_wifi(ctx: _InfoContext) -> bool:
     wifi = ctx.config.wifi_config if ctx.config else None
     return bool(wifi and wifi.ssid_text)
@@ -574,6 +579,7 @@ _INFO_SECTIONS: tuple[_Section, ...] = (
             ),
             _Field("Server", "server", _wifi_server),
             _Field("Encryption", "encryption", _wifi_encryption),
+            _Field("Password", "password_set", _wifi_password_set, _yes_no),
         ),
     ),
     _Section(

@@ -42,6 +42,11 @@ PACKET_TYPE_NFC_CONFIG = 0x2A
 PACKET_TYPE_FLASH_CONFIG = 0x2B
 PACKET_TYPE_DATA_EXTENDED = 0x2C
 
+# 0x2D FindMyConfig key fields (od_cfg_policy.c SECRETS): eik[32] at 8, net_a_adv_key[28] at 40,
+# advertisement_key[20] at 76. keys_set has a bit for each, in this order.
+FINDMY_KEY_FIELDS = ((8, 32), (40, 28), (76, 20))
+FINDMY_KEYS_SET = 3
+
 
 def calculate_config_crc(data: bytes) -> int:
     """Calculate the config-container CRC using CRC-16/CCITT-FALSE.
@@ -571,6 +576,16 @@ def serialize_data_extended(config: DataExtended) -> bytes:
     return config.to_bytes()
 
 
+def serialize_findmy(packets: bytes) -> bytes:
+    """The 0x2D packets without the bits for keys they do not hold: only a display says that it has one."""
+    out = bytearray(packets)
+    for body in range(2, len(out), 130):  # [number][0x2D][body:128]
+        for bit, (offset, size) in enumerate(FINDMY_KEY_FIELDS):
+            if not any(out[body + offset : body + offset + size]):
+                out[body + FINDMY_KEYS_SET] &= 0xFF ^ 1 << bit
+    return bytes(out)
+
+
 def serialize_config(config: GlobalConfig) -> bytes:
     """Serialize complete GlobalConfig to TLV binary format.
 
@@ -685,7 +700,7 @@ def serialize_config(config: GlobalConfig) -> bytes:
     # FindMy (0x2D) is the last id of the legacy range and is not modelled: it goes back
     # whole, after every other legacy packet and before the length-prefixed range.
     if config.findmy_config_raw is not None:
-        packet_data += config.findmy_config_raw
+        packet_data += serialize_findmy(config.findmy_config_raw)
 
     # Length-prefixed packets (0x80+) go back verbatim. Writers must place them
     # after every legacy packet: a legacy reader stops at the first id it does not

@@ -814,13 +814,19 @@ class WifiConfig:
     """
 
     ssid: bytes  # 32-byte null-terminated string buffer
-    password: bytes  # 32-byte null-terminated string buffer
+    password: bytes  # 32-byte null-padded string buffer, or up to 61 bytes for a longer password
     encryption_type: int  # uint8
     server_url: bytes  # 64-byte null-terminated string buffer
     server_port: int  # uint16 (big-endian / network byte order)
-    reserved: bytes = b""  # 29 bytes; empty = all zero
+    reserved: bytes = b""  # 29 bytes; empty = all zero. On the wire a longer password continues here
 
     SIZE: ClassVar[int] = 160
+
+    def __post_init__(self) -> None:
+        """Refuse a name or password that does not fit: cut it is useless."""
+        for name, value, size in (("name", self.ssid, 32), ("password", self.password, 61)):
+            if any(value[size:]):
+                raise ValueError(f"The WiFi {name} has {len(value)} bytes; at most {size} fit")
 
     @staticmethod
     def encode_c_string(value: str, size: int) -> bytes:
@@ -843,6 +849,11 @@ class WifiConfig:
         return self.decode_c_string(self.password)
 
     @property
+    def password_stored(self) -> bool:
+        """The display has a password that it does not return; written back like this, it keeps it for this network."""
+        return not any(self.password) and self.reserved[:1] == b"\x01"
+
+    @property
     def server_url_text(self) -> str:
         """Get server URL/hostname as decoded text."""
         return self.decode_c_string(self.server_url)
@@ -861,13 +872,16 @@ class WifiConfig:
         if len(data) < cls.SIZE:
             raise ValueError(f"Invalid WifiConfig size: {len(data)} < {cls.SIZE}")
 
+        password, reserved = data[32:64], data[131:160]
+        if password[-1]:  # a full field: the password continues in password_ext
+            password, reserved = password + reserved.rstrip(b"\x00"), bytes(29)
         return cls(
             ssid=data[0:32],
-            password=data[32:64],
+            password=password,
             encryption_type=data[64],
             server_url=data[65:129],
             server_port=int.from_bytes(data[129:131], "big"),
-            reserved=data[131:160],
+            reserved=reserved,
         )
 
     @classmethod
@@ -881,10 +895,10 @@ class WifiConfig:
         server_port: int = 2446,
         reserved: bytes | None = None,
     ) -> WifiConfig:
-        """Build a WiFi config from user-facing string fields."""
+        """Build a WiFi config from text; ``ValueError`` for a name above 32 bytes or a password above 61."""
         return cls(
-            ssid=cls.encode_c_string(ssid, 32),
-            password=cls.encode_c_string(password, 32),
+            ssid=ssid.encode("utf-8").ljust(32, b"\x00"),
+            password=password.encode("utf-8").ljust(32, b"\x00"),
             encryption_type=encryption_type & 0xFF,
             server_url=cls.encode_c_string(server_url, 64),
             server_port=server_port & 0xFFFF,
@@ -896,14 +910,15 @@ class WifiConfig:
         ssid = self.ssid[:32].ljust(32, b"\x00")
         password = self.password[:32].ljust(32, b"\x00")
         server_url = self.server_url[:64].ljust(64, b"\x00")
-        reserved = self.reserved[:29].ljust(29, b"\x00")
+        # Only the display says that it has a password.
+        reserved = self.password[32:61] if any(self.password) or self.password_stored else self.reserved[:29]
         return (
             ssid
             + password
             + bytes([self.encryption_type & 0xFF])
             + server_url
             + self.server_port.to_bytes(2, byteorder="big")
-            + reserved
+            + reserved.ljust(29, b"\x00")
         )
 
 

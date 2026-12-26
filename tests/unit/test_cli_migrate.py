@@ -20,6 +20,7 @@ from opendisplay.models.config import GlobalConfig, SecurityConfig, WifiConfig
 from opendisplay.models.config_json import config_to_json
 from opendisplay.models.profile import DeviceProfile, build_profile
 from opendisplay.panels import PanelDatabase, TargetClass
+from opendisplay.protocol.config_parser import parse_config_response
 from opendisplay.protocol.config_serializer import serialize_config
 
 DB = PanelDatabase.load()
@@ -56,6 +57,33 @@ def _plain(panel: int = EQUIVALENT_PANEL, **overrides: Any) -> GlobalConfig:
     return _config(displays=[_display(panel_ic_type=panel)], **overrides)
 
 
+def _as_level_11_returns(written: GlobalConfig, before: GlobalConfig | None) -> GlobalConfig:
+    """What a level 11 display returns after ``written``: an empty secret keeps the stored one, none is returned."""
+    wifi, findmy = written.wifi_config, written.findmy_config_raw
+    if wifi is not None:
+        old = before.wifi_config if before is not None else None
+        kept = (
+            old is not None
+            and old.password_stored
+            and (old.ssid, old.encryption_type)
+            == (
+                wifi.ssid,
+                wifi.encryption_type,
+            )
+        )
+        stored = any(wifi.password) or kept
+        wifi = dataclasses.replace(wifi, password=bytes(32), reserved=bytes([stored]) + bytes(28))
+    if findmy is not None:
+        body = bytearray(findmy)
+        old_set = before.findmy_config_raw[5] if before is not None and before.findmy_config_raw else 0
+        body[5] = 0
+        for bit, (at, size) in enumerate(((10, 32), (42, 28), (78, 20))):
+            body[5] |= (any(body[at : at + size]) << bit) | (old_set & (1 << bit))
+            body[at : at + size] = bytes(size)
+        findmy = bytes(body)
+    return dataclasses.replace(written, wifi_config=wifi, findmy_config_raw=findmy)
+
+
 class _FakeConfigView:
     def __init__(self, device: _FakeDevice, cached: GlobalConfig | None) -> None:
         self._device = device
@@ -77,6 +105,8 @@ class _FakeConfigView:
                 reserved=bytes(1) + sec.reserved[1:],
             )
             stored = dataclasses.replace(stored, security_config=sec)
+        if self._device.keeps_secrets:
+            stored = _as_level_11_returns(stored, self.cached)
         self.cached = stored
 
     async def read(self) -> GlobalConfig:
@@ -97,6 +127,7 @@ class _FakeDevice:
         self.write_error: Exception | None = None
         self.stored_after_write: GlobalConfig | None = None
         self.unclaimed = True
+        self.keeps_secrets = False  # READ_IDENT level 11
         self.security = types.SimpleNamespace(sec2_session_open=False)
 
     async def __aenter__(self) -> _FakeDevice:
@@ -667,6 +698,194 @@ def test_a_claimed_device_in_a_session_takes_the_backups_secrets(
     written = device.written[0]
     assert written.security_config is None
     assert written.wifi_config == _wifi() and written.findmy_config_raw == findmy
+
+
+# ── a display that keeps its secrets to itself (READ_IDENT level 11) ─────────
+
+_FINDMY = bytes([0, 0x2D]) + bytes(8) + b"\x01" * 32 + b"\x02" * 28 + bytes(8) + b"\x03" * 20 + bytes(32)
+
+
+def _claimed(config: GlobalConfig | None) -> _FakeDevice:
+    device = _device(config, ident=None)
+    device.security.sec2_session_open = True
+    device.unclaimed = False
+    device.keeps_secrets = True
+    return device
+
+
+def _secretive(**overrides: Any) -> GlobalConfig:
+    """What a level 11 display with a WiFi password and FindMy keys returns."""
+    return _as_level_11_returns(_plain(panel=1500, wifi_config=_wifi(), findmy_config_raw=_FINDMY, **overrides), None)
+
+
+def test_written_secrets_that_read_back_as_stored_are_verified(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _claimed(None)
+    _patch(monkeypatch, device)
+
+    _migrate(
+        "--from-backup", str(_backup(tmp_path, _plain(panel=1500, wifi_config=_wifi(), findmy_config_raw=_FINDMY)))
+    )
+
+    assert device.written[0].wifi_config == _wifi() and device.written[0].findmy_config_raw == _FINDMY
+    err = " ".join(capsys.readouterr().err.split())
+    assert "verified" in err and "does not have" not in err
+
+
+@pytest.mark.parametrize("lost", ["wifi", "findmy"])
+def test_a_written_secret_that_the_display_does_not_have_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lost: str
+) -> None:
+    device = _claimed(None)
+    stored = _secretive()
+    if lost == "wifi":
+        device.stored_after_write = dataclasses.replace(stored, wifi_config=_wifi(bytes(32)))
+    else:
+        device.stored_after_write = dataclasses.replace(stored, findmy_config_raw=bytes([0, 0x2D]) + bytes(128))
+    device.keeps_secrets = False
+    _patch(monkeypatch, device)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _migrate(
+            "--from-backup", str(_backup(tmp_path, _plain(panel=1500, wifi_config=_wifi(), findmy_config_raw=_FINDMY)))
+        )
+    assert exit_info.value.code == 1
+
+
+def test_backup_config_says_which_secrets_the_file_does_not_hold(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch(monkeypatch, _claimed(_secretive()))
+
+    _backup_cmd(tmp_path / "backup.json")
+
+    err = " ".join(capsys.readouterr().err.split())
+    assert "The file does not hold the WiFi password and the FindMy keys" in err
+    assert "keep this file private" not in err.lower()
+
+
+def test_a_restore_asks_for_the_wifi_password_that_the_display_does_not_have(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _claimed(None)
+    _patch(monkeypatch, device)
+    asked: list[str] = []
+    monkeypatch.setattr(cli_migrate, "getpass", lambda prompt: asked.append(prompt) or "typed again")
+
+    _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
+
+    assert len(asked) == 1 and "home" in asked[0]
+    assert device.written[0].wifi_config is not None
+    assert device.written[0].wifi_config.password_text == "typed again"
+    err = " ".join(capsys.readouterr().err.split())
+    assert "typed again" not in err
+    assert "The display does not have the FindMy keys" in err  # nobody can type those
+
+
+@pytest.mark.parametrize("answers", [[""], []], ids=["empty", "no terminal"])
+def test_a_restore_without_an_answer_says_what_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], answers: list[str]
+) -> None:
+    device = _claimed(None)
+    _patch(monkeypatch, device)
+
+    def answer(prompt: str) -> str:
+        if not answers:
+            raise EOFError
+        return answers.pop()
+
+    monkeypatch.setattr(cli_migrate, "getpass", answer)
+
+    _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
+
+    assert len(device.written) == 1
+    assert "does not have the WiFi password and the FindMy keys" in " ".join(capsys.readouterr().err.split())
+
+
+def test_a_typed_password_that_is_too_long_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _claimed(None)
+    _patch(monkeypatch, device)
+    monkeypatch.setattr(cli_migrate, "getpass", lambda prompt: "p" * 62)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
+
+    assert exit_info.value.code == 1 and device.written == []
+    assert "at most 61 fit. Nothing was written." in " ".join(capsys.readouterr().err.split())
+
+
+def test_a_restore_does_not_ask_when_the_display_keeps_the_password(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _claimed(_secretive())
+    _patch(monkeypatch, device)
+    monkeypatch.setattr(cli_migrate, "getpass", lambda prompt: pytest.fail("asked"))
+    backup = _secretive(manufacturer=dataclasses.replace(_plain().manufacturer, board_type=77))
+
+    _migrate("--from-backup", str(_backup(tmp_path, backup)))
+
+    assert len(device.written) == 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert "verified" in err and "does not have" not in err
+
+
+def test_an_unclaimed_display_is_not_asked_for_a_password_it_would_refuse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _claimed(None)
+    device.security.sec2_session_open = False
+    _patch(monkeypatch, device)
+    monkeypatch.setattr(cli_migrate, "getpass", lambda prompt: pytest.fail("asked"))
+
+    _migrate("--from-backup", str(_backup(tmp_path, _secretive())))
+
+    assert "does not have the WiFi password" in " ".join(capsys.readouterr().err.split())
+
+
+def test_a_findmy_packet_without_room_for_the_keys_does_not_say_that_they_are_stored() -> None:
+    assert cli_migrate.stored_secrets(_plain(findmy_config_raw=bytes([0, 0x2D]) + b"\xff" * 20)) == []
+
+
+def test_only_the_display_says_which_findmy_keys_it_has() -> None:
+    config = _secretive()
+    assert config.findmy_config_raw is not None and config.findmy_config_raw[5] == 7
+    back = parse_config_response(serialize_config(config))
+    assert back.findmy_config_raw == config.findmy_config_raw[:5] + b"\x00" + config.findmy_config_raw[6:]
+
+
+def test_one_stored_findmy_key_does_not_stand_for_the_others() -> None:
+    config = _secretive()
+    assert config.findmy_config_raw is not None
+    one = bytearray(config.findmy_config_raw)
+    one[5] = 2  # net_a_adv_key
+    there = dataclasses.replace(config, findmy_config_raw=bytes(one))
+    assert cli_migrate.missing_secrets(config, there) == ["FindMy keys"]
+    assert cli_migrate.missing_secrets(there, config) == []
+
+
+def test_another_network_does_not_count_as_the_stored_password() -> None:
+    other = dataclasses.replace(_wifi(bytes(32)), ssid=b"cafe".ljust(32, b"\x00"), reserved=b"\x01" + bytes(28))
+    config = _secretive()
+    assert cli_migrate.missing_secrets(config, None) == ["WiFi password", "FindMy keys"]
+    assert cli_migrate.missing_secrets(config, config) == []
+    assert cli_migrate.missing_secrets(config, dataclasses.replace(config, wifi_config=other)) == ["WiFi password"]
+    # Firmware that returns the password deletes it when the config carries none.
+    assert cli_migrate.missing_secrets(config, _plain(wifi_config=_wifi())) == ["WiFi password", "FindMy keys"]
+
+
+@pytest.mark.parametrize(
+    ("name", "same"), [(b"n" * 32, True), (b"n" * 31 + b"\x00", True), (b"n" * 31 + b"m", False), (bytes(32), False)]
+)
+def test_a_network_name_cut_to_31_bytes_is_the_same_network(name: bytes, same: bool) -> None:
+    config, there = (
+        _plain(wifi_config=dataclasses.replace(_wifi(bytes(32)), ssid=ssid, reserved=b"\x01" + bytes(28)))
+        for ssid in (b"n" * 32, name)
+    )
+    assert cli_migrate.missing_secrets(config, there) == ([] if same else ["WiFi password"])
+    assert cli_migrate.missing_secrets(there, config) == ([] if same else ["WiFi password"])
 
 
 async def test_offline_uses_the_bundled_drive_data() -> None:

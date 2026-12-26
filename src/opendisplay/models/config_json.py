@@ -375,6 +375,8 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
     # WiFi config (packet type 0x26 = 38)
     if config.wifi_config is not None:
         wifi = config.wifi_config
+        # Only when the display keeps the password to itself: older readers do not know the field.
+        stored = {"password_stored": "1"} if wifi.password_stored else {}
         packets.append(
             {
                 "id": "38",  # Decimal string
@@ -386,6 +388,7 @@ def config_to_json(config: GlobalConfig) -> dict[str, Any]:
                     "server_url": wifi.server_url_text,
                     "server_port": f"0x{wifi.server_port:x}",
                     "reserved": "0x0",
+                    **stored,
                 },
             }
         )
@@ -737,6 +740,7 @@ def config_from_json(data: dict[str, Any]) -> GlobalConfig:
                 encryption_type=_parse_int(fields.get("encryption_type", "0")),
                 server_url=str(fields.get("server_url", "")),
                 server_port=_parse_int(fields.get("server_port", "2446")),
+                reserved=bytes([_parse_int(fields.get("password_stored", "0")) & 1]) + bytes(28),
             )
 
         elif packet_id == 39:  # 0x27 = security_config

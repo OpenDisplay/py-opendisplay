@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import json
 import os
+from getpass import getpass
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ from .sec2.keystore import JsonFileKeyStore
 from .setup.configure import (
     ConfigMismatchError,
     find_secrets,
+    missing_secrets,
+    stored_secrets,
     strip_secrets,
     unclaimed_form,
     without_security,
@@ -37,6 +40,15 @@ _SECRETS_REFUSAL = (
     "with the same key store to write them inside the session). "
     "Pass --strip-secrets to write the backup without them."
 )
+_NOT_IN_FILE = (
+    "[yellow]The file does not hold the {names}: the display does not give out its secrets. "
+    "A restore keeps what the display still stores; after a reset you have to enter the rest again.[/yellow]"
+)
+_NOT_ON_DISPLAY = (
+    "[yellow]The display does not have the {names}: the file was saved without secrets. "
+    "Enter what is missing again; the display has to be claimed for that.[/yellow]"
+)
+_WIFI_PASSWORD_PROMPT = "The backup does not hold the WiFi password. Password of {ssid} (Enter: write without it): "
 _UNTESTED_PROMPT = (
     "Panel {name} ({panel:#06x}): its drive data is 'equivalent': it replays byte-identically to what "
     "firmware 2.x sent, but nobody has watched this panel draw with it. Continue? [y/N] "
@@ -56,6 +68,18 @@ def _ask(prompt: str) -> bool:
         return input(prompt).strip().lower() in ("y", "yes")
     except EOFError:
         return False
+
+
+def print_not_in_file(config: GlobalConfig) -> None:
+    """Say which secrets of the display a file with ``config`` does not hold."""
+    if names := stored_secrets(config):
+        _console.print(_NOT_IN_FILE.format(names=" and the ".join(names)))
+
+
+def print_not_on_display(names: list[str]) -> None:
+    """Say which secrets the display lacks after ``missing_secrets``."""
+    if names:
+        _console.print(_NOT_ON_DISPLAY.format(names=" and the ".join(names)))
 
 
 # ── describing packets ───────────────────────────────────────────────────────
@@ -172,6 +196,7 @@ async def _backup_config(device_kwargs: dict[str, Any], path: Path) -> None:
     secrets = find_secrets(config)
     if secrets:
         _console.print(f"[yellow]The file contains the device's {', '.join(secrets)}. Keep this file private.[/yellow]")
+    print_not_in_file(config)
 
 
 # ── migrate ──────────────────────────────────────────────────────────────────
@@ -258,6 +283,25 @@ def _prepare_backup(dev: Any, config: GlobalConfig, strip: bool) -> GlobalConfig
     return stored_form
 
 
+def _with_wifi_password(dev: Any, config: GlobalConfig) -> GlobalConfig:
+    """The backup with the WiFi password it was read without, asked for when the display would take it."""
+    wifi = config.wifi_config
+    missing = missing_secrets(config, dev.config.cached)
+    if wifi is None or not dev.security.sec2_session_open or "WiFi password" not in missing:
+        return config
+    try:
+        typed = getpass(_WIFI_PASSWORD_PROMPT.format(ssid=wifi.ssid_text))
+    except EOFError:
+        typed = ""
+    if not typed:
+        return config
+    try:
+        wifi = dataclasses.replace(wifi, password=typed.encode("utf-8").ljust(32, b"\x00"), reserved=b"")
+        return dataclasses.replace(config, wifi_config=wifi)
+    except ValueError as exc:
+        _error(f"{exc}. Nothing was written.")
+
+
 async def _migrate(device_kwargs: dict[str, Any], args: argparse.Namespace, backup: GlobalConfig | None) -> None:
     try:
         async with connect(**_connect_kwargs(device_kwargs)) as dev:
@@ -290,6 +334,8 @@ async def _migrate_connected(dev: Any, args: argparse.Namespace, backup: GlobalC
     )
     if backup is not None:
         backup = _prepare_backup(dev, backup, args.strip_secrets)
+        if not args.dry_run and not args.strip_secrets:
+            backup = _with_wifi_password(dev, backup)
     start = backup if backup is not None else dev.config.cached
     if backup is not None:
         _console.print("The device's existing packets are replaced by the backup's.")
@@ -327,7 +373,8 @@ async def _restore(dev: Any, backup: GlobalConfig, *, dry_run: bool) -> None:
     """Write a backup that needs no migration, unless the device already stores exactly it."""
     stored = dev.config.cached
     backup = config_for_firmware(backup, dev.profile.firmware)  # the form a write would store
-    if stored is not None and serialize_config(stored) == serialize_config(backup):
+    same = stored is not None and serialize_config(stored) == serialize_config(backup)
+    if same and not missing_secrets(backup, stored):
         _console.print("The device already stores this backup: already stored, nothing written.")
         return
     if dry_run:
@@ -346,6 +393,7 @@ async def _write_and_verify(dev: Any, config: GlobalConfig) -> None:
     if rewrote_security:
         _console.print("The device stored the security packet (0x27) in its own form; everything else matches.")
     _console.print(f"Config written and verified ({len(serialize_config(config))} bytes).")
+    print_not_on_display(missing_secrets(config, dev.config.cached))
 
 
-__all__ = ["find_secrets", "strip_secrets", "unclaimed_form", "without_security"]
+__all__ = ["find_secrets", "missing_secrets", "strip_secrets", "unclaimed_form", "without_security"]
