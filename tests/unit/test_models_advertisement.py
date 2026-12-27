@@ -244,6 +244,29 @@ class TestParseAdvertisement:
         assert events[2].press_count == 2
         assert events[2].previous_press_count == 1
 
+    @pytest.mark.parametrize(
+        ("raws", "presses"),
+        [
+            ((0x7A, 0x02), 1),  # id=2, count 15 to 0
+            ((0x7A, 0x0A), 1),  # 15 to 1
+            ((0x72, 0x0A), 1),  # 14 to 1, one press in between was missed
+            ((0x78, 0x00), 1),  # id=0, 15 to 0
+            ((0x7A, 0x82, 0x02), 1),  # the held state was seen
+            ((0x7A, 0x8A, 0x0A), 1),
+            ((0x1A, 0x12), 0),  # 3 to 2, an advertisement that arrived late
+            ((0x70, 0x00), 0),  # id=0, 14 to 0, a display that started again
+        ],
+    )
+    def test_advertisement_tracker_counts_the_press_after_the_fifteenth(self, raws, presses):
+        """The count has four bits and starts over after 15."""
+        tracker = AdvertisementTracker()
+        events = []
+        for raw in raws:
+            events += tracker.update("AA:BB:CC:DD:EE:FF", parse_advertisement(_v1_payload(bytes([raw]) + bytes(10))))
+
+        for edge in ("button_down", "button_up"):
+            assert [e.event_type for e in events].count(edge) == presses
+
     def test_advertisement_tracker_emits_synthetic_press_on_missed_slot_change(self):
         """Another button in the group may tap between adverts without a held state."""
         tracker = AdvertisementTracker()
