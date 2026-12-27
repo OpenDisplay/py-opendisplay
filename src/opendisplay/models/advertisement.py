@@ -323,6 +323,15 @@ def decode_sht40(raw: bytes, start_byte: int = SHT40_DEFAULT_MSD_START) -> Sht40
     )
 
 
+def _count_started_over(previous: int, current: int) -> bool:
+    """Whether a press took the count past 15, where it goes on at 0 or 1, depending on the firmware.
+
+    A small step back is an older advertisement that arrived late. 0 is also what a display
+    advertises after a start, so it only counts right after 15.
+    """
+    return previous - current > 7 if current else previous == 15
+
+
 class AdvertisementTracker:
     """Track per-device v1 advertisements and emit button transitions.
 
@@ -432,7 +441,8 @@ class AdvertisementTracker:
                     )
                 continue
 
-            missed_short_press = curr.press_count > prev.press_count and not prev.pressed and not curr.pressed
+            counted = curr.press_count > prev.press_count or _count_started_over(prev.press_count, curr.press_count)
+            missed_short_press = counted and not prev.pressed and not curr.pressed
             if missed_short_press:
                 events.append(
                     ButtonChangeEvent(
