@@ -143,6 +143,26 @@ async with opendisplay.connect("AA:BB:CC:DD:EE:FF", ...) as dev:
     await dev.display.show(image, use_measured_palettes=False)
 ```
 
+### Looking Up a Palette
+
+`get_palette_for_display()` returns the built-in palette for a panel ID and colour scheme,
+without a device or connection: the measured one if there is one, otherwise the idealised one. The
+result is an `epaper_dithering.Palette`:
+
+```python
+from opendisplay import get_palette_for_display
+
+display = config.displays[0]
+palette = get_palette_for_display(
+    display.panel_ic_type,
+    display.color_scheme,
+    size_mm=(display.active_width_mm, display.active_height_mm),
+)
+```
+
+`size_mm` tells apart panels that share a panel ID; without it the larger one is assumed.
+`use_measured=False` always returns the idealised palette.
+
 ### Tone and Gamut
 
 Two opt-in strengths from `0.0` (off, the default) to `1.0`:
