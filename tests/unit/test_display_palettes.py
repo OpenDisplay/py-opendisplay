@@ -10,6 +10,7 @@ import pytest
 from epaper_dithering import DitherMode, DitherOptions, Palette, dither_image
 from PIL import Image
 
+import opendisplay
 from opendisplay.device import prepare_image
 from opendisplay.display_palettes import (
     IDEAL_PALETTE_FILES,
@@ -144,6 +145,14 @@ def test_the_split_scheme_takes_the_bwgbry_palette() -> None:
 
 def test_use_measured_false() -> None:
     assert get_palette_for_display(55, ColorScheme.BWRY, use_measured=False).measured is False
+
+
+def test_the_public_name_is_the_same_function() -> None:
+    assert opendisplay.get_palette_for_display is get_palette_for_display
+    known = opendisplay.get_palette_for_display(55, ColorScheme.BWRY)
+    unknown = opendisplay.get_palette_for_display(0xFFFF, ColorScheme.BWRY)
+    assert known == load_palette_file("ep397yr_bwry.json")
+    assert unknown == load_palette_file("ideal_bwry.json")
 
 
 def test_accepts_int_scheme() -> None:

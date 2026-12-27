@@ -23,6 +23,7 @@ from .device import (
 )
 from .discovery import discover_devices, discover_devices_with_adv
 from .discovery_ip import IpDeviceInfo, discover_ip_devices
+from .display_palettes import get_palette_for_display
 from .encoding.hold import PriorConflictError
 from .exceptions import (
     AuthenticationError,
@@ -321,6 +322,7 @@ __all__ = [
     "read_sensor_values",
     "decode_button_event",
     "voltage_to_percent",
+    "get_palette_for_display",
     "build_landing_url",
     "build_landing_payload",
     "parse_landing_url",

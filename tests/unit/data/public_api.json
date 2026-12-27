@@ -198,6 +198,7 @@
     "firmware_release_repo",
     "get_board_type_name",
     "get_manufacturer_name",
+    "get_palette_for_display",
     "note_to_index",
     "parse_advertisement",
     "parse_landing_payload",
