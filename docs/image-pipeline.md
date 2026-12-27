@@ -116,7 +116,9 @@ py-opendisplay automatically selects the best color palette for your display bas
 ### Measured and Idealised Palettes
 
 **Measured palettes** (default) use colours measured on real panels:
-- Spectra 6 7.3" (ep73_spectra_800x480), also used for the 13.3" split panel (T133A01)
+- Spectra 6 7.3" (ep73_spectra_800x480)
+- Spectra 6 7.09" (GDEB0709E01)
+- Spectra 6 13.3" split panel (T133A01)
 - 3.97" BWRY (ep397yr_800x480)
 
 **Idealised palettes** use the pure colours of the display's colour scheme (black, white, red, ...).
@@ -139,9 +141,14 @@ GRAY4 uses the `code_map` only when the 0xB1 sets `panel_flags` bit 2 (GRAY4_MAP
 To use the idealised palette even where a measured one exists (useful for testing or comparison):
 
 ```python
-async with opendisplay.connect("AA:BB:CC:DD:EE:FF", ...) as dev:
-    await dev.display.show(image, use_measured_palettes=False)
+from opendisplay import OpenDisplayDevice
+
+async with OpenDisplayDevice("AA:BB:CC:DD:EE:FF", use_measured_palettes=False) as device:
+    await device.upload_image(image)
 ```
+
+`opendisplay.connect()` does not have this setting, and the `use_measured_palettes` argument of
+`dev.display.show()` counts only with `mode` (see [drive-modes.md](drive-modes.md)).
 
 ### Looking Up a Palette
 
@@ -161,7 +168,14 @@ palette = get_palette_for_display(
 ```
 
 `size_mm` tells apart panels that share a panel ID; without it the larger one is assumed.
-`use_measured=False` always returns the idealised palette.
+An unknown panel ID, `None` or `use_measured=False` gives the idealised palette. An unknown colour
+scheme raises `ValueError`.
+
+Uploads without a drive mode dither to this palette, following the device's
+`use_measured_palettes`. A drive mode can use another colour scheme and the palette of its
+calibration packet (0xB0); a multi-pass mode always uses that palette. To preview a drive mode
+offline, use `prepare_drive_mode()`; see
+[drive-modes.md](drive-modes.md#encoding-apart-from-sending).
 
 ### Tone and Gamut
 

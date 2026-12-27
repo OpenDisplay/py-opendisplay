@@ -111,7 +111,7 @@ def get_palette_for_display(
     so colours that request them come out solid.
 
     ``size_mm`` is the panel's active width and height from its config. It tells apart panels
-    that share a panel ID; without it (or with zeros) the larger one is assumed.
+    that share a panel ID; without it (or with both zero) the larger one is assumed.
 
     Raises:
         ValueError: ``color_scheme`` is not a known wire value.
