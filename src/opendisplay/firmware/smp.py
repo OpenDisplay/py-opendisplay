@@ -133,7 +133,10 @@ class SmpClient:
             establish_connection,
         )
 
-        from ..transport.connection import bleak_client_kwargs  # pylint: disable=import-outside-toplevel
+        from ..transport.connection import (  # pylint: disable=import-outside-toplevel
+            bleak_client_kwargs,
+            may_use_services_cache,
+        )
 
         return await establish_connection(
             BleakClientWithServiceCache,
@@ -141,6 +144,7 @@ class SmpClient:
             self._ble_device.name or self._ble_device.address,
             disconnected_callback=self._on_disconnect,
             max_attempts=3,
+            use_services_cache=may_use_services_cache(self._ble_device),
             **bleak_client_kwargs(),
         )
 
