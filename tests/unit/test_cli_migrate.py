@@ -669,6 +669,30 @@ def test_a_claimed_device_in_a_session_takes_the_backups_secrets(
     assert written.wifi_config == _wifi() and written.findmy_config_raw == findmy
 
 
+@pytest.mark.parametrize(
+    ("stored_end", "same"),
+    [(b"q" * 29, True), (b"q" * 28 + b"x", False), (b"", False)],
+    ids=["whole", "another last byte", "cut to 32 bytes"],
+)
+def test_a_long_wifi_password_of_a_backup_is_written_and_compared_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored_end: bytes, same: bool
+) -> None:
+    config = _plain(panel=1500, wifi_config=_wifi(b"p" * 32 + b"q" * 29))
+    device = _device(None)
+    device.security.sec2_session_open = True
+    device.stored_after_write = dataclasses.replace(config, wifi_config=_wifi(b"p" * 32 + stored_end))
+    _patch(monkeypatch, device)
+
+    if same:
+        _migrate("--from-backup", str(_backup(tmp_path, config)))
+    else:
+        with pytest.raises(SystemExit) as exit_info:
+            _migrate("--from-backup", str(_backup(tmp_path, config)))
+        assert exit_info.value.code == 1
+
+    assert [c.wifi_config for c in device.written] == [config.wifi_config]
+
+
 async def test_offline_uses_the_bundled_drive_data() -> None:
     db = await cli_migrate._panel_database(argparse.Namespace(offline=True, release=None))
     assert db.source == "bundled"

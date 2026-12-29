@@ -118,6 +118,11 @@ A display whose config is read-only (third-party firmware, or an OpenDisplay con
 `firmware_flags` CONFIG_READ_ONLY) refuses the write with `ConfigReadOnlyError`; nothing is stored,
 and retrying does not help. It refuses `clear_config()` with `ConfigClearError`.
 
+A WiFi password may have up to 61 bytes if the display reports READ_IDENT level 11 or higher
+(`dev.profile.ident.proto_minor`). `wifi_config.password` and the JSON files hold it whole. Other
+displays take 32 bytes: a write with a longer password raises `NotPermittedError`, and nothing is
+sent. A password of more than 61 bytes or a WiFi name of more than 32 raises `ValueError`.
+
 `dev.config.clear()` / `device.clear_config()` erases the stored config (CONFIG_CLEAR 0x0045) and
 refreshes the profile. A claimed firmware 3.0 device keeps its reset-pin settings (the 0x27 packet).
 
