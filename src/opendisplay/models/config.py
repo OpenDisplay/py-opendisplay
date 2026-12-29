@@ -818,7 +818,7 @@ class WifiConfig:
     encryption_type: int  # uint8
     server_url: bytes  # 64-byte null-terminated string buffer
     server_port: int  # uint16 (big-endian / network byte order)
-    reserved: bytes = b""  # 29 bytes; empty = all zero. On the wire a longer password continues here
+    reserved: bytes = b""  # 29 bytes; empty = all zero. On the wire (password_ext) a longer password continues here
 
     SIZE: ClassVar[int] = 160
 
@@ -847,11 +847,6 @@ class WifiConfig:
     def password_text(self) -> str:
         """Get password as decoded text."""
         return self.decode_c_string(self.password)
-
-    @property
-    def password_stored(self) -> bool:
-        """The display has a password that it does not return; written back like this, it keeps it for this network."""
-        return not any(self.password) and self.reserved[:1] == b"\x01"
 
     @property
     def server_url_text(self) -> str:
@@ -907,18 +902,19 @@ class WifiConfig:
 
     def to_bytes(self) -> bytes:
         """Serialize to firmware packet bytes."""
+        self.__post_init__()  # a name or password assigned later has to fit as well
         ssid = self.ssid[:32].ljust(32, b"\x00")
         password = self.password[:32].ljust(32, b"\x00")
         server_url = self.server_url[:64].ljust(64, b"\x00")
-        # Only the display says that it has a password.
-        reserved = self.password[32:61] if any(self.password) or self.password_stored else self.reserved[:29]
+        # Only a password that fills the whole field continues in password_ext.
+        reserved = (self.password[32:61] if password[-1] else self.reserved[:29]).ljust(29, b"\x00")
         return (
             ssid
             + password
             + bytes([self.encryption_type & 0xFF])
             + server_url
             + self.server_port.to_bytes(2, byteorder="big")
-            + reserved.ljust(29, b"\x00")
+            + reserved
         )
 
 

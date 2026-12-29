@@ -118,6 +118,11 @@ A display whose config is read-only (third-party firmware, or an OpenDisplay con
 `firmware_flags` CONFIG_READ_ONLY) refuses the write with `ConfigReadOnlyError`; nothing is stored,
 and retrying does not help. It refuses `clear_config()` with `ConfigClearError`.
 
+A WiFi password may have up to 61 bytes if the display reports READ_IDENT level 11 or higher
+(`dev.profile.ident.proto_minor`). `wifi_config.password` and the JSON files hold it whole. Other
+displays take 32 bytes: a write with a longer password raises `NotPermittedError`, and nothing is
+sent. A password of more than 61 bytes or a WiFi name of more than 32 raises `ValueError`.
+
 `dev.config.clear()` / `device.clear_config()` erases the stored config (CONFIG_CLEAR 0x0045) and
 refreshes the profile. A claimed firmware 3.0 device keeps its reset-pin settings (the 0x27 packet).
 
@@ -138,12 +143,6 @@ async with OpenDisplayDevice(mac_address="BB:CC:DD:EE:FF:00") as device:
 
 `import_config_json()` raises `ValueError` if required packets (`system`, `manufacturer`, `power`) or all display packets are missing.
 JSON packet id `38` (`wifi_config` / TLV `0x26`) is supported for import/export.
-
-A display that reports READ_IDENT level 11 (`dev.profile.ident.proto_minor`) does not return its WiFi
-password and its FindMy keys. `wifi_config.password_stored` (in JSON: `password_stored`) then says that
-there is a password. Writing the config back as it was read keeps both; a network with another name or
-encryption type has no password until you give one. Such a display also takes a WiFi password of up to
-61 bytes. Others take 32, and `write_config()` raises `NotPermittedError` for more.
 
 The CLI equivalent is `opendisplay export-config` / `opendisplay write-config` (see [cli.md](cli.md));
 `export-config` keeps config packets this library does not recognise in an `unparsed_tail` field, so writing the file back restores them.
