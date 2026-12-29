@@ -227,6 +227,35 @@ def test_system_hold_pins_matching_named_fields_and_blob_do_not_warn(caplog: pyt
     assert not caplog.records
 
 
+_SETTLE_SYSTEM = _SPARSE_SYSTEM[:14] + b"\x14" + _SPARSE_SYSTEM[15:]
+
+
+def test_panel_settle_binary_roundtrip() -> None:
+    system = SystemConfig.from_bytes(_SETTLE_SYSTEM)
+
+    assert (system.pwr_settle_10ms, system.reserved) == (20, _SPARSE_SYSTEM[14:20])
+    assert serialize_system_config(system) == _SETTLE_SYSTEM
+    assert serialize_system_config(replace(system, pwr_settle_10ms=0)) == _SPARSE_SYSTEM
+
+
+def test_panel_settle_json_roundtrip() -> None:
+    exported = config_to_json(parse_config_response(_with_system_payload(_SETTLE_SYSTEM)))
+    fields = exported["packets"][0]["fields"]
+
+    assert (fields["pwr_settle_10ms"], fields["reserved"]) == (20, _SETTLE_SYSTEM[5:20].hex())
+    assert serialize_system_config(config_from_json(exported).system) == _SETTLE_SYSTEM
+    fields["pwr_settle_10ms"] = 0
+    assert serialize_system_config(config_from_json(exported).system) == _SPARSE_SYSTEM
+    del fields["pwr_settle_10ms"]
+    assert serialize_system_config(config_from_json(exported).system) == _SETTLE_SYSTEM
+
+
+def test_panel_settle_rejects_a_different_reserved_byte() -> None:
+    system = SystemConfig(0, 0, 0, 0xFF, reserved=b"\x14", pwr_settle_10ms=40)
+    with pytest.raises(ValueError, match="conflicts with its byte in reserved"):
+        serialize_system_config(system)
+
+
 def test_system_hold_pins_json_without_hold_fields() -> None:
     config = _base_config(displays=[_display()])
     exported = config_to_json(config)

@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from ..protocol.config_serializer import pack_hold_and_reserved
 from .config import (
     BinaryInputs,
     DataBus,
@@ -100,7 +101,7 @@ def _parse_encryption_key(value: object) -> bytes:
 
 
 def _system_config_from_json(fields: dict[str, Any]) -> SystemConfig:
-    """Read named hold fields or the Config Builder's original 15-byte blob."""
+    """Read named hold and settle fields or the Config Builder's original 15-byte blob."""
     blob = _parse_hex_bytes(fields.get("reserved", "0x0"), 15)
     raw_pins = fields.get("sleep_hold_pins", list(blob[:8]))
     if not isinstance(raw_pins, list):
@@ -110,15 +111,18 @@ def _system_config_from_json(fields: dict[str, Any]) -> SystemConfig:
         communication_modes=_parse_int(fields.get("communication_modes", "0")),
         device_flags=_parse_int(fields.get("device_flags", "0")),
         pwr_pin=_parse_int(fields.get("pwr_pin", "0xff")),
-        reserved=blob[9:],
+        reserved=b"\x00" + blob[10:],
         pwr_pin_2=_parse_int(fields.get("pwr_pin_2", "0xff")),
         pwr_pin_3=_parse_int(fields.get("pwr_pin_3", "0xff")),
         sleep_hold_pins=tuple(_parse_int(pin) for pin in raw_pins),
         sleep_hold_high=_parse_int(fields.get("sleep_hold_high", blob[8])),
+        pwr_settle_10ms=_parse_int(fields.get("pwr_settle_10ms", blob[9])),
     )
-    packed = system.pack_hold_and_reserved()
+    packed = pack_hold_and_reserved(system)
     if any(blob) and packed[:9] != blob[:9]:
         _LOGGER.warning("Ignoring hold bytes from system_config reserved blob in favor of named sleep hold fields")
+    if any(blob) and packed[9] != blob[9]:
+        _LOGGER.warning("Ignoring settle byte from system_config reserved blob in favor of named pwr_settle_10ms field")
     return system
 
 
@@ -133,11 +137,13 @@ def _system_config_to_json(system: SystemConfig) -> dict[str, Any]:
         "pwr_pin_3": f"0x{system.pwr_pin_3:02x}",
         "reserved": "0x0",
     }
-    blob = system.pack_hold_and_reserved()
+    blob = pack_hold_and_reserved(system)
     if any(blob):
         pins = blob[:8] if len(system.reserved) > 6 else system.sleep_hold_pins
         fields["sleep_hold_pins"] = list(pins)
         fields["sleep_hold_high"] = blob[8]
+        if blob[9]:
+            fields["pwr_settle_10ms"] = blob[9]
         # The Config Builder serializes the 15-byte field as unprefixed hex.
         fields["reserved"] = blob.hex()
     return fields

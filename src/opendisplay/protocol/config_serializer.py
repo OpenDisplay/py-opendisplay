@@ -88,6 +88,27 @@ def calculate_config_crc(data: bytes) -> int:
     return crc
 
 
+def pack_hold_and_reserved(system: SystemConfig) -> bytes:
+    """Pack the hold slots, mask, panel settle and reserved tail into wire bytes 5–19."""
+    if len(system.sleep_hold_pins) > 8:
+        raise ValueError("sleep_hold_pins accepts at most 8 slots")
+    if not 0 <= (mask := system.sleep_hold_high) <= 0xFF:
+        raise ValueError("sleep_hold_high must be a uint8 mask")
+    if not 0 <= (settle := system.pwr_settle_10ms) <= 0xFF:
+        raise ValueError("pwr_settle_10ms must be a uint8")
+    hold = bytes(system.sleep_hold_pins).ljust(8, b"\x00") + bytes([mask])
+    if len(system.reserved) <= 6:
+        packed = hold + system.reserved.ljust(6, b"\x00")
+    else:
+        packed = system.reserved[:15].ljust(15, b"\x00")
+        has_settings = mask != 0 or any(pin not in (0, 0xFF) for pin in system.sleep_hold_pins)
+        if has_settings and not packed.startswith(hold):
+            raise ValueError("legacy reserved bytes are ambiguous with non-default sleep hold fields")
+    if settle and packed[9] not in (0, settle):
+        raise ValueError("pwr_settle_10ms conflicts with its byte in reserved")
+    return packed[:9] + bytes([settle or packed[9]]) + packed[10:]
+
+
 def serialize_system_config(config: SystemConfig) -> bytes:
     """Serialize SystemConfig to 22 bytes.
 
@@ -98,7 +119,8 @@ def serialize_system_config(config: SystemConfig) -> bytes:
     - pwr_pin: uint8
     - sleep_hold_pins: 8 bytes
     - sleep_hold_high: uint8
-    - reserved: 6 bytes
+    - pwr_settle_10ms: uint8
+    - reserved: 5 bytes
     - pwr_pin_2: uint8
     - pwr_pin_3: uint8
 
@@ -116,7 +138,7 @@ def serialize_system_config(config: SystemConfig) -> bytes:
         config.pwr_pin,
     )
 
-    data += config.pack_hold_and_reserved()
+    data += pack_hold_and_reserved(config)
     data += bytes([config.pwr_pin_2 & 0xFF, config.pwr_pin_3 & 0xFF])
     return data
 
