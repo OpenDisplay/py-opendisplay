@@ -90,7 +90,8 @@ uv run python examples/listen_advertisements.py --duration 60 --all
 py-opendisplay uses `bleak-retry-connector` for robust BLE connections with:
 - Automatic retry logic with exponential backoff
 - Connection slot management for ESP32 Bluetooth proxies
-- GATT service caching for faster reconnections
+- GATT service caching for faster reconnections (not for a display found by BlueZ, which reads
+  the services on every connection)
 - Better error categorization
 
 The command characteristic (0x2446) is found by its UUID in service 0x2446, as the OpenDisplay

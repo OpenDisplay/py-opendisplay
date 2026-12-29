@@ -49,6 +49,20 @@ def bleak_client_kwargs() -> dict[str, Any]:
     return {}
 
 
+def may_use_services_cache(device: BLEDevice) -> bool:
+    """Whether a connection to ``device`` may start with the GATT services of an earlier one.
+
+    Not on BlueZ (a device found by a local adapter there carries its D-Bus path). When the
+    services of a display change, as in the update mode of a BG22, BlueZ before 5.88 stores the
+    new ones as secondary services. It then takes them for changed on every later connection and
+    replaces them while the connection is already in use, and a request sent to a replaced
+    characteristic is never answered. Without the cache, bleak waits until BlueZ has read the
+    services, which it does on every connection anyway.
+    """
+    details = getattr(device, "details", None)
+    return not (sys.platform == "linux" and isinstance(details, dict) and "path" in details)
+
+
 class BLEConnection:
     """Manages BLE connection to OpenDisplay device.
 
@@ -80,7 +94,8 @@ class BLEConnection:
             ble_device: Optional BLEDevice from Home Assistant bluetooth integration
             timeout: Connection timeout in seconds (default: 10)
             max_attempts: Maximum connection attempts for bleak-retry-connector (default: 4)
-            use_services_cache: Enable GATT service caching for faster reconnections (default: True)
+            use_services_cache: Enable GATT service caching for faster reconnections (default: True).
+                BlueZ reads the services on every connection, see ``may_use_services_cache``.
             disconnected_callback: Optional callback invoked when the link drops
                 (either an unexpected disconnect or a graceful one).
         """
@@ -215,7 +230,7 @@ class BLEConnection:
             device=device,
             name=device.name or self.mac_address,
             max_attempts=self.max_attempts,
-            use_services_cache=use_services_cache,
+            use_services_cache=use_services_cache and may_use_services_cache(device),
             timeout=self.timeout,
             disconnected_callback=self._on_disconnect,
             **bleak_client_kwargs(),
