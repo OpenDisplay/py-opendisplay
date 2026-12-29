@@ -811,10 +811,10 @@ async def test_read_claim_mode_refusal() -> None:
 
 @pytest.mark.asyncio
 async def test_read_claim_first_refusal() -> None:
-    """[FF][51][FC]: an unclaimed display takes firmware updates only once it is claimed."""
+    """[FF][51][FC]: an unclaimed display takes no firmware update right now, as after a release until it restarts."""
     device = OpenDisplayDevice(mac_address="AA:BB:CC:DD:EE:FF")
     device._attach(_FakeConnection([b"\xff\x51\xfc"]))
-    with pytest.raises(ClaimFirstError, match="claim it first"):
+    with pytest.raises(ClaimFirstError, match="restart it, or claim it"):
         await device._channel.read(timeout=5.0)
 
 

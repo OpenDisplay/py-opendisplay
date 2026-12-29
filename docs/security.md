@@ -28,8 +28,9 @@ works on such a display.
 
 Firmware 3.5 also changes two things around the claim:
 
-- **Updates need a claim.** An unclaimed display refuses firmware updates (`[FF][51][FC]`,
-  `ClaimFirstError`); `update()` refuses before sending anything. Claim it, then update.
+- **After a release or a factory reset, a display takes no firmware update until it has restarted**
+  (`[FF][51][FC]`, `ClaimFirstError`). Restart it, then update. Any other unclaimed display takes
+  updates from anyone in range, as before; a claimed one only from its owner.
 - **A failed claim quarantines the display for 10 minutes.** When claim mode ends without a claim,
   the unclaimed display refuses drawing and config writes (`[FF][cmd][FB]`, `QuarantinedError`)
   for 10 minutes, or until it is power-cycled.
@@ -146,7 +147,7 @@ Both exceptions are subclasses of `AuthenticationError`, which can be used as a 
 
 Other three-byte refusals are not about keys: `ClaimModeError` (`[FF][cmd][FD]`, the display is
 in claim mode: try again later, or claim it), `ClaimFirstError` (`[FF][51][FC]`, an unclaimed
-firmware 3.5 display refuses an update: claim it), `QuarantinedError` (`[FF][cmd][FB]`, a claim
+display takes no update right now: restart or claim it), `QuarantinedError` (`[FF][cmd][FB]`, a claim
 failed less than 10 minutes ago: wait, power-cycle, or claim) and `FrameTooLongError`
 (`[FF][cmd][FE]`, a frame over the display's 244-byte limit, a library bug worth reporting). All
 are `ProtocolError`s.

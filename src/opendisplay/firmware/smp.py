@@ -61,7 +61,7 @@ _RC_NAMES: Final = {
     8: "not supported",
     9: "corrupt",
     10: "busy",
-    11: "denied",
+    11: "denied; a display that was released or reset must be restarted first",
 }
 
 
@@ -163,7 +163,8 @@ class SmpClient:
             await self.disconnect()
             raise SmpError(
                 "The display offers no SMP service: firmware 2.x has none, and a claimed nRF display "
-                "shows it only for the link after an unlock"
+                "shows it only for the link after an unlock. A display that was released or reset must be "
+                "restarted first"
             )
         self._characteristic = characteristic
         self.write_size = await self._write_size(client, characteristic)

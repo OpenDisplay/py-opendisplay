@@ -10,8 +10,14 @@ from typing import Any
 
 import pytest
 
-from opendisplay import redraw
-from opendisplay.exceptions import BLEConnectionError, OpenDisplayError, OTAError
+from opendisplay import OpenDisplayDevice, redraw
+from opendisplay.exceptions import (
+    BLEConnectionError,
+    OpenDisplayConnectionError,
+    OpenDisplayError,
+    OpenDisplayTimeoutError,
+    OTAError,
+)
 from opendisplay.firmware import UpdateOutcome, UpdateRefusedError, smp, update, updater
 from opendisplay.models.enums import ICType
 from opendisplay.models.ident import FirmwareTarget
@@ -38,9 +44,13 @@ class _Legacy:
         self._ble_device = None
         self._device_name = None
         self.clear_error: Exception | None = None
+        self._channel = SimpleNamespace(read=self._confirm_dfu)
 
     async def trigger_dfu_bootloader(self) -> None:
         self.calls.append("enter_dfu")
+
+    async def _confirm_dfu(self, timeout: float) -> bytes:
+        return b"\x00\x51"
 
     async def clear_gatt_cache(self) -> bool:
         self.calls.append("clear_gatt_cache")
@@ -202,6 +212,29 @@ async def test_an_unclaimed_esp32_is_updated_confirmed_and_left_connected(monkey
     assert "enter_dfu" not in device.calls  # unclaimed, normal mode: nothing to unlock
     assert progress == [(len(ESP32_S3_IMAGE), len(ESP32_S3_IMAGE))]
     assert device.connected
+
+
+@pytest.mark.parametrize(("old", "new"), [("3.4.0", "3.5.0"), ("3.5.0", "3.5.1")])
+@pytest.mark.parametrize(
+    ("target", "image", "ic_type"),
+    [
+        (FirmwareTarget.ESP32, ESP32_S3_IMAGE, ICType.ESP32_S3),
+        (FirmwareTarget.NRF52840, MCUBOOT_IMAGE, ICType.NRF52840),
+    ],
+)
+async def test_an_unclaimed_display_is_updated_to_3_5_and_from_it(
+    monkeypatch: pytest.MonkeyPatch, target: FirmwareTarget, image: bytes, ic_type: int, old: str, new: str
+) -> None:
+    # 3.5 takes updates while unclaimed, as firmware before it (Firmware_Unified SECURITY_V3 § 6.1).
+    device = _Device(target=target, ic_type=ic_type, version=old, versions_after=[new, new])
+    before = [_slot(0, old, OLD, active=True, confirmed=True)]
+    _Smp(monkeypatch, device, [before, [_slot(0, new, NEW, active=True, confirmed=True)]])
+
+    result = await update(device, image, find_device=_find_app)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert (result.version_before, result.version_after) == (old, new)
+    assert "enter_dfu" not in device.calls
 
 
 async def test_the_reboot_is_noted_as_a_redraw_so_the_reconnect_waits(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -489,12 +522,6 @@ async def test_the_update_can_be_run_twice_with_the_same_image(monkeypatch: pyte
     ("kwargs", "image", "message"),
     [
         ({"claim_mode": True}, ESP32_S3_IMAGE, "claim mode"),
-        ({"version": "3.5.0"}, ESP32_S3_IMAGE, "not claimed"),
-        (
-            {"version": "3.5.0", "target": FirmwareTarget.EFR32BG22, "ic_type": ICType.EFR32BG22},
-            GBL_IMAGE,
-            "not claimed",
-        ),
         ({"version": "2.24.0"}, ESP32_S3_IMAGE, "first move to 3.0"),
         (
             {"version": "2.3.0", "target": FirmwareTarget.NRF52840, "ic_type": ICType.NRF52840},
@@ -570,6 +597,51 @@ async def test_an_unclaimed_bg22_still_needs_enter_dfu_to_reach_its_apploader(mo
     assert device.calls == ["clear_gatt_cache", "enter_dfu", "disconnect", "silabs_ota:OTA", "connect", "read_ident"]
     assert sent == [GBL_IMAGE]
     assert progress == [(len(GBL_IMAGE) // 2, len(GBL_IMAGE)), (len(GBL_IMAGE), len(GBL_IMAGE))]
+
+
+async def test_an_unclaimed_bg22_on_3_5_is_updated(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = _bg22(version="3.5.0", versions_after=["3.5.1"])
+    sent = _silabs(monkeypatch, device)
+
+    result = await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert result.outcome is UpdateOutcome.UPDATED
+    assert (result.version_before, result.version_after) == ("3.5.0", "3.5.1")
+    assert "enter_dfu" in device.calls and sent == [GBL_IMAGE]
+
+
+def _bg22_answering(fake_transport: Any, answer: bytes | Exception) -> tuple[_Device, Any]:
+    """An unclaimed 3.5.0 BG22 with the real OpenDisplayDevice: ``answer`` is what comes back on the link."""
+    transport = fake_transport([answer])
+    legacy = OpenDisplayDevice(mac_address=ADDRESS)
+    legacy._attach(transport)
+    device = _bg22(version="3.5.0")
+    device.legacy = legacy  # type: ignore[assignment]
+    return device, transport
+
+
+async def test_a_bg22_that_refuses_the_update_is_not_reported_as_waiting_in_its_apploader(
+    monkeypatch: pytest.MonkeyPatch, fake_transport: Any
+) -> None:
+    # [FF][51][FC]: released or reset, and not restarted since.
+    device, _ = _bg22_answering(fake_transport, b"\xff\x51\xfc")
+    sent = _silabs(monkeypatch, device)
+
+    with pytest.raises(UpdateRefusedError, match="not claimed.*Restart it, or claim it"):
+        await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert sent == [] and device.connected
+
+
+@pytest.mark.parametrize("lost", [OpenDisplayTimeoutError("silent"), OpenDisplayConnectionError("link dropped")])
+async def test_a_bg22_whose_answer_to_enter_dfu_gets_lost_is_not_a_refusal(
+    fake_transport: Any, lost: Exception
+) -> None:
+    device, transport = _bg22_answering(fake_transport, lost)
+
+    await updater.enable_ota(device)  # type: ignore[arg-type]
+
+    assert transport.written == [b"\x00\x51"]
 
 
 async def test_a_bg22_that_reappears_as_its_apploader_is_waiting_for_an_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -765,30 +837,6 @@ async def test_the_unlock_for_a_further_smp_link_waits_for_the_drop_before_closi
     await unlock()
 
     assert device.calls[-3:] == ["enter_dfu", "dropped", "disconnect"]
-
-
-async def test_enable_ota_refuses_an_unclaimed_display_on_3_5() -> None:
-    from opendisplay.device.api import FirmwareView
-
-    device = _Device(version="3.5.0")
-    with pytest.raises(UpdateRefusedError, match="not claimed"):
-        await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
-    assert device.calls == []
-
-
-async def test_enable_ota_turns_the_claim_first_refusal_into_a_refused_update() -> None:
-    """A build that reports an older version still answers [FF][51][FC] when unclaimed."""
-    from opendisplay.device.api import FirmwareView
-    from opendisplay.exceptions import ClaimFirstError
-
-    device = _Device(target=FirmwareTarget.EFR32BG22, ic_type=ICType.EFR32BG22)
-
-    async def refuse() -> None:
-        raise ClaimFirstError()
-
-    device.legacy.trigger_dfu_bootloader = refuse  # type: ignore[method-assign]
-    with pytest.raises(UpdateRefusedError, match="not claimed"):
-        await FirmwareView(device).enable_ota()  # type: ignore[arg-type]
 
 
 async def test_enable_ota_refuses_in_claim_mode() -> None:
