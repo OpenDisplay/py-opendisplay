@@ -147,6 +147,10 @@ selects high when set and low when clear. The firmware ignores mask bits for unu
 JSON includes both named fields and the Config Builder's 15-byte `reserved` hex blob when any of those bytes is nonzero.
 An all-zero blob exports as `"reserved": "0x0"`. On import, named fields override conflicting hold bytes and log a warning.
 
+`config.system.pwr_settle_10ms` is the wait after `pwr_pin` switches the panel power on, in steps of 10 ms: `0` is the
+default of 800 ms, and values above `200` count as 2000 ms. Firmware that does not know the field waits 800 ms.
+JSON includes it when it is not zero, and on import it overrides its byte in `reserved` in the same way.
+
 The CLI equivalent is `opendisplay export-config` / `opendisplay write-config` (see [cli.md](cli.md));
 `export-config` keeps config packets this library does not recognise in an `unparsed_tail` field, so writing the file back restores them.
 
