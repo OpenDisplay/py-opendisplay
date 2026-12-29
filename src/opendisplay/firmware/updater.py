@@ -201,17 +201,18 @@ async def enable_ota(device: Device) -> None:
     since it is what reboots it into the AppLoader. An unclaimed ESP32 or nRF needs nothing.
 
     Raises:
-        UpdateRefusedError: The display is in claim mode, or an unclaimed BG22 refused: from firmware 3.5
-            on it takes no update after a release or a factory reset until it has restarted.
+        UpdateRefusedError: The display is in claim mode, or a BG22 refused: from firmware 3.5 on it
+            takes no update after a release or a factory reset until it has restarted.
     """
     _refuse_claim_mode(device)
     status = device.security.status
     claimed = status is not None and status.state == SecState.CLAIMED
     try:
         if _METHODS.get(_target(device) or -1) == APPLOADER:
-            await enter_apploader(device.legacy)
-            if status is not None and status.state == SecState.UNCLAIMED:
-                await _read_dfu_answer(device)
+            async with device.legacy._transaction():  # pylint: disable=protected-access
+                await enter_apploader(device.legacy)
+                if device.profile.firmware["major"] >= 3:
+                    await _read_dfu_answer(device)
         elif claimed:
             await _send_unlock(device)
     except ClaimFirstError as err:
@@ -219,7 +220,7 @@ async def enable_ota(device: Device) -> None:
 
 
 async def _read_dfu_answer(device: Device) -> None:
-    """Read an unclaimed BG22's answer to ENTER_DFU, so that a refusal raises ``ClaimFirstError``.
+    """Read a BG22's answer to ENTER_DFU, so that a refusal raises ``ClaimFirstError``.
 
     Without this a display that refused would be reported as waiting in its AppLoader. The answer
     can get lost when the link drops: silence is no refusal, the search for the AppLoader decides.

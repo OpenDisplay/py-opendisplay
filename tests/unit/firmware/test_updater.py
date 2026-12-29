@@ -52,6 +52,10 @@ class _Legacy:
     async def _confirm_dfu(self, timeout: float) -> bytes:
         return b"\x00\x51"
 
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        yield
+
     async def clear_gatt_cache(self) -> bool:
         self.calls.append("clear_gatt_cache")
         if self.clear_error is not None:
@@ -620,11 +624,13 @@ def _bg22_answering(fake_transport: Any, answer: bytes | Exception) -> tuple[_De
     return device, transport
 
 
+@pytest.mark.parametrize("known", [SecState.UNCLAIMED, SecState.CLAIMED, None])
 async def test_a_bg22_that_refuses_the_update_is_not_reported_as_waiting_in_its_apploader(
-    monkeypatch: pytest.MonkeyPatch, fake_transport: Any
+    monkeypatch: pytest.MonkeyPatch, fake_transport: Any, known: SecState | None
 ) -> None:
-    # [FF][51][FC]: released or reset, and not restarted since.
+    # [FF][51][FC]: released or reset, and not restarted since. The state read on connect may be old or missing.
     device, _ = _bg22_answering(fake_transport, b"\xff\x51\xfc")
+    device.security.status = None if known is None else SimpleNamespace(state=known, claim_mode=False)
     sent = _silabs(monkeypatch, device)
 
     with pytest.raises(UpdateRefusedError, match="not claimed.*Restart it, or claim it"):
@@ -642,6 +648,20 @@ async def test_a_bg22_whose_answer_to_enter_dfu_gets_lost_is_not_a_refusal(
     await updater.enable_ota(device)  # type: ignore[arg-type]
 
     assert transport.written == [b"\x00\x51"]
+
+
+async def test_no_other_command_gets_the_answer_to_enter_dfu(fake_transport: Any) -> None:
+    device, transport = _bg22_answering(fake_transport, b"\x00\x51")
+    read, held = transport.read_response, []
+
+    async def read_notification(*args: Any, **kwargs: Any) -> bytes:
+        held.append(device.legacy._command_lock.locked())
+        return await read(*args, **kwargs)
+
+    transport.read_response = read_notification
+    await updater.enable_ota(device)  # type: ignore[arg-type]
+
+    assert held == [True] and not device.legacy._command_lock.locked()
 
 
 async def test_a_bg22_that_reappears_as_its_apploader_is_waiting_for_an_image(monkeypatch: pytest.MonkeyPatch) -> None:
