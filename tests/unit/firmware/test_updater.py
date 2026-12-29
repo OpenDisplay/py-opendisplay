@@ -650,6 +650,23 @@ async def test_a_bg22_whose_answer_to_enter_dfu_gets_lost_is_not_a_refusal(
     assert transport.written == [b"\x00\x51"]
 
 
+async def test_a_refusal_inside_the_session_is_not_reported_as_waiting_in_the_apploader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A claimed display seals its refusals, and SecureChannel.read() returns those as bytes.
+    async def read(timeout: float) -> bytes:
+        return b"\xff\x51\xf2"
+
+    device = _bg22(version="3.5.0")
+    device.legacy._channel.read = read
+    sent = _silabs(monkeypatch, device)
+
+    with pytest.raises(UpdateRefusedError, match="refused the update.*ff51f2.*connect again"):
+        await update(device, GBL_IMAGE, find_device=_find_apploader)  # type: ignore[arg-type]
+
+    assert sent == [] and device.connected
+
+
 async def test_no_other_command_gets_the_answer_to_enter_dfu(fake_transport: Any) -> None:
     device, transport = _bg22_answering(fake_transport, b"\x00\x51")
     read, held = transport.read_response, []

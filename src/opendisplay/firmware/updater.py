@@ -220,17 +220,24 @@ async def enable_ota(device: Device) -> None:
 
 
 async def _read_dfu_answer(device: Device) -> None:
-    """Read a BG22's answer to ENTER_DFU, so that a refusal raises ``ClaimFirstError``.
+    """Read a BG22's answer to ENTER_DFU, so that a refusal raises.
 
     Without this a display that refused would be reported as waiting in its AppLoader. The answer
     can get lost when the link drops: silence is no refusal, the search for the AppLoader decides.
+
+    Raises:
+        ClaimFirstError: An unclaimed display takes no update right now.
+        UpdateRefusedError: The display refused inside the session, which ``read()`` returns as bytes.
     """
     channel = device.legacy._channel  # pylint: disable=protected-access
     try:
         with redraw.no_wait():
-            await channel.read(_DFU_ANSWER_TIMEOUT_S)
+            answer = await channel.read(_DFU_ANSWER_TIMEOUT_S)
     except (OpenDisplayConnectionError, OpenDisplayTimeoutError) as err:
         _LOGGER.debug("No answer to ENTER_DFU from %s: %s", device.legacy.mac_address, err)
+        return
+    if answer[:1] == b"\xff":
+        raise UpdateRefusedError(f"The display refused the update (answer {answer.hex()}): connect again, then retry")
 
 
 async def _send_unlock(device: Device) -> None:
