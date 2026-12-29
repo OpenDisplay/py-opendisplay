@@ -9,15 +9,22 @@ library call, as the spec requires of every implementation.
 from __future__ import annotations
 
 import secrets
+from dataclasses import dataclass
 from typing import Final
 
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+from Crypto.Protocol.DH import key_agreement
+from Crypto.PublicKey import ECC
 
-from ..crypto import aes_cmac
+from ..crypto import aes_ccm_decrypt, aes_ccm_encrypt, aes_cmac
 from .errors import Sec2BadPointError
 
-PrivateKey = ec.EllipticCurvePrivateKey
+
+@dataclass(frozen=True, repr=False)
+class PrivateKey:
+    """Keep the private scalar out of EccKey repr output."""
+
+    key: ECC.EccKey
+
 
 CCM_NONCE_LEN: Final = 13
 CCM_TAG_LEN: Final = 12
@@ -41,33 +48,32 @@ def _check_nonce(nonce: bytes) -> None:
 def ccm_encrypt(key: bytes, nonce: bytes, aad: bytes, plaintext: bytes) -> bytes:
     """AES-128-CCM with a 13-byte nonce and a 12-byte tag; returns ``ciphertext || tag``."""
     _check_nonce(nonce)
-    return AESCCM(key, tag_length=CCM_TAG_LEN).encrypt(nonce, plaintext, aad)
+    return aes_ccm_encrypt(key, nonce, aad, plaintext)
 
 
 def ccm_decrypt(key: bytes, nonce: bytes, aad: bytes, ct_tag: bytes) -> bytes:
     """Open ``ciphertext || tag``.
 
     Raises:
-        cryptography.exceptions.InvalidTag: The tag does not verify.
+        InvalidTag: The tag does not verify.
     """
     _check_nonce(nonce)
-    return AESCCM(key, tag_length=CCM_TAG_LEN).decrypt(nonce, ct_tag, aad)
+    return aes_ccm_decrypt(key, nonce, aad, ct_tag)
 
 
 def _public_bytes(private: PrivateKey) -> bytes:
-    numbers = private.public_key().public_numbers()
-    return numbers.x.to_bytes(32, "big") + numbers.y.to_bytes(32, "big")
+    return private.key.public_key().export_key(format="SEC1", compress=False)[1:]
 
 
 def generate_key_pair() -> tuple[PrivateKey, bytes]:
     """A fresh P-256 key pair: the private key and its public ``X || Y``."""
-    private = ec.derive_private_key(secrets.randbelow(P256_N - 1) + 1, ec.SECP256R1())
+    private = PrivateKey(ECC.generate(curve="P-256"))
     return private, _public_bytes(private)
 
 
 def key_pair_from_scalar(scalar: bytes) -> tuple[PrivateKey, bytes]:
     """The key pair of a given scalar. For tests and vectors only."""
-    private = ec.derive_private_key(int.from_bytes(scalar, "big"), ec.SECP256R1())
+    private = PrivateKey(ECC.construct(curve="P-256", d=int.from_bytes(scalar, "big")))
     return private, _public_bytes(private)
 
 
@@ -86,10 +92,8 @@ def is_valid_point(q: bytes) -> bool:
 
 
 def _exchange(private: PrivateKey, peer_q: bytes) -> bytes:
-    peer = ec.EllipticCurvePublicNumbers(
-        int.from_bytes(peer_q[:32], "big"), int.from_bytes(peer_q[32:], "big"), ec.SECP256R1()
-    ).public_key()
-    return private.exchange(ec.ECDH(), peer)
+    peer = ECC.import_key(b"\x04" + peer_q, curve_name="P-256")
+    return key_agreement(eph_priv=private.key, eph_pub=peer, kdf=bytes)
 
 
 def ecdh(private: PrivateKey, peer_q: bytes) -> bytes:
@@ -101,3 +105,53 @@ def ecdh(private: PrivateKey, peer_q: bytes) -> bytes:
     if not is_valid_point(peer_q):
         raise Sec2BadPointError()
     return _exchange(private, peer_q)
+
+
+def claim_scalar() -> bytes:
+    """Rejection-sample an independent nonzero P-256 scalar."""
+    while True:
+        sample = secrets.token_bytes(32)
+        if bytes(32) < sample < P256_N.to_bytes(32, "big"):
+            return sample
+
+
+def claim_password(wide: bytes) -> bytes:
+    """C1 wide reduction with a nonzero result."""
+    from ._p256 import reduce_password
+
+    if len(wide) != 40:
+        raise ValueError("Expected a 40-byte password mapping")
+    scalar = reduce_password(wide, P256_N)
+    if secrets.compare_digest(scalar, bytes(32)):
+        raise Sec2BadPointError("Invalid claim password scalar")
+    return scalar
+
+
+def claim_share(private: bytes, password: bytes) -> bytes:
+    """Compute role A's fresh masked share."""
+    from ._p256 import M, spake
+
+    return spake(private, password, M, None)
+
+
+def claim_joint(private: bytes, password: bytes, ours: bytes, peer: bytes) -> bytes:
+    """Reject reflected or non-canonical shares before unmasking role B's point."""
+    from ._p256 import N, spake
+
+    if peer == ours or peer[:1] != b"\x04" or not is_valid_point(peer[1:]):
+        raise Sec2BadPointError()
+    return spake(private, password, N, peer)
+
+
+def check_claim_crypto() -> None:
+    """Exercise all native operations with public inputs before spending a Start."""
+    from ._p256 import N, spake
+
+    try:
+        scalar = claim_password((1).to_bytes(40, "big"))
+        peer = spake(scalar, scalar, N, None)
+        joint = claim_joint(scalar, scalar, claim_share(scalar, scalar), peer)
+        if joint[1:] != key_pair_from_scalar(scalar)[1]:
+            raise Sec2BadPointError("P-256 self-test failed")
+    except (AttributeError, OSError) as exc:
+        raise Sec2BadPointError("P-256 operations unavailable") from exc

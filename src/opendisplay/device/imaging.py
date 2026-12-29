@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
 from epaper_dithering import DbsParams, DitherMode, DitherOptions, Palette, dither_image
@@ -572,3 +572,69 @@ def prepare_drive_mode(  # pylint: disable=too-many-arguments
         rotate=rotate,
     )
     return DriveModeImage(drive_mode, frames, processed)
+
+
+class _ImagePreparation:  # pylint: disable=too-few-public-methods
+    """Prepare an image using the device's current capabilities and configuration."""
+
+    if TYPE_CHECKING:
+        _capabilities: DeviceCapabilities | None
+        _config: GlobalConfig | None
+        _fw_version: FirmwareVersion | None
+        _use_measured_palettes: bool
+
+        @property
+        def _third_party(self) -> bool: ...
+
+    def _ensure_capabilities(self) -> DeviceCapabilities:
+        """Ensure device capabilities are available.
+
+        Returns:
+            DeviceCapabilities instance
+
+        Raises:
+            RuntimeError: If device not interrogated/configured
+        """
+        if not self._capabilities:
+            raise RuntimeError("Device capabilities unknown - interrogate first or provide config/capabilities")
+        return self._capabilities
+
+    def _prepare_image(
+        self,
+        image: Image.Image,
+        dither_mode: DitherMode,
+        compress: bool,
+        serpentine: bool = True,
+        exposure: float = 1.0,
+        saturation: float = 1.0,
+        shadows: float = 0.0,
+        highlights: float = 0.0,
+        tone: float = 0.0,
+        gamut: float = 0.0,
+        fit: FitMode = FitMode.CONTAIN,
+        rotate: Rotation = Rotation.ROTATE_0,
+        dbs: DbsParams | bool | None = None,
+    ) -> tuple[bytes, bytes | None, Image.Image]:
+        """Prepare image for upload. Internal wrapper for the module-level prepare_image()."""
+        capabilities = self._ensure_capabilities()
+        # A third-party display's 0x0043 is its own version: the 2.x upload bugs say nothing about it.
+        firmware = None if self._third_party else self._fw_version
+        _warn_firmware_upload_limitations(capabilities.color_scheme, capabilities.width, firmware)
+        return prepare_image(
+            image,
+            config=self._config,
+            capabilities=capabilities,
+            use_measured_palettes=self._use_measured_palettes,
+            dither_mode=dither_mode,
+            compress=compress,
+            serpentine=serpentine,
+            exposure=exposure,
+            saturation=saturation,
+            shadows=shadows,
+            highlights=highlights,
+            tone=tone,
+            gamut=gamut,
+            fit=fit,
+            rotate=rotate,
+            dbs=dbs,
+        )

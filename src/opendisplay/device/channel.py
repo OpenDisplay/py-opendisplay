@@ -11,7 +11,8 @@ import asyncio
 import hmac
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -32,9 +33,10 @@ from ..exceptions import (
     ClaimModeError,
     FrameTooLongError,
     IntegrityCheckError,
+    InvalidResponseError,
+    OpenDisplayConnectionError,
     OpenDisplayTimeoutError,
     ProtocolError,
-    QuarantinedError,
 )
 from ..protocol import (
     CHUNK_SIZE,
@@ -42,6 +44,7 @@ from ..protocol import (
     ENCRYPTED_CHUNK_SIZE,
     MAX_START_PAYLOAD,
     PIPE_FRAME_OVERHEAD,
+    CommandCode,
     build_authenticate_step1,
     build_authenticate_step2,
 )
@@ -49,9 +52,10 @@ from ..protocol.responses import (
     is_authenticate_challenge_frame,
     parse_authenticate_challenge,
     parse_authenticate_success,
-    unpack_command_code,
 )
-from ..sec2.errors import Sec2RecordError
+from ..protocol.slots import FLASH_ERASE_ALL
+from ..sec2.errors import ClaimQuarantinedError, Sec2RecordError
+from ..sec2.session import D2H_OVERHEAD, Sec2Session
 from ..sec2.wire import Refusal
 from ..transport import Transport
 
@@ -70,6 +74,21 @@ TIMEOUT_AUTH = 5.0
 
 # Frames a session may discard while one answer is awaited.
 _MAX_DISCARDED_FRAMES = 8
+_SEC2_RECORD_REFUSALS = (Refusal.ENGINE_FAULT, Refusal.RECORD, Refusal.REPLAY, Refusal.INTEGRITY)
+_FLASH_ERASE_ALL_ACK = bytes([0, CommandCode.FLASH_ERASE, FLASH_ERASE_ALL])
+_CONFIG_OR_BOOT_WRITES = frozenset(
+    int(command).to_bytes(2, "big")
+    for command in (
+        CommandCode.WRITE_CONFIG,
+        CommandCode.WRITE_CONFIG_CHUNK,
+        CommandCode.CONFIG_CLEAR,
+        CommandCode.REBOOT,
+    )
+)
+
+
+class FrameLimitError(ProtocolError):
+    """Too many unexpected frames arrived while a response was still outstanding."""
 
 
 class Session(Protocol):
@@ -240,6 +259,11 @@ class SecureChannel:
         self._session_timeout = session_timeout
         # Set by whoever opens a SEC2 session: runs a fresh handshake with the same key.
         self.renew: Callable[[], Awaitable[None]] | None = None
+        self._guard: Callable[[], None] | None = None
+        self._before_next_write: Callable[[], None] | None = None
+        self._generation = 0
+        self.configuration_generation = 0
+        self._retired = False
 
     async def authenticate(self, key: bytes) -> None:
         """Establish a 2.x session with ``key``; later frames are encrypted and decrypted.
@@ -257,6 +281,71 @@ class SecureChannel:
         """
         self.session = None
         self.renew = None
+        self._generation += 1
+
+    @property
+    def link_identity(self) -> tuple[int, object]:
+        """Identify the current link including reconnects on the same transport."""
+        return self._generation, getattr(self.transport, "link_identity", self.transport)
+
+    def require_link(self, identity: tuple[int, object]) -> None:
+        """Reject a retired or replaced link before another command can use it."""
+        if self._retired or not self.transport.is_connected or self.link_identity != identity:
+            raise OpenDisplayConnectionError(
+                "The connection changed during multi-pass image storage. Start a fresh attempt"
+            )
+
+    async def retire(self, identity: tuple[int, object]) -> None:
+        """Retire the original connection after an ambiguous mutation."""
+        if self.link_identity == identity:
+            # The next facade attachment creates a new channel.
+            self._retired = True
+            try:
+                await self.transport.disconnect()
+            finally:
+                self.reset()
+
+    @contextmanager
+    def pin_session(self, require_owner: Callable[[], None]) -> Iterator[None]:
+        """Check owner, link and session identity. Only the device expires an active transfer."""
+        session = self.session
+
+        def check() -> None:
+            require_owner()
+            if self.session is not session:
+                raise AuthenticationRequiredError(
+                    "The session changed during multi-pass image storage. Start a fresh attempt"
+                )
+
+        check()
+        self._guard = check
+        try:
+            yield
+        finally:
+            self._guard = None
+
+    async def prepare_session(self) -> None:
+        """Renew a session if needed before beginning a pinned transaction."""
+        await self._reauthenticate_if_needed()
+
+    @contextmanager
+    def before_next_write(self, action: Callable[[], None]) -> Iterator[None]:
+        """Run ``action`` once, just before the first :meth:`write` in this block reaches the transport.
+
+        It does not run when nothing gets that far, such as when the re-authentication before
+        the command fails.
+        """
+        self._before_next_write = action
+        try:
+            yield
+        finally:
+            self._before_next_write = None
+
+    def _check_guard(self) -> None:
+        if self._retired:
+            raise OpenDisplayConnectionError("The connection was retired; reconnect before sending commands")
+        if self._guard is not None:
+            self._guard()
 
     def _seal(self, frame: bytes) -> bytes:
         """Wrap ``frame`` under the active session, or return it unchanged without one.
@@ -275,9 +364,18 @@ class SecureChannel:
                 Without Response (used for 0x71 data chunks); applies whether or not
                 the frame is encrypted.
         """
-        if self.session is not None:
+        self._check_guard()
+        if self.session is not None and self._guard is None:
             await self._reauthenticate_if_needed()
-        await self.transport.write_command(self._seal(frame), response=response)
+        if frame[:2] in _CONFIG_OR_BOOT_WRITES:
+            # A lost write acknowledgement can still mean a new config or boot.
+            self.configuration_generation += 1
+        sealed = self._seal(frame)
+        if (action := self._before_next_write) is not None:
+            self._before_next_write = None
+            action()
+        await self.transport.write_command(sealed, response=response)
+        self._check_guard()
 
     async def write_last(self, frame: bytes) -> None:
         """Write a command after which the device resets, sleeps or cuts its power.
@@ -306,7 +404,9 @@ class SecureChannel:
         (response=True). Re-authentication is intentionally skipped: it runs once
         before 0x0080 and never mid-stream (Part 1 §1.6).
         """
+        self._check_guard()
         await self.transport.write_command(self._seal(frame), response=response, drain_stale=False)
+        self._check_guard()
 
     async def _reauthenticate_if_needed(self) -> None:
         """Re-authenticate proactively at 90% of the session's lifetime.
@@ -340,39 +440,50 @@ class SecureChannel:
         """Read a response, decrypting it if an active session exists.
 
         Raises:
-            AuthenticationRequiredError: If device returns 0xFE (encryption required, no active session)
-            IntegrityCheckError: If device returns 0xFF (decrypt/integrity check failed, command not executed)
+            AuthenticationRequiredError: A plaintext reply reports that a session is required.
+            ClaimFirstError: The unclaimed device takes firmware updates only once it is claimed.
+            ClaimModeError: The device refused the command in claim mode.
+            ClaimQuarantinedError: The unclaimed device is temporarily refusing writes.
+            FrameTooLongError: The device refused a frame over its limit.
+            IntegrityCheckError: A plaintext reply reports legacy decryption failure.
+            Sec2RecordError: A sealed SEC2 reply reports that the device rejected the command record.
         """
         raw, opened = await self._read_session_frame(timeout)
-        if opened:
+        if len(raw) != 3:
             return raw
-        # Three-byte refusals (opendisplay_protocol.h § 11.2(5), (12)), matched by exact length so a
-        # 4-byte [FF][cmd][err][00] NACK is never one: [00][cmd][FE] needs a session (2.x and 3.x),
-        # [FF][cmd][FD] is claim mode, [FF][51][FC] claim first, [FF][cmd][FB] quarantine,
-        # [FF][cmd][FE] a frame over the display's limit.
-        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.CLAIM_MODE:
-            raise ClaimModeError(raw[1])
-        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.CLAIM_FIRST:
-            raise ClaimFirstError(raw[1])
-        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.QUARANTINED:
-            raise QuarantinedError(raw[1])
-        if len(raw) == 3 and raw[0] == 0xFF and raw[2] == Refusal.OVERSIZE:
-            raise FrameTooLongError(raw[1])
-        if len(raw) == 3 and raw[0] == 0x00 and raw[2] == 0xFE:
-            raise AuthenticationRequiredError(
-                "Device requires an encryption key — pass encryption_key=bytes.fromhex('...') to OpenDisplayDevice"
-            )
-        # Firmware returns [cmd_high, cmd_low, 0xFF] (3 bytes) when an encrypted
-        # command fails AES-GCM decryption / tag verification. The command was
-        # NOT executed, so it must not be treated as an ACK — the 2-byte echo
-        # otherwise matches the expected command code and passes validation.
-        # Distinct from the 2-byte {0xFF, 0xFF} compressed-failure frame and
-        # 4-byte NACK frames, which have different lengths.
-        if len(raw) == 3 and raw[2] == 0xFF:
-            raise IntegrityCheckError(
-                f"Device rejected command 0x{unpack_command_code(raw):04x}: "
-                "decryption/integrity check failed (command not executed) — likely a dropped or corrupted packet"
-            )
+        status, command, code = raw
+        if status == 0xFF:
+            # The dispatcher uses the same refusal bytes in plaintext and sealed replies (header § 10).
+            if code == Refusal.QUARANTINED and self.session is None:
+                raise ClaimQuarantinedError()
+            if code == Refusal.CLAIM_MODE:
+                raise ClaimModeError(command)
+            if code == Refusal.CLAIM_FIRST:
+                raise ClaimFirstError(command)
+            if code == Refusal.OVERSIZE:
+                raise FrameTooLongError(command)
+            if opened and isinstance(self.session, Sec2Session) and code in _SEC2_RECORD_REFUSALS:
+                raise Sec2RecordError(f"Device rejected sealed command 0x{command:04x}: record error 0x{code:02x}")
+        elif status == 0x00 and not opened:
+            # The session gate sends these ACK-shaped statuses in plaintext.
+            if code == 0xFE:
+                raise AuthenticationRequiredError(
+                    "Device requires an encryption key — pass encryption_key=bytes.fromhex('...') to OpenDisplayDevice"
+                )
+            if code == 0xFF:
+                if raw == _FLASH_ERASE_ALL_ACK and self.session is None:
+                    return raw
+                raise IntegrityCheckError(
+                    f"Device rejected command 0x{command:04x}: "
+                    "decryption/integrity check failed (command not executed) — likely a dropped or corrupted packet"
+                )
+        return raw
+
+    async def read_store_reply(self, timeout: float) -> bytes:
+        """Read a qualified reply with its application sealing enforced."""
+        raw, opened = await self._read_session_frame(timeout)
+        if self.session is not None and not opened and raw != bytes([0, CommandCode.STORE, 0xFE]):
+            raise InvalidResponseError("Qualified store reply was not sealed by the active session")
         return raw
 
     async def _read_session_frame(self, timeout: float) -> tuple[bytes, bool]:
@@ -391,6 +502,7 @@ class SecureChannel:
         """
         discarded_refusal: bytes | None = None
         for _ in range(_MAX_DISCARDED_FRAMES + 1):
+            self._check_guard()
             try:
                 raw = await self.transport.read_response(timeout=timeout)
             except OpenDisplayTimeoutError as err:
@@ -401,6 +513,7 @@ class SecureChannel:
                     "discarded (firmware before Firmware_Unified 6ad0ee0 does not seal refusals; update it "
                     "to see the reason)"
                 ) from err
+            self._check_guard()
             session = self.session
             if session is None:
                 return raw, False
@@ -415,7 +528,16 @@ class SecureChannel:
             _LOGGER.warning("Discarding an unsealed %d-byte frame the session does not allow", len(raw))
             if len(raw) >= 3 and raw[0] == 0xFF:
                 discarded_refusal = raw[:8]
-        raise ProtocolError(f"More than {_MAX_DISCARDED_FRAMES} frames were discarded while waiting for an answer")
+        raise FrameLimitError(f"More than {_MAX_DISCARDED_FRAMES} frames were discarded while waiting for an answer")
+
+    def response_overhead(self) -> int:
+        """Number of envelope bytes added to an encrypted application response."""
+        if isinstance(self.session, Sec2Session):
+            return D2H_OVERHEAD
+        if isinstance(self.session, LegacySession):
+            # Legacy CCM keeps the two-byte opcode and adds nonce, length and tag.
+            return LegacySession.ENCRYPTED_RESPONSE_MIN_LEN - 2
+        return 0
 
     def start_payload_limit(self) -> int:
         """The largest plaintext START command (opcode included) the current session can carry.
@@ -425,7 +547,7 @@ class SecureChannel:
         """
         return self.session.direct_chunk_size if self.session is not None else MAX_START_PAYLOAD
 
-    def direct_chunk_size(self) -> int:
+    def direct_chunk_size(self, max_frame: int | None = None) -> int:
         """Data bytes per 0x71 DIRECT_WRITE chunk for the current session and transport.
 
         Encrypted BLE session -> ENCRYPTED_CHUNK_SIZE (154); plain BLE ->
@@ -434,11 +556,13 @@ class SecureChannel:
         wire frame.
         """
         if self.session is not None:
-            return self.session.direct_chunk_size
-        max_frame = self.transport.max_frame
-        if max_frame > DEFAULT_MAX_FRAME:
-            return max_frame - 2
-        return CHUNK_SIZE
+            size = self.session.direct_chunk_size
+        elif self.transport.max_frame > DEFAULT_MAX_FRAME:
+            size = self.transport.max_frame - 2
+        else:
+            size = CHUNK_SIZE
+        # DIRECT DATA has one fewer header byte than PIPE DATA.
+        return size if max_frame is None else min(size, self.pipe_data_size(max_frame) + 1)
 
     def pipe_data_size(self, frame_eff: int) -> int:
         """Chunk data capacity for a pipe frame at ``frame_eff`` bytes.

@@ -1,4 +1,4 @@
-"""The SEC2 sealed session (SECURITY_V2.md § 9) and its handshake, CMD_SEC_AUTH HELLO / FINISH.
+"""The SEC2 sealed session (SECURITY_V3.md § 9) and its handshake, CMD_SEC_AUTH HELLO / FINISH.
 
 ``Sec2Session`` implements the ``Session`` protocol of ``device/channel.py``, next to the 2.x
 ``LegacySession``. A port of od-sec2.js ``ClientRecordLayer`` / ``sealH2d`` / ``sealD2h`` and of
@@ -7,22 +7,27 @@ od-sec2-session.js ``authenticate``.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
-from cryptography.exceptions import InvalidTag
-
+from ..crypto import InvalidTag
 from ..protocol.commands import ENCRYPTED_CHUNK_SIZE
 from . import kdf, wire
 from .errors import (
     Sec2DeviceError,
+    Sec2Error,
+    Sec2FragmentError,
     Sec2MutualAuthError,
     Sec2RecordError,
     Sec2SessionLostError,
+    Sec2UncorrelatedRefusal,
+    SecErr,
     typed_device_error,
 )
 from .primitives import PrivateKey, ccm_decrypt, ccm_encrypt, ecdh, generate_key_pair
@@ -141,24 +146,39 @@ class Sec2Session:  # pylint: disable=too-many-instance-attributes
         return frame_eff - H2D_OVERHEAD - 1
 
 
-async def send_fragments(transport: Transport, cmd_lo: int, sub: int, body: bytes, frag_max: int) -> None:
-    """Send one handshake message as fragments, each a write-with-response (§ 3.3)."""
-    for frame in wire.fragment(cmd_lo, sub, body, frag_max):
-        await transport.write_command(frame, response=True)
-
-
-async def receive(transport: Transport, cmd_lo: int, sub: int, frag_max: int) -> bytes:
-    """Reassemble one handshake reply; frames of other commands are skipped.
-
-    Raises:
-        Sec2DeviceError: The device answered with a SEC error.
-        Sec2FragmentError: The reply broke the fragment rules.
-    """
-    reassembler = wire.Reassembler(cmd_lo, sub, wire.body_length("d2h", 0x0000 | cmd_lo, sub), frag_max)
-    while True:
-        body = reassembler.feed(await transport.read_response(timeout=TIMEOUT_HANDSHAKE))
-        if body is not None:
-            return body
+async def _round(
+    transport: Transport,
+    sub: wire.AuthSub,
+    body: bytes,
+    *,
+    check: Callable[[], None] | None,
+    installing: bool,
+    remaining: Callable[[], float] | None,
+    invoke: Callable[[], None] | None = None,
+) -> bytes:
+    frame = wire.value(wire.CMD_SEC_AUTH, sub, body)
+    if check:
+        check()
+    if invoke:
+        invoke()
+    await transport.write_command(frame, response=True)
+    if check:
+        check()
+    timeout = min(TIMEOUT_HANDSHAKE, remaining()) if remaining else TIMEOUT_HANDSHAKE
+    # A transport may extend ordinary reads while a redraw is in progress.
+    async with asyncio.timeout(timeout if remaining else None):
+        response = await transport.read_response(timeout=timeout)
+    if check:
+        check()
+    error = wire.parse_sec_error(response)
+    if error and error[0] == wire.CMD_SEC_AUTH and error[2] == SecErr.AUTH_FAILED:
+        if not installing and sub == wire.AuthSub.FINISH and error[1] != sub:
+            raise Sec2UncorrelatedRefusal("Uncorrelated FINISH refusal. Recovery paused")
+    if error and error[:2] == (wire.CMD_SEC_AUTH, sub):
+        if error[2] == SecErr.AUTH_FAILED and sub != wire.AuthSub.FINISH:
+            raise Sec2FragmentError("Unexpected authentication refusal")
+        raise Sec2DeviceError(*error)
+    return wire.reply(response, wire.CMD_SEC_AUTH, {sub: 81 if sub == wire.AuthSub.HELLO else 18})[1]
 
 
 async def authenticate(  # pylint: disable=too-many-arguments
@@ -166,9 +186,11 @@ async def authenticate(  # pylint: disable=too-many-arguments
     k_dev: bytes,
     uid: bytes,
     *,
-    frag_max: int = wire.FRAG_MAX_MIN,
+    install: Callable[[], None] | None = None,
+    remaining: Callable[[], float] | None = None,
     _key_pair: tuple[PrivateKey, bytes] | None = None,
     _nc: bytes | None = None,
+    require_link: Callable[[], None] | None = None,
 ) -> Sec2Session:
     """Open a session with a claimed device: SEC_AUTH HELLO, then FINISH (§ 9.2, § 9.3).
 
@@ -178,21 +200,36 @@ async def authenticate(  # pylint: disable=too-many-arguments
     Raises:
         Sec2AuthFailedError: The device refused our proof (wrong key). No session is opened.
         Sec2MutualAuthError: The device's proof failed: a wrong device or an attacker.
-        Sec2DeviceError: Another SEC error (NOT_CLAIMED, LOCKED, RATE_LIMITED, ...).
+        Sec2DeviceError: Another SEC error (NOT_CLAIMED, LOCKED, RATE_LIMITED, ...). UNSUPPORTED means
+            the display refused this connection and says nothing about the key.
     """
-    cmd_lo = wire.CMD_SEC_AUTH & 0xFF
     transport.drain_notifications()  # § 9.7 rule 3
     private, qc = _key_pair if _key_pair is not None else generate_key_pair()
     nc = _nc if _nc is not None else secrets.token_bytes(16)
     try:
-        hello_body = bytes([wire.VERSION, frag_max]) + qc + nc
-        await send_fragments(transport, cmd_lo, wire.AuthSub.HELLO, hello_body, frag_max)
-        hello = await receive(transport, cmd_lo, wire.AuthSub.HELLO, frag_max)
+        hello_body = bytes([wire.VERSION, 86]) + qc + nc
+        hello = await _round(
+            transport,
+            wire.AuthSub.HELLO,
+            hello_body,
+            check=require_link,
+            remaining=remaining,
+            installing=install is not None,
+        )
         dflags, qd, nd = hello[0], hello[1:65], hello[65:81]
+        if bool(dflags & wire.DFLAG_INSTALL) != (install is not None) or (install and dflags & wire.DFLAG_KEY_LEGACY):
+            raise Sec2Error("Unexpected SEC_AUTH purpose")
         ta = kdf.auth_transcript(dflags, uid, qc, qd, nc, nd)
         prk = kdf.extract(kdf.key_hierarchy(k_dev, uid).k_ext, ecdh(private, qd))
-        await send_fragments(transport, cmd_lo, wire.AuthSub.FINISH, kdf.kdf(prk, "OD2/auth-c", ta), frag_max)
-        finish = await receive(transport, cmd_lo, wire.AuthSub.FINISH, frag_max)
+        finish = await _round(
+            transport,
+            wire.AuthSub.FINISH,
+            kdf.kdf(prk, "OD2/auth-c", ta),
+            check=require_link,
+            remaining=remaining,
+            installing=install is not None,
+            invoke=install,
+        )
     except Sec2DeviceError as err:
         raise typed_device_error(err) from err
     if not hmac.compare_digest(finish[:16], kdf.kdf(prk, "OD2/auth-d", ta)):

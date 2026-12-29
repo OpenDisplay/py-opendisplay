@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .device.named_store import NamedStoreIdentity
+    from .models.stores import StoreCommand
+
 
 class OpenDisplayError(Exception):
     """Base exception for all opendisplay errors."""
 
-    pass
+    # Intended occupant when an error interrupts a qualified multi-pass transfer.
+    named_store_attempt: NamedStoreIdentity | None = None
 
 
 class OpenDisplayConnectionError(OpenDisplayError):
@@ -172,21 +180,6 @@ class ClaimFirstError(ProtocolError):
         self.command = command
 
 
-class QuarantinedError(ProtocolError):
-    """The display refused the command for 10 minutes after a failed claim: ``[FF][cmd][FB]``.
-
-    A claim-mode session ended without a claim, so the unclaimed display refuses drawing and config
-    writes for 10 minutes. Wait, power-cycle the display, or claim it.
-    """
-
-    def __init__(self, command: int) -> None:
-        super().__init__(
-            f"The display refused command 0x{command:04x} after a claim that did not complete; wait up to 10 "
-            "minutes, power-cycle it, or claim it"
-        )
-        self.command = command
-
-
 class FrameTooLongError(ProtocolError):
     """The display refused a frame over its size limit: ``[FF][cmd][FE]`` (a client bug).
 
@@ -239,6 +232,32 @@ class PanelBusyError(ProtocolError):
         self, message: str = "The panel was still busy when the upload started; retry in a few seconds."
     ) -> None:
         super().__init__(message)
+
+
+class SlotStoreNotSupportedError(ProtocolError):
+    """The device does not implement the requested image slot store feature."""
+
+
+class ActionRunnerNotSupportedError(ProtocolError):
+    """The device does not implement the action runner."""
+
+
+class SlotStoreStartError(ProtocolError):
+    """An armed START could not open its slot or spent an invalidated arm."""
+
+
+class DriveModeUnavailableError(InvalidResponseError):
+    """The requested mode index is absent from the device's active drive set (START code 0x03).
+
+    The stored config may have changed since the host read it.
+    """
+
+    def __init__(self, mode: str | int) -> None:
+        self.mode = mode
+        super().__init__(
+            f"The device has no drive mode '{mode}' for the fitted panel (0x03); "
+            "the stored config may have changed since it was read."
+        )
 
 
 class DriveModeSubstitutedError(ProtocolError):
@@ -466,3 +485,49 @@ class OTAError(OpenDisplayError):
     """Firmware update failed."""
 
     pass
+
+
+class DriveRuntimeError(InvalidResponseError):
+    """A live drive stopped after attempting panel operations."""
+
+    def __init__(self, mode: int) -> None:
+        self.mode = mode
+        super().__init__(f"Live drive mode {mode} failed during panel operations (0x0c).")
+
+
+class StoreErrorCode(IntEnum):
+    """Application refusal codes for qualified image stores."""
+
+    MALFORMED = 0x01
+    UNSUPPORTED = 0x02
+    UNKNOWN_STORE = 0x03
+    UNAVAILABLE = 0x04
+    STALE = 0x05
+    FORBIDDEN = 0x06
+    BUSY = 0x07
+    CONFLICT = 0x08
+    CAPACITY = 0x09
+    IO = 0x0A
+    CONFIRMATION = 0x0C
+    MTU = 0x0D
+
+
+class StoreDiscoveryRequiredError(ProtocolError):
+    """The current connection and session require successful qualified store discovery."""
+
+
+class StoreNotSupportedError(ProtocolError):
+    """The peer refused store discovery or did not advertise a qualified capability."""
+
+
+class StoreRefusedError(ProtocolError):
+    """The peer returned an application NACK echoing the requested STORE subcommand."""
+
+    def __init__(self, command: StoreCommand, code: int) -> None:
+        self.command = command
+        try:
+            self.code: StoreErrorCode | int = StoreErrorCode(code)
+        except ValueError:
+            self.code = code
+        reason = self.code.name if isinstance(self.code, StoreErrorCode) else f"0x{code:02x}"
+        super().__init__(f"The device refused STORE {command.name} ({reason}).")

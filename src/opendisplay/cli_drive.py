@@ -8,7 +8,7 @@ from typing import Any
 from epaper_dithering import DitherMode
 from PIL import Image, UnidentifiedImageError
 
-from .cli_common import _connect_args, _console, _device_kwargs, _error, _handle_ble_error, _parse_hex_key, _run
+from .cli_common import _connect_args, _console, _device_kwargs, _error, _handle_ble_error, _run
 from .device import connect
 from .exceptions import OpenDisplayError
 from .models.enums import FitMode, RefreshMode, Rotation
@@ -51,9 +51,7 @@ def cmd_upload_mode(  # pylint: disable=too-many-arguments
     refused = refused_options(args)
     if refused:
         _error(f"--mode cannot be combined with {', '.join(refused)}")
-    kwargs = _device_kwargs(
-        args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls, args.key_store
-    )
+    kwargs = _device_kwargs(args)
     options = {
         "refresh_mode": refresh_mode,
         "dither_mode": dither_mode,

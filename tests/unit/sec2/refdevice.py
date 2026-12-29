@@ -13,7 +13,7 @@ from typing import Any
 
 from opendisplay.protocol.config_serializer import serialize_config
 from opendisplay.sec2 import kdf, wire
-from opendisplay.sec2.primitives import ccm_encrypt, ecdh, generate_key_pair
+from opendisplay.sec2.primitives import ecdh, generate_key_pair
 from opendisplay.sec2.session import Sec2Session, open_h2d, seal_d2h
 
 FW_3_0_2 = b"\x00\x43\x03\x00\x28" + b"0" * 40 + b"\x02"
@@ -42,7 +42,7 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         self.written: list[bytes] = []
         self.session: Sec2Session | None = None
         self.tx_ctr = 0
-        self._parts: list[bytes] = []
+        self.provisional: bytes | None = None
         self._queue: deque[bytes] = deque()
         self._pending: dict[str, Any] = {}
         self._rotation: bytes | None = None
@@ -50,16 +50,13 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         self._connected = False
         #: Refuse this many HELLO / BEGIN with ``refusal`` first (a display pass holds the device).
         self.busy_replies = 0
+        self.pending_holds = 0
         self.refusal = wire.SecErr.BUSY
         self.handshake_starts = 0
         #: Answer these opcodes inside a session with the given refusal frame instead of OK.
         self.refusals: dict[int, bytes] = {}
         #: Seal those refusals (Firmware_Unified 6ad0ee0 on); False sends them unsealed as before.
         self.seal_refusals = True
-        #: Kind HOLD (dflags bit 4): the entry hold resets the display into claim mode after this
-        #: many connection checks; CONFIRM answers ACCEPT_PENDING this many times first.
-        self.hold_after_polls: int | None = None
-        self.accept_pending_replies = 0
 
     # ── Transport ────────────────────────────────────────────────────────────
 
@@ -68,14 +65,11 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
 
     async def disconnect(self) -> None:
         self._connected = False
-        self.session = None
+        self.session = self.provisional = None
+        self._queue.clear()
 
     @property
     def is_connected(self) -> bool:
-        if self.hold_after_polls is not None:
-            self.hold_after_polls -= 1
-            if self.hold_after_polls <= 0:  # the hold completed: reset into claim mode
-                self.hold_after_polls, self.claim_mode, self._connected = None, True, False
         return self._connected
 
     def drain_notifications(self) -> int:
@@ -95,7 +89,8 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         self.written.append(data)
         cmd = int.from_bytes(data[:2], "big")
         if cmd in (wire.CMD_SEC_CLAIM, wire.CMD_SEC_AUTH):
-            self._fragment(data)
+            assert response
+            self._handshake(data)
         elif wire.is_plaintext_opcode(cmd):
             self._plaintext(cmd)
         elif self.session is not None:
@@ -175,11 +170,9 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
 
     # ── handshakes ───────────────────────────────────────────────────────────
 
-    def _fragment(self, data: bytes) -> None:
-        self._parts.append(data[4:])
-        if not data[3] & wire.FRAG_LAST:
-            return
-        body, self._parts = b"".join(self._parts), []
+    def _handshake(self, data: bytes) -> None:
+        assert data[3] == 0x80
+        body = data[4:]
         cmd_lo, sub = data[1], data[2]
         if sub == 1:  # HELLO / BEGIN
             self.handshake_starts += 1
@@ -190,26 +183,31 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         if cmd_lo == wire.CMD_SEC_AUTH & 0xFF:
             self._auth(sub, body)
         else:
-            self._claim(sub, body)
+            assert sub == 5 and not body
+            self.claim_mode = False
+            self._queue.append(data)
 
     def _error(self, cmd_lo: int, sub: int, err: wire.SecErr) -> None:
         self._queue.append(bytes([0xFF, cmd_lo, sub, int(err)]))
 
     def _auth(self, sub: int, body: bytes) -> None:
-        if not self.claimed:
+        key = self.provisional or self.k_dev
+        if not key:
             self._error(0x56, sub, wire.SecErr.NOT_CLAIMED)
             return
-        assert self.k_dev is not None
         if sub == wire.AuthSub.HELLO:
+            assert len(body) == 82 and body[:2] == bytes([2, 86])
             self.session = None
             qc, nc = body[2:66], body[66:82]
             dd, qd = generate_key_pair()
             nd = secrets.token_bytes(16)
             dflags = self.dflags | (wire.DFLAG_KEY_LEGACY if self.key_legacy else 0)
+            if self.provisional:
+                dflags |= wire.DFLAG_INSTALL
             ta = kdf.auth_transcript(dflags, self.uid, qc, qd, nc, nd)
-            prk = kdf.extract(kdf.key_hierarchy(self.k_dev, self.uid).k_ext, ecdh(dd, qc))
-            self._pending = {"ta": ta, "prk": prk, "frag_max": body[1]}
-            self._queue.extend(wire.fragment(0x56, 1, bytes([dflags]) + qd + nd, body[1]))
+            prk = kdf.extract(kdf.key_hierarchy(key, self.uid).k_ext, ecdh(dd, qc))
+            self._pending = {"ta": ta, "prk": prk}
+            self._queue.append(wire.value(0x56, 1, bytes([dflags]) + qd + nd))
             return
         ta, prk = self._pending["ta"], self._pending["prk"]
         if body != kdf.kdf(prk, "OD2/auth-c", ta):
@@ -218,47 +216,77 @@ class RefDevice:  # pylint: disable=too-many-instance-attributes
         keys = kdf.session_keys(prk, ta)
         self.session, self.tx_ctr = Sec2Session(k_h2d=keys.k_h2d, k_d2h=keys.k_d2h, sid=keys.sid), 0
         tag_d = kdf.kdf(prk, "OD2/auth-d", ta)
-        self._queue.extend(wire.fragment(0x56, 2, tag_d + (3600).to_bytes(2, "little"), self._pending["frag_max"]))
+        self.k_dev, self.provisional = key, None
+        self._queue.append(wire.value(0x56, 2, tag_d + (3600).to_bytes(2, "little")))
 
-    def _claim(self, sub: int, body: bytes) -> None:
-        if self.claimed and sub != wire.ClaimSub.EXIT:
-            self._error(0x55, sub, wire.SecErr.ALREADY_CLAIMED)
+
+class ClaimPeer(RefDevice):
+    """Synthetic role B with installation authorized only by a matching proof."""
+
+    direct_ble = True
+    refuse = 0
+    fail_auth = False
+    remaining_ms = 180000
+    now = 1.0
+    attempts = 0
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.events = []
+
+    def status_frame(self):
+        frame = bytearray(super().status_frame())
+        frame[4] |= 0x80
+        frame[18] = 3 if self.claimed else 0
+        return bytes(frame)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def _share(self):
+        from opendisplay.sec2 import primitives
+        from opendisplay.sec2._p256 import N, spake
+
+        self.private = primitives.claim_scalar()
+        self.share = spake(self.private, self.password, N, None)
+        return self.share
+
+    async def write_command(self, data, response=True, drain_stale=True):
+        from opendisplay.sec2._p256 import M, spake
+
+        if data[:2] != b"\0Z":
+            installing = self.provisional is not None and data[:3] == b"\0V\2"
+            await super().write_command(data, response, drain_stale)
+            if installing:
+                self.events.append("finish")
+                if self.fail_auth:
+                    self._queue.clear()
             return
-        if not self.claim_mode:
-            self._error(0x55, sub, wire.SecErr.NOT_IN_CLAIM_MODE)
+        assert response and data[3] == 0x80
+        self.written.append(data)
+        sub, body = data[2], data[4:]
+        if sub == 0x10:
+            assert len(body) == 12 and body[:4] != bytes(4)
+            self.events.append("start")
+            if self.refuse or self.claimed:
+                self._queue.append(wire.value(0x5A, 0x91, bytes([self.refuse or 3, 0, 0])))
+                return
+            self.events.append("draw")
+            self.attempts = 0
+            nonce = secrets.token_bytes(16)
+            sample = self.remaining_ms.to_bytes(4, "little")
+            self.challenge = kdf.Challenge(self.uid, body, nonce, sample)
+            self.password = self.challenge.password(b"004729")
+            self._queue.append(wire.value(0x5A, 0x90, self.uid + nonce + sample + self._share()))
             return
-        p = self._pending
-        if sub == wire.ClaimSub.BEGIN:
-            dd, qd = generate_key_pair()
-            p.clear()
-            p.update(
-                frag_max=body[1], qc=body[2:66], dd=dd, qd=qd, nd=secrets.token_bytes(16), k_new=secrets.token_bytes(16)
-            )
-            cd = kdf.commitment(p["nd"], self.uid, qd, p["qc"])
-            self._queue.extend(wire.fragment(0x55, 1, bytes([self.dflags]) + qd + cd, p["frag_max"]))
-        elif sub == wire.ClaimSub.NONCE:
-            nc = body
-            p["tc"] = tc = kdf.claim_transcript(self.dflags, self.uid, p["qc"], p["qd"], nc, p["nd"])
-            p["prk"] = prk = kdf.extract(bytes(16), ecdh(p["dd"], p["qc"]))
-            wrapped = ccm_encrypt(kdf.kdf(prk, "OD2/wrap", tc), kdf.WRAP_NONCE, kdf.wrap_aad(self.uid), p["k_new"])
-            self.shown_code = kdf.code_from_raw(kdf.code_raw(nc, self.uid, p["qc"], p["qd"], p["nd"]))
-            self._queue.extend(wire.fragment(0x55, 2, p["nd"] + wrapped, p["frag_max"]))
-        elif sub == wire.ClaimSub.CONFIRM:
-            k_conf = kdf.key_hierarchy(p["k_new"], self.uid).k_conf
-            if body != kdf.kdf(k_conf, "OD2/claim-c", p["tc"]):
-                self._error(0x55, sub, wire.SecErr.AUTH_FAILED)
-                return
-            if self.dflags & wire.DFLAG_HOLD and self.accept_pending_replies > 0:
-                self.accept_pending_replies -= 1
-                self._error(0x55, sub, wire.SecErr.ACCEPT_PENDING)
-                return
-            self.k_dev = p["k_new"]
-            keys = kdf.session_keys(p["prk"], p["tc"])
-            self.session, self.tx_ctr = Sec2Session(k_h2d=keys.k_h2d, k_d2h=keys.k_d2h, sid=keys.sid), 0
-            tag_d = kdf.kdf(k_conf, "OD2/claim-d", p["tc"])
-            self._queue.extend(wire.fragment(0x55, 3, tag_d + (3600).to_bytes(2, "little"), p["frag_max"]))
-        else:  # ABORT, EXIT
-            if sub == wire.ClaimSub.EXIT:
-                self.claim_mode = False
-            p.clear()
-            self._queue.extend(wire.fragment(0x55, sub, b"", 20))
+        self.attempts += 1
+        i = self.attempts
+        assert sub == 0x10 + i and len(body) == 97 and i <= 3
+        joint = spake(self.private, self.password, M, body[:65])
+        proof = self.challenge.proof(bytes([i]), body[:65], self.share, joint, self.password)
+        if proof.host != body[65:]:
+            retry = self._share() if i < 3 else b""
+            self._queue.append(wire.value(0x5A, 0xB0 + i, bytes([3 - i, 0, 0]) + retry))
+            return
+        self.provisional = proof.verify(proof.display)
+        self._queue.append(wire.value(0x5A, 0xA0 + i, proof.display))

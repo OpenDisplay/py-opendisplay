@@ -40,8 +40,11 @@ from ..models.profile import DeviceProfile, build_profile, find_drive_mode
 from ..panels import MigrationPlan, PanelDatabase, plan_migration
 from ..partial import PartialState, _generate_etag
 from ..protocol.config_parser import parse_config_response
-from ..sec2.keystore import KeyStore
+from ..sec2.claim import claim_time
+from ..sec2.keystore import KeyStore, PendingClaim
 from ..sec2.wire import SecState
+from ..transport.connection import disconnect_link
+from .channel import FrameLimitError
 from .drive_write import (
     RectWrite,
     drive_frame_key,
@@ -54,7 +57,7 @@ from .drive_write import (
 )
 from .facade import OpenDisplayDevice
 from .imaging import DriveModeImage, prepare_drive_mode
-from .security import SecurityView
+from .security import SecurityView, lan_psk
 
 if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
@@ -66,6 +69,7 @@ if TYPE_CHECKING:
     from ..models.ident import DeviceIdent
     from ..models.panel_drive import DisplayMode
     from ..transport.base import Transport
+    from .stores import QualifiedStoreView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -286,6 +290,8 @@ class DisplayView:
             PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
                 before any I/O.
             DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
+            DriveModeUnavailableError: The named mode is absent from the device's active drive
+                set. The stored config may have changed since it was read.
         """
         legacy = self._device.legacy
         if mode is None and region != "auto":
@@ -360,6 +366,8 @@ class DisplayView:
             PriorConflictError: A changed pixel needs a colour the hold mode cannot draw; raised
                 before any I/O.
             DriveModeSubstitutedError: The device runs another mode; nothing was uploaded.
+            DriveModeUnavailableError: The prepared image's mode is absent from the device's
+                active drive set. The stored config may have changed since it was read.
         """
         mode = self.drive_mode(prepared.mode.name)
         if mode != prepared.mode:
@@ -440,6 +448,7 @@ class DisplayView:
 
             stream = await asyncio.to_thread(zipped) if compressed else None
             async with legacy._transaction():  # pylint: disable=protected-access
+                await legacy._confirm_panel_upload_disarmed()  # pylint: disable=protected-access
                 return await drive_write(
                     uploader,
                     legacy._channel,  # pylint: disable=protected-access
@@ -558,7 +567,11 @@ class Device:
         security: SecurityView | None = None,
         *,
         known_config: GlobalConfig | None = None,
+        claim_selected_at: float | None = None,
     ) -> None:
+        self._claim_selected_at = claim_selected_at
+        self._claim_uid: bytes | None = None
+        self._recovery: Literal["restart", "next"] | None = None
         self.legacy = legacy
         self._known_config = known_config
         self.security = security if security is not None else SecurityView(legacy)
@@ -567,6 +580,18 @@ class Device:
         self.firmware = FirmwareView(self)
         self.security.config_view = self.config  # whether the key is shown on the panel
         self._profile: DeviceProfile | None = None
+        self.legacy._on_action_config = self._adopt_action_config  # pylint: disable=protected-access
+
+    def _adopt_action_config(self, config: GlobalConfig | None) -> None:
+        """Keep the views current when an action edit commits through the facade."""
+        self.config._cached = config  # pylint: disable=protected-access
+        if (profile := self._profile) is not None:
+            self._profile = build_profile(profile.firmware, config, profile.ident, ident_missing=profile.ident_missing)
+
+    @property
+    def stores(self) -> QualifiedStoreView:
+        """Qualified image stores, available after explicit discovery."""
+        return self.legacy.stores
 
     @property
     def profile(self) -> DeviceProfile:
@@ -618,8 +643,8 @@ class Device:
             return await self.legacy.read_ident(), False
         except IdentNotSupportedError:
             return None, True
-        except InvalidResponseError as err:
-            _LOGGER.warning("Ignoring a malformed identity reply from %s: %s", self.legacy.mac_address, err)
+        except (InvalidResponseError, FrameLimitError) as err:
+            _LOGGER.warning("Ignoring an unusable identity reply from %s: %s", self.legacy.mac_address, err)
             return None, True
 
     async def _first_read(self) -> FirmwareVersion:
@@ -631,7 +656,47 @@ class Device:
                 raise
             raise type(err)(f"{err} {redraw.REDRAW_HINT}") from err
 
+    def select_claim(
+        self, selected_at: float, uid: bytes, *, recovery: Literal["restart", "next"] | None = None
+    ) -> None:
+        """Pin a known target before entering this direct BLE connection."""
+        if len(uid) != 8 or self._claim_selected_at is not None:
+            raise ValueError("Select one full eight-byte UID before connecting")
+        self._claim_selected_at = selected_at
+        self._claim_uid = uid
+        self._recovery = recovery
+
+    async def _enter_claim_selection(self, selected_at: float) -> None:
+        """Open the link and prepare the selection; leave no link behind on failure."""
+        try:
+            await self.legacy.__aenter__()  # pylint: disable=unnecessary-dunder-call
+        except asyncio.CancelledError:
+            # A cancellation during notification setup can leave a live client.
+            transport = self.legacy._connection  # pylint: disable=protected-access
+            if transport is not None:
+                await disconnect_link(transport, 0)
+            raise
+        try:
+            await self.security.prepare_selection(selected_at, self._claim_uid, self._recovery)
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+
     async def __aenter__(self) -> Device:
+        if self._claim_selected_at is not None:
+            remaining = self._claim_selected_at + 180 - claim_time()
+            if not 0 < remaining <= 180:
+                raise OpenDisplayTimeoutError("Invalid or expired claim selection")
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    await self._enter_claim_selection(self._claim_selected_at)
+            except TimeoutError as err:
+                # Only this deadline: a caller's own timeout arrives as a cancellation and passes through.
+                if not deadline.expired():
+                    raise
+                raise OpenDisplayTimeoutError("Claim timed out") from err
+            return self
         await self.legacy.__aenter__()
         try:
             try:
@@ -652,7 +717,8 @@ class Device:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.legacy.__aexit__(None, None, None)
+        if not await self.security.close_claim():
+            await self.legacy.__aexit__(None, None, None)
 
 
 def connect(  # pylint: disable=too-many-arguments
@@ -666,8 +732,12 @@ def connect(  # pylint: disable=too-many-arguments
     tls: bool = False,
     psk: bytes | None = None,
     encryption_key: bytes | None = None,
+    uid: bytes | None = None,
+    mac: str | None = None,
     timeout: float = 10.0,
     key_store: KeyStore | None = None,
+    pending_claim: PendingClaim | None = None,
+    claim_selected_at: float | None = None,
     rotate_legacy_key: bool = True,
     config: GlobalConfig | None = None,
 ) -> Device:
@@ -684,12 +754,19 @@ def connect(  # pylint: disable=too-many-arguments
         host: IP address or hostname for a LAN connection.
         port: TCP port for a LAN connection.
         tls: Use TLS-PSK on the LAN connection.
-        psk: TLS pre-shared key.
+        psk: TLS pre-shared key, used as given. Without it, it is derived from the display's key.
         encryption_key: The device's key: a ``LegacyKey`` (firmware 2.x), a ``DeviceKey``
             (firmware 3.0, SEC2), or plain bytes, tried with whichever scheme the device speaks.
+        uid: The 8-byte UID (SEC_STATUS) of a claimed firmware 3.0 display, for ``tls=True``. Needed
+            unless ``mac`` finds it in ``key_store``. A plain ``encryption_key`` is taken as a 2.x
+            key when the UID is unknown.
+        mac: The display's Bluetooth address, for ``tls=True``: the index of its record in
+            ``key_store``, if the store keeps it under the address.
         timeout: Link operation timeout in seconds.
         key_store: Where firmware 3.0 device keys live: tried on connect (at most three), and
             where a claim or a rotation keeps its new key. See ``opendisplay.sec2.keystore``.
+        claim_selected_at: Original claim_time() before opening the direct BLE link. Skip normal profile reads.
+        pending_claim: Recover only this stored transaction on its original UID over BLE.
         rotate_legacy_key: Rotate a key that a 3.0 device migrated from 2.x to a
             device-generated one after the first session (needs ``key_store``; default True).
         config: The device's config as ``config.cached`` gave it on an earlier connection, to
@@ -701,7 +778,11 @@ def connect(  # pylint: disable=too-many-arguments
 
     Raises:
         ValueError: If not exactly one addressing mode is given, as for ``OpenDisplayDevice``.
+        Sec2Error: The UID or the device key for ``tls=True`` is missing, or ``uid`` contradicts the
+            stored record.
     """
+    if host is not None and tls and psk is None:
+        psk = lan_psk(encryption_key, key_store, uid, mac)
     legacy = OpenDisplayDevice(
         mac_address=address,
         device_name=name,
@@ -711,11 +792,17 @@ def connect(  # pylint: disable=too-many-arguments
         port=port,
         tls=tls,
         psk=psk,
-        # A SEC2 key never goes to the 2.x layer (its renewal and the LAN TLS-PSK are 2.x).
+        # A SEC2 key never goes to the 2.x layer (its renewal and its own TLS-PSK derivation are 2.x).
         encryption_key=None if isinstance(encryption_key, DeviceKey) else encryption_key,
         timeout=timeout,
         auto_interrogate=False,
         auto_authenticate=False,
     )
-    security = SecurityView(legacy, credential=encryption_key, key_store=key_store, rotate_legacy_key=rotate_legacy_key)
-    return Device(legacy, security, known_config=config)
+    security = SecurityView(
+        legacy,
+        credential=encryption_key,
+        key_store=key_store,
+        pending_claim=pending_claim,
+        rotate_legacy_key=rotate_legacy_key,
+    )
+    return Device(legacy, security, known_config=config, claim_selected_at=claim_selected_at)

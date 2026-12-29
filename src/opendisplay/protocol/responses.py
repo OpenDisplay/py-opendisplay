@@ -17,6 +17,8 @@ from ..exceptions import (
     DeepSleepRefusedError,
     DriveEtagMismatchError,
     DriveModeTemperatureError,
+    DriveModeUnavailableError,
+    DriveRuntimeError,
     DriveSequenceUnsupportedError,
     InvalidResponseError,
     NeedsMigrationError,
@@ -24,10 +26,11 @@ from ..exceptions import (
     PanelBusyError,
     ProtocolError,
     Sec2RequiredError,
+    SlotStoreStartError,
 )
 from ..models.deep_sleep import DeepSleepCycle, DeepSleepCycleStatus
 from ..models.firmware import FirmwareVersion
-from ..models.ident import DeviceIdent, FirmwareTarget, IdentDisplay
+from ..models.ident import SLIDESHOW_MIN_PROTO_MINOR, DeviceIdent, FirmwareTarget, IdentDisplay
 from .commands import RESPONSE_HIGH_BIT_FLAG, CommandCode
 
 # Status bytes returned in AUTHENTICATE responses
@@ -381,6 +384,9 @@ def parse_firmware_version(data: bytes) -> FirmwareVersion:
 # The same two values are free in the DIRECT_WRITE, partial and PIPE START error sets.
 UPLOAD_START_NACK_NEEDS_MIGRATION = 0x08
 UPLOAD_START_NACK_PANEL_BUSY = 0x09
+
+# Full-frame START only, after taking the PRELOAD arm.
+UPLOAD_START_NACK_STORE_FAILED = 0x0A
 # Config write refusal (section 4g): nothing was stored, a display pass was reading the config.
 CONFIG_WRITE_NACK_BUSY = 0x01
 # Firmware 3.0 security refusals (SECURITY_V2.md § 10.3/10.4). Provisional: defined in
@@ -398,16 +404,18 @@ _UPLOAD_START_OPCODES = (
 )
 
 
-def raise_for_upload_start_refusal(opcode: int, err: int) -> None:
+def raise_for_upload_start_refusal(opcode: int, err: int, *, stored: bool = False) -> None:
     """Raise the typed error for an upload START refusal that names its reason.
 
     Args:
         opcode: Low byte of the refused START (0x70, 0x76 or 0x80)
         err: Error byte of the NACK
+        stored: The START was armed for a stored upload.
 
     Raises:
         NeedsMigrationError: err 0x08
         PanelBusyError: err 0x09 (PIPE never sends it: it ACKs before the panel comes up)
+        SlotStoreStartError: err 0x0A on a full-frame Direct or PIPE START
 
     Any other combination returns, so the caller's existing handling applies.
     """
@@ -417,6 +425,8 @@ def raise_for_upload_start_refusal(opcode: int, err: int) -> None:
         raise NeedsMigrationError()
     if err == UPLOAD_START_NACK_PANEL_BUSY and opcode != CommandCode.PIPE_WRITE_START & 0xFF:
         raise PanelBusyError()
+    if stored and err == UPLOAD_START_NACK_STORE_FAILED and opcode != CommandCode.DIRECT_WRITE_PARTIAL_START:
+        raise SlotStoreStartError("Armed START could not open the slot or its PRELOAD arm was invalidated")
 
 
 _CONFIG_WRITE_REFUSALS: dict[int, type[ProtocolError]] = {
@@ -472,9 +482,10 @@ DRIVE_NACK_SEQ_UNSUPPORTED = 0x07
 DRIVE_NACK_PANEL_BUSY = 0x08
 # Protocol 2.5: the ETAG flag's old_etag is not the displayed etag; the device has cleared it.
 DRIVE_NACK_ETAG_MISMATCH = 0x09
+DRIVE_NACK_STORE_REFUSED = 0x0B
+DRIVE_NACK_RUNTIME = 0x0C
 _DRIVE_NACK_NAMES = {
     DRIVE_NACK_BAD_ARGS: "bad arguments",
-    DRIVE_NACK_BAD_MODE: "mode not in the config",
     DRIVE_NACK_BAD_SIZE: "declared size is not passes x frame",
     DRIVE_NACK_UNSUPPORTED: "unsupported on this target",
     DRIVE_NACK_ETAG_MISMATCH: "the panel does not show the frame the etag names",
@@ -495,15 +506,20 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
         one asked for), the frames it now expects, and its panel temperature (``None`` unknown).
 
     Raises:
+        DriveModeUnavailableError: 0x03, the mode is absent from the bound drive set.
         DriveModeTemperatureError: 0x06, the temperature is outside the mode's window.
         DriveSequenceUnsupportedError: 0x07.
         PanelBusyError: 0x08, transient.
         NeedsMigrationError: 0x02, no display or no drive data.
         DriveEtagMismatchError: 0x09, the etag claim is not what the panel shows.
+        SlotStoreStartError: 0x0B, device refused a storage START.
+        DriveRuntimeError: 0x0C, executing a live drive failed before START ACK.
         InvalidResponseError: Any other refusal (code named), or a malformed answer.
     """
     if len(data) >= 4 and data[0] == 0xFF and data[1] == 0x85:
         err, mode = data[2], data[3]
+        if err == DRIVE_NACK_BAD_MODE:
+            raise DriveModeUnavailableError(mode)
         if err == DRIVE_NACK_TEMP_RANGE:
             raise DriveModeTemperatureError(mode)
         if err == DRIVE_NACK_SEQ_UNSUPPORTED:
@@ -512,6 +528,10 @@ def parse_drive_write_start(data: bytes) -> tuple[int, int, int | None]:
             raise PanelBusyError()
         if err == DRIVE_NACK_NO_CONFIG:
             raise NeedsMigrationError()
+        if err == DRIVE_NACK_STORE_REFUSED:
+            raise SlotStoreStartError(f"Device refused storage START for mode {mode} (0x0b)")
+        if err == DRIVE_NACK_RUNTIME:
+            raise DriveRuntimeError(mode)
         name = _DRIVE_NACK_NAMES.get(err, "unknown error")
         error = DriveEtagMismatchError if err == DRIVE_NACK_ETAG_MISMATCH else InvalidResponseError
         raise error(f"Drive write START for mode {mode} refused: 0x{err:02x} ({name})")
@@ -585,6 +605,8 @@ def parse_read_ident(data: bytes) -> DeviceIdent:
     if not matches_command_echo(data, CommandCode.READ_IDENT):
         raise InvalidResponseError(f"READ_IDENT echo mismatch: got 0x{unpack_command_code(data):04x}")
     proto_minor, raw_target, count = data[2], data[3], data[4]
+    if proto_minor >= SLIDESHOW_MIN_PROTO_MINOR and count > 4:
+        raise InvalidResponseError(f"READ_IDENT response has too many display records ({count})")
     records_end = _IDENT_HEADER_LEN + count * _IDENT_RECORD.size
     if len(data) < records_end:
         raise InvalidResponseError(
@@ -606,7 +628,12 @@ def parse_read_ident(data: bytes) -> DeviceIdent:
             f"READ_IDENT tail cut short: {len(rest)} byte(s) after the display records (need {_IDENT_TAIL.size})"
         )
     flags, max_config, max_seq_steps, escapes = _IDENT_TAIL.unpack_from(rest)
-    board, extra = _ident_board(rest[_IDENT_TAIL.size :])
+    board_field = rest[_IDENT_TAIL.size :]
+    if proto_minor >= SLIDESHOW_MIN_PROTO_MINOR and board_field:
+        board_len = board_field[0]
+        if board_len > _IDENT_BOARD_MAX or len(board_field) <= board_len:
+            raise InvalidResponseError("Invalid READ_IDENT board field length")
+    board, extra = _ident_board(board_field)
     return DeviceIdent(
         proto_minor=proto_minor,
         fw_target=fw_target,

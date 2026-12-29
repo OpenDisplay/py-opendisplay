@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import os
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-from cryptography.hazmat.primitives.cmac import CMAC
+from Crypto.Cipher import AES
+from Crypto.Hash import CMAC
 
 # Firmware placeholder device ID (hardcoded in firmware, never changes)
 _DEVICE_ID = bytes([0x00, 0x00, 0x00, 0x01])
@@ -21,16 +20,12 @@ _TAG_LEN = 12
 
 def aes_cmac(key: bytes, data: bytes) -> bytes:
     """Compute AES-128-CMAC."""
-    c = CMAC(algorithms.AES(key))
-    c.update(data)
-    return c.finalize()
+    return CMAC.new(key, data, ciphermod=AES).digest()
 
 
 def aes_ecb_encrypt(key: bytes, block: bytes) -> bytes:
     """Encrypt a single 16-byte block with AES-ECB (used in KDF only)."""
-    cipher = Cipher(algorithms.AES(key), modes.ECB())  # noqa: S305 — intentional single-block KDF step
-    enc = cipher.encryptor()
-    return enc.update(block) + enc.finalize()
+    return AES.new(key, AES.MODE_ECB).encrypt(block)
 
 
 def derive_session_key(
@@ -111,12 +106,7 @@ def encrypt_command(session_key: bytes, session_id: bytes, counter: int, cmd: by
     ad = cmd  # 2-byte command code as AAD
     plaintext = bytes([len(payload)]) + payload
 
-    aesccm = AESCCM(session_key, tag_length=_TAG_LEN)
-    ciphertext_and_tag = aesccm.encrypt(ccm_nonce, plaintext, ad)
-    ciphertext = ciphertext_and_tag[:-_TAG_LEN]
-    tag = ciphertext_and_tag[-_TAG_LEN:]
-
-    return cmd + nonce_full + ciphertext + tag
+    return cmd + nonce_full + aes_ccm_encrypt(session_key, ccm_nonce, ad, plaintext)
 
 
 def decrypt_response(session_key: bytes, raw: bytes) -> tuple[int, bytes]:
@@ -134,14 +124,7 @@ def decrypt_response(session_key: bytes, raw: bytes) -> tuple[int, bytes]:
 
     cmd_code = int.from_bytes(raw[:2], "big")
     nonce_full = raw[2:18]
-    ciphertext = raw[18:-_TAG_LEN]
-    tag = raw[-_TAG_LEN:]
-    ccm_nonce = nonce_full[3:]  # 13 bytes
-    ad = raw[:2]  # cmd bytes as AAD
-
-    aesccm = AESCCM(session_key, tag_length=_TAG_LEN)
-    # cryptography library expects ciphertext+tag concatenated
-    decrypted = aesccm.decrypt(ccm_nonce, ciphertext + tag, ad)
+    decrypted = aes_ccm_decrypt(session_key, nonce_full[3:], raw[:2], raw[18:])
 
     # First byte is payload length
     payload_len = decrypted[0]
@@ -152,3 +135,25 @@ def decrypt_response(session_key: bytes, raw: bytes) -> tuple[int, bytes]:
 def generate_client_nonce() -> bytes:
     """Generate 16 cryptographically random bytes for the client nonce."""
     return os.urandom(16)
+
+
+class InvalidTag(ValueError):
+    """The CCM authentication tag did not verify."""
+
+
+def aes_ccm_encrypt(key: bytes, nonce: bytes, aad: bytes, plaintext: bytes) -> bytes:
+    """Return ciphertext followed by the firmware's 12-byte tag."""
+    cipher = AES.new(key, AES.MODE_CCM, nonce=nonce, mac_len=_TAG_LEN)
+    cipher.update(aad)
+    ciphertext, tag = cipher.encrypt_and_digest(plaintext)
+    return ciphertext + tag
+
+
+def aes_ccm_decrypt(key: bytes, nonce: bytes, aad: bytes, sealed: bytes) -> bytes:
+    """Authenticate a complete CCM record before returning plaintext."""
+    cipher = AES.new(key, AES.MODE_CCM, nonce=nonce, mac_len=_TAG_LEN)
+    cipher.update(aad)
+    try:
+        return cipher.decrypt_and_verify(sealed[:-_TAG_LEN], sealed[-_TAG_LEN:])
+    except ValueError as exc:
+        raise InvalidTag("CCM authentication failed") from exc

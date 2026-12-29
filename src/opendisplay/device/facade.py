@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
-from typing import TYPE_CHECKING, TypeVar
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext, suppress
+from typing import TYPE_CHECKING
 
 from epaper_dithering import DbsParams, DitherMode
 from PIL import Image
@@ -19,8 +18,10 @@ from ..crypto import (
     aes_cmac,
 )
 from ..exceptions import (
+    ActionRunnerNotSupportedError,
     BLEConnectionError,
     ConfigClearError,
+    ConfigParseError,
     IdentNotSupportedError,
     ImageEncodingError,
     InvalidResponseError,
@@ -29,6 +30,7 @@ from ..exceptions import (
     ProtocolError,
 )
 from ..landing import build_landing_url
+from ..models.actions import ActionEntry, ActionInfo
 from ..models.advertisement import AdvertisementData, parse_advertisement
 from ..models.buzzer_activate import BuzzerActivateConfig
 from ..models.capabilities import DeviceCapabilities
@@ -60,6 +62,13 @@ from ..protocol import (
     serialize_config,
     validate_ack_response,
 )
+from ..protocol.actions import (
+    ACTION_INFO_MIN_PROTO_MINOR,
+    action_table_from_config,
+    build_action_fire_command,
+    parse_action_info,
+    validate_action_fire_response,
+)
 from ..protocol.commands import deep_sleep_is_extended
 from ..protocol.responses import (
     is_ident_unsupported_frame,
@@ -70,12 +79,17 @@ from ..protocol.responses import (
 )
 from ..sec2.wire import CMD_SEC_STATUS, SecStatus, parse_sec_status
 from ..sensors import SensorReading, read_sensor_values
+from ..slideshow import SlideshowConfig, apply_slideshow
 from ..transport import BLEConnection, TcpTransport, Transport
-from .channel import MAX_STRAY_AUTH_FRAMES, SecureChannel
+from .channel import MAX_STRAY_AUTH_FRAMES, FrameLimitError, SecureChannel
 from .config_read import read_config_blob, read_matching_echo
-from .imaging import _capabilities_from_config, _warn_firmware_upload_limitations, prepare_image
+from .config_write import warn_flash_config_counts, write_action_config
+from .imaging import _capabilities_from_config
 from .nfc import write_nfc_record
 from .sleep import deep_sleep_cycle, deep_sleep_short, power_off, require_deep_sleep_cycle
+from .slots import SlotStore, SlotStoreCommands
+from .stores import QualifiedStoreView
+from .transaction import serialized as _serialized
 from .upload import Uploader, UploadTarget
 
 if TYPE_CHECKING:
@@ -85,33 +99,7 @@ _LOGGER = logging.getLogger(__name__)
 _RECONNECT_WAIT_S = 2.0  # between BLE connect attempts while the display is noted redrawing
 
 
-_T = TypeVar("_T")
-
-
-def _serialized(
-    func: Callable[..., Awaitable[_T]],
-) -> Callable[..., Awaitable[_T]]:
-    """Serialize a device command against all other commands on the same device.
-
-    Holds the per-device command lock across the whole call so that no two
-    command round-trips interleave — this prevents AES-CCM nonce reuse and
-    notification-queue response mixups under concurrency. The lock is reentrant
-    within a single task, so a command that internally triggers another
-    ``@_serialized`` call (e.g. an upload re-authenticating mid-stream) does not
-    deadlock.
-    """
-
-    @functools.wraps(func)
-    async def wrapper(self: OpenDisplayDevice, *args: object, **kwargs: object) -> _T:
-        # This decorator is part of OpenDisplayDevice's own machinery; the
-        # "protected" transaction helper is intentionally used here.
-        async with self._transaction():  # pylint: disable=protected-access
-            return await func(self, *args, **kwargs)
-
-    return wrapper
-
-
-class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
+class OpenDisplayDevice(SlotStoreCommands):  # pylint: disable=too-many-instance-attributes
     """OpenDisplay BLE e-paper device.
 
     Main API for communicating with OpenDisplay BLE tags.
@@ -217,6 +205,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         Raises:
             ValueError: If not exactly one addressing mode is provided
         """
+        super().__init__()
         # Validation: exactly one addressing mode (explicit transport, TCP host,
         # or a BLE address). These groups are mutually exclusive.
         ble_addressed = bool(mac_address or device_name)
@@ -252,19 +241,20 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
         self._config = config
         self._capabilities = capabilities
+        self._on_action_config: Callable[[GlobalConfig | None], None] | None = None
         self._fw_version: FirmwareVersion | None = None
         # The READ_IDENT answer, once asked on this object; None when not answered.
         self._ident: DeviceIdent | None = None
+        # Layout discovery probes once. Flagged edits retry until a reply or explicit refusal.
         self._ident_asked = False
+        self._ident_answered = False
 
         # Encryption session state (populated by authenticate())
         self._encryption_key = encryption_key
         self._attached_channel: SecureChannel | None = None  # created with the transport, in _attach()
         self._attached_uploader: Uploader | None = None  # created with the channel, in _attach()
-
-        # Serializes command round-trips (see _serialized / _transaction).
-        self._command_lock = asyncio.Lock()
-        self._lock_owner: asyncio.Task[object] | None = None
+        self._attached_slots: SlotStore | None = None
+        self.stores = QualifiedStoreView(self)
 
         # Sliding-window (PIPE_WRITE) tuning + per-connection capability cache.
         self._blocks_per_ack = blocks_per_ack
@@ -288,7 +278,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         if self._transport_param is not None:
             transport: Transport = self._transport_param
         elif self._host is not None:
-            # The TLS-PSK key is NOT the master key: firmware deriveTlsPsk() uses
+            # The TLS-PSK key is NOT the master key: firmware 2.x deriveTlsPsk() uses
             # AES-CMAC(master_key, "opendisplay-tls-psk") so the TLS channel never
             # reuses the key that protects the app-layer AES-CCM session. Derive it
             # here when the caller passed only encryption_key — handing OpenSSL an
@@ -357,11 +347,12 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         exc_tb: object,
     ) -> None:
         """Disconnect from device."""
-        if self._connection is not None:
-            await self._conn.disconnect()
-        # Forget the session so a reused device object re-authenticates cleanly.
-        if self._attached_channel is not None:
-            self._attached_channel.reset()
+        try:
+            if self._connection is not None:
+                await self._conn.disconnect()
+        finally:
+            if self._attached_channel is not None:
+                self._attached_channel.reset()
 
     @property
     def _conn(self) -> Transport:
@@ -372,7 +363,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
     async def _resolve_name(self) -> None:
         """Resolve ``device_name`` to an address by scanning; keep scanning while it is noted redrawing."""
-        from ..discovery import discover_devices  # pylint: disable=import-outside-toplevel
+        from ..discovery import discover_devices, unique_address  # pylint: disable=import-outside-toplevel
 
         name = self._device_name
         pending = redraw.remaining(name)
@@ -383,7 +374,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             scan = min(self._discovery_timeout, pending) if pending else self._discovery_timeout
             devices = await discover_devices(timeout=scan)
             if name in devices:
-                self.mac_address = devices[name]
+                self.mac_address = unique_address(devices, name)
                 redraw.link(name, self.mac_address)
                 _LOGGER.info("Resolved device name '%s' to MAC address %s", name, self.mac_address)
                 return
@@ -423,6 +414,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             reauth_key=self._encryption_key,
             session_timeout=self._session_timeout_seconds,
         )
+        self._attached_slots = SlotStore(self._attached_channel)
         previous = self._attached_uploader
         self._attached_uploader = Uploader(
             self._attached_channel,
@@ -451,6 +443,13 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         if self._attached_uploader is None:
             raise RuntimeError("Device not connected")
         return self._attached_uploader
+
+    @property
+    def _slots(self) -> SlotStore:
+        """Return the slot store controller for the active connection."""
+        if self._attached_slots is None:
+            raise RuntimeError("Device not connected")
+        return self._attached_slots
 
     def _upload_target(self) -> UploadTarget:
         """What the uploader needs to know about this device right now."""
@@ -482,7 +481,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         if not self._ident_asked and firmware["major"] >= IDENT_MIN_MAJOR:
             try:
                 await self.read_ident()
-            except (IdentNotSupportedError, InvalidResponseError) as err:
+            except (IdentNotSupportedError, InvalidResponseError, FrameLimitError) as err:
                 _LOGGER.debug("No identity from %s: %s", self.mac_address, err)
         self._uploader.refuse_layout_not_honoured()
 
@@ -491,25 +490,6 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         if self._config is None or self._config.security_config is None:
             return 0
         return self._config.security_config.session_timeout_seconds
-
-    @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[None]:
-        """Hold the command lock for the duration of a command round-trip.
-
-        Reentrant per task: if the current task already owns the lock (e.g. a
-        re-authentication triggered from within an upload), the nested call runs
-        without re-acquiring instead of deadlocking.
-        """
-        current = asyncio.current_task()
-        if self._lock_owner is current:
-            yield
-            return
-        async with self._command_lock:
-            self._lock_owner = current
-            try:
-                yield
-            finally:
-                self._lock_owner = None
 
     def _on_disconnect(self) -> None:
         """Handle an unexpected link drop: forget the (now-dead) session and pipe state."""
@@ -535,19 +515,6 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         """
         _LOGGER.debug("Authenticating with device %s", self.mac_address)
         await self._channel.authenticate(key)
-
-    def _ensure_capabilities(self) -> DeviceCapabilities:
-        """Ensure device capabilities are available.
-
-        Returns:
-            DeviceCapabilities instance
-
-        Raises:
-            RuntimeError: If device not interrogated/configured
-        """
-        if not self._capabilities:
-            raise RuntimeError("Device capabilities unknown - interrogate first or provide config/capabilities")
-        return self._capabilities
 
     def _require_config(self) -> GlobalConfig:
         """Return the device config, raising RuntimeError if it is not known yet."""
@@ -675,17 +642,18 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         return bytes.fromhex(self.mac_address.replace(":", ""))[-3:]
 
     @_serialized
-    async def _read_config_bytes(self) -> bytes:
+    async def _read_config_bytes(self, *, retry: bool = True) -> bytes:
         """The stored config as sent, assembled from its READ_CONFIG chunks (``config_read``)."""
         return await read_config_blob(
             self._channel,
             first_timeout=self.TIMEOUT_FIRST_CHUNK,
             chunk_timeout=self.TIMEOUT_CONFIG_CHUNK,
             max_stray=self.MAX_STRAY_CONFIG_FRAMES,
+            retry=retry,
         )
 
-    def _adopt_config(self, config: GlobalConfig) -> None:
-        """Hold a config ``Device`` read; capabilities only when display 0 can describe them."""
+    def _adopt_config(self, config: GlobalConfig | None) -> None:
+        """Cache a config and derive capabilities when display 0 can describe them."""
         self._config = config
         try:
             self._capabilities = self._extract_capabilities_from_config()
@@ -694,14 +662,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
     @_serialized
     async def interrogate(self) -> GlobalConfig:
-        """Read device configuration from device.
-
-        Returns:
-            GlobalConfig with complete device configuration
-
-        Raises:
-            ProtocolError: If interrogation fails
-        """
+        """Read the full display configuration, raising ProtocolError if interrogation fails."""
         _LOGGER.debug("Interrogating device %s", self.mac_address)
         tlv_data = await self._read_config_bytes()
 
@@ -721,11 +682,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
     @_serialized
     async def read_firmware_version(self) -> FirmwareVersion:
-        """Read firmware version from device.
-
-        Returns:
-            FirmwareVersion dictionary with 'major', 'minor', and 'sha' fields
-        """
+        """Read the firmware major, minor, patch and SHA from the display."""
         _LOGGER.debug("Reading firmware version")
         await self._conn.write_command(build_read_fw_version_command())
         # Skip late/duplicate frames from other commands (e.g. READ_CONFIG).
@@ -746,33 +703,42 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         )
         return self._fw_version
 
+    @property
+    def _expects_ident(self) -> bool:
+        """A previous reply or the firmware version tells us READ_IDENT should answer."""
+        firmware = self._fw_version
+        return self._ident is not None or (firmware is not None and firmware["major"] >= IDENT_MIN_MAJOR)
+
     @_serialized
     async def read_ident(self) -> DeviceIdent:
-        """Read the device identity (READ_IDENT 0x0046).
+        """Read the plaintext device identity (0x0046) before or after authentication.
 
-        The command is plaintext on every firmware, like the firmware-version read, so it
-        works before authentication and on a device this client holds no key for.
-
-        Returns:
-            The identity. Its tail fields are ``None`` on firmware 2.x, which answers
-            without the 3.0 tail.
+        Firmware 2.x omits the 3.0 tail, so its fields are ``None``.
 
         Raises:
-            IdentNotSupportedError: If the firmware does not implement the command. Such
-                firmware stays silent, sends the "session required" frame, or sends a NACK.
-                Its ``timed_out`` is True for silence, which a slow link can also cause.
-            InvalidResponseError: If the reply is malformed
+            IdentNotSupportedError: Refusal or silence. Only silence sets ``timed_out``.
+            InvalidResponseError: The identity reply was malformed.
+            ProtocolError: Too many replies from other commands.
         """
-        self._ident_asked = True
         await self._conn.write_command(build_read_ident_command())
+        self._ident_asked = True
         try:
-            with redraw.no_wait():  # older firmware answers with silence
-                response = await self._conn.read_response(timeout=self.TIMEOUT_IDENT)
+            with nullcontext() if self._expects_ident else redraw.no_wait():
+                response = await read_matching_echo(
+                    self._conn.read_response,
+                    CommandCode.READ_IDENT,
+                    self.TIMEOUT_IDENT,
+                    self.MAX_STRAY_CONFIG_FRAMES,
+                    purpose="identity",
+                    allow_nack=True,
+                )
         except OpenDisplayTimeoutError as err:
             raise IdentNotSupportedError(timed_out=True) from err
         if is_ident_unsupported_frame(response):
+            self._ident_answered = True
             raise IdentNotSupportedError()
         self._ident = parse_read_ident(response)
+        self._ident_answered = True
         return self._ident
 
     @_serialized
@@ -1168,6 +1134,68 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         await self.write_nfc(NfcRecordType.MIME, payload, timeout)
 
     @_serialized
+    async def read_action_table(self) -> tuple[ActionEntry, ...] | None:
+        """Read the first non-empty action table, or None if absent."""
+        return action_table_from_config(await self._read_config_bytes())
+
+    @_serialized
+    async def read_action_info(self) -> ActionInfo:
+        """Read the action runner's support and activity counts."""
+        if self._ident is not None and self._ident.proto_minor < ACTION_INFO_MIN_PROTO_MINOR:
+            raise ActionRunnerNotSupportedError(
+                f"Action runner is not supported by protocol 2.{self._ident.proto_minor} (requires 2.4)"
+            )
+        return await self._read_action_info(probe=True)
+
+    async def _read_action_info(self, *, probe: bool) -> ActionInfo:
+        await self._channel.write(CommandCode.ACTION_INFO.to_bytes(2, "big"))
+        try:
+            with redraw.no_wait() if probe else nullcontext():
+                response = await self._channel.read(self.TIMEOUT_ACK)
+        except OpenDisplayTimeoutError as err:
+            if not probe:
+                raise type(err)("The action table was stored. Timed out waiting for ACTION_INFO counts.") from err
+            message = "Action runner is not supported (no ACTION_INFO reply)"
+            if isinstance(err.__cause__, OpenDisplayTimeoutError):
+                message += f": {err}"
+            raise ActionRunnerNotSupportedError(message) from err
+        return parse_action_info(response)
+
+    @_serialized
+    async def fire_action(self, host_id: int = 0) -> None:
+        """Record a HOST event. An ACK confirms receipt of the event."""
+        request = build_action_fire_command(host_id)
+        await self._channel.write(request)
+        validate_action_fire_response(await self._channel.read(self.TIMEOUT_ACK), request)
+
+    @_serialized
+    async def write_action_table(self, entries: Sequence[ActionEntry] | None) -> ActionInfo:
+        """Replace the action table, or remove it with None, and report runner counts."""
+        return await self._edit_action_table(lambda _: entries)
+
+    @_serialized
+    async def set_slideshow(self, settings: SlideshowConfig | None) -> ActionInfo:
+        """Apply slideshow settings or remove their entries with None."""
+        return await self._edit_action_table(lambda entries: apply_slideshow(entries or (), settings) or None)
+
+    async def _edit_action_table(
+        self, edit: Callable[[tuple[ActionEntry, ...] | None], Sequence[ActionEntry] | None]
+    ) -> ActionInfo:
+        # Probe before any write. Older builds can store config without running the table.
+        info = await self.read_action_info()
+        raw = await self._read_config_bytes()
+        updated = await write_action_config(self, raw, edit)
+        # Update after the commit ACK so a failed INFO read cannot leave a stale config.
+        try:
+            config = parse_config_response(updated, require_display=False)
+        except ConfigParseError:
+            config = None
+        self._adopt_config(config)
+        if self._on_action_config is not None:
+            self._on_action_config(config)
+        return info if updated == raw else await self._read_action_info(probe=False)
+
+    @_serialized
     async def write_config(self, config: GlobalConfig) -> None:
         """Write configuration to device.
 
@@ -1216,8 +1244,13 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             "required" if len(config_data) > 200 else "not needed",
         )
 
-        # Build command with chunking
+        warn_flash_config_counts(config)
+        await self._write_config_bytes(config_data)
+
+    async def _write_config_bytes(self, config_data: bytes, *, previous: bytes | None = None) -> None:
+        """Write a complete config container under the caller's command lock."""
         first_cmd, chunk_cmds = build_write_config_command(config_data)
+        await self._warn_named_config_change(config_data, previous=previous)
 
         # Send first command
         _LOGGER.debug("Sending first config chunk (%d bytes)", len(first_cmd))
@@ -1238,6 +1271,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             raise_for_config_write_refusal(response)
             validate_ack_response(response, CommandCode.WRITE_CONFIG_CHUNK)
 
+        self._uploader.reset_pipe_state()
         _LOGGER.info("Config written successfully to %s", self.mac_address)
         # The firmware may redraw its boot screen now (a config that brings drive packets, or a
         # SHOW_KEY_ON_SCREEN change); noting it lets the next replies and connects wait.
@@ -1260,6 +1294,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             ConfigClearError: The device answered with a NACK; nothing was erased.
             InvalidResponseError: Any other reply.
         """
+        await self._warn_named_config_change(None)
         await self._channel.write(build_config_clear_command())
         response = await self._channel.read(self.TIMEOUT_ACK)
         if len(response) >= 2 and response[0] == 0xFF and response[1] == CommandCode.CONFIG_CLEAR & 0xFF:
@@ -1305,46 +1340,6 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
 
         _LOGGER.info("Imported config from %s", file_path)
         return config_from_json(data)
-
-    def _prepare_image(
-        self,
-        image: Image.Image,
-        dither_mode: DitherMode,
-        compress: bool,
-        serpentine: bool = True,
-        exposure: float = 1.0,
-        saturation: float = 1.0,
-        shadows: float = 0.0,
-        highlights: float = 0.0,
-        tone: float = 0.0,
-        gamut: float = 0.0,
-        fit: FitMode = FitMode.CONTAIN,
-        rotate: Rotation = Rotation.ROTATE_0,
-        dbs: DbsParams | bool | None = None,
-    ) -> tuple[bytes, bytes | None, Image.Image]:
-        """Prepare image for upload. Internal wrapper for the module-level prepare_image()."""
-        capabilities = self._ensure_capabilities()
-        # A third-party display's 0x0043 is its own version: the 2.x upload bugs say nothing about it.
-        firmware = None if self._third_party else self._fw_version
-        _warn_firmware_upload_limitations(capabilities.color_scheme, capabilities.width, firmware)
-        return prepare_image(
-            image,
-            config=self._config,
-            capabilities=capabilities,
-            use_measured_palettes=self._use_measured_palettes,
-            dither_mode=dither_mode,
-            compress=compress,
-            serpentine=serpentine,
-            exposure=exposure,
-            saturation=saturation,
-            shadows=shadows,
-            highlights=highlights,
-            tone=tone,
-            gamut=gamut,
-            fit=fit,
-            rotate=rotate,
-            dbs=dbs,
-        )
 
     @_serialized
     async def upload_image(
@@ -1439,6 +1434,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
             dbs=dbs,
         )
 
+        await self._confirm_panel_upload_disarmed()
         await self._uploader.upload_prepared(
             image_data, compressed_data, processed_image, refresh_mode, compress, progress_callback, state
         )
@@ -1472,6 +1468,7 @@ class OpenDisplayDevice:  # pylint: disable=too-many-instance-attributes
         """
         image_data, compressed_data, processed_image = prepared_data
         await self._learn_frame_layout_support()
+        await self._confirm_panel_upload_disarmed()
         await self._uploader.upload_prepared(
             image_data, compressed_data, processed_image, refresh_mode, compress, progress_callback, state
         )

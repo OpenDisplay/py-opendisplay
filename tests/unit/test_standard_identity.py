@@ -164,6 +164,24 @@ async def test_plane_invert_alone_is_linear(fake_transport) -> None:
     assert READ_FW_VERSION not in _opcodes(fake.written)
 
 
+@pytest.mark.parametrize(
+    "replies",
+    [
+        [OpenDisplayTimeoutError("silent")],
+        [READ_IDENT],
+        [READ_FW_VERSION] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1),
+    ],
+    ids=["silent", "malformed", "too-many-strays"],
+)
+async def test_inconclusive_layout_probe_is_not_repeated(fake_transport, replies) -> None:
+    fake = fake_transport([_version_reply(3, 2), *replies])
+    async with OpenDisplayDevice(transport=fake, config=FOLDED) as device:
+        for _ in range(2):
+            with pytest.raises(FrameLayoutError, match="did not identify itself"):
+                await _upload(device)
+    assert fake.written == [READ_FW_VERSION, READ_IDENT]
+
+
 async def test_identity_is_read_once_per_object(fake_transport) -> None:
     fake = fake_transport([_version_reply(3, 2), _ident_reply(5, FirmwareTarget.ESP32), *UPLOAD_ACKS, *UPLOAD_ACKS])
     async with OpenDisplayDevice(transport=fake, config=FOLDED) as device:

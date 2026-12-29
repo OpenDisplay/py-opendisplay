@@ -29,6 +29,7 @@ from .models.enums import (
 from .models.firmware import FirmwareVersion
 from .models.ident import DeviceIdent, FirmwareTarget
 from .models.profile import ProfileMode, build_profile
+from .protocol.config_serializer import pack_hold_and_reserved
 from .sec2.wire import SecState, SecStatus
 from .sensors import SensorReading
 
@@ -294,6 +295,13 @@ def _sleep_seconds(ctx: _InfoContext) -> float | None:
     return milliseconds / 1000 if milliseconds else None
 
 
+def _panel_settle_ms(ctx: _InfoContext) -> int | None:
+    """Configured wait after ``pwr_pin`` powers the panel, None without a pin. Older firmware always waits 800."""
+    if not ctx.config or ctx.config.system.pwr_pin == 0xFF:
+        return None
+    return min(pack_hold_and_reserved(ctx.config.system)[9], 200) * 10 or 800
+
+
 def _sleep_tree_label(ctx: _InfoContext) -> str | None:
     milliseconds = _config_attr(ctx, "power", "sleep_timeout_ms")
     if milliseconds is None:
@@ -488,6 +496,12 @@ _INFO_SECTIONS: tuple[_Section, ...] = (
                 lambda c: _config_attr(c, "power", "screen_timeout_seconds"),
                 lambda v: f"{v}s",
                 hide_when_zero=True,
+            ),
+            _Field(
+                "Panel settle",
+                "pwr_settle_ms",
+                _panel_settle_ms,
+                lambda v: f"{v} ms (configured)",
             ),
             _Field(
                 "Min wake",

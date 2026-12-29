@@ -160,7 +160,7 @@ def test_an_open_device_offers_the_choice_then_follows_it() -> None:
 
     claim = _plan(DeviceState.OPEN, status=_status(), want_key=True)
     assert claim.steps == (S.CLAIM, S.SECRETS, S.DONE)
-    assert "gesture" in claim.notes  # two power cycles first
+    assert "select_ble" in claim.notes and "gesture" not in claim.notes
 
     no_key = _plan(DeviceState.OPEN, status=_status(), want_key=False)
     assert no_key.steps == ()  # nothing to do

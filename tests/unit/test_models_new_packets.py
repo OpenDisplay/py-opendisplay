@@ -122,10 +122,10 @@ class TestSystemConfigPwrPins:
         assert cfg.pwr_pin_2 == 0x01
         assert cfg.pwr_pin_3 == 0x02
 
-    def test_from_bytes_reserved_is_15_bytes(self):
+    def test_from_bytes_reserved_is_six_bytes(self):
         payload = self._make_payload()
         cfg = SystemConfig.from_bytes(payload)
-        assert len(cfg.reserved) == 15
+        assert len(cfg.reserved) == 6
 
     def test_serialize_round_trip(self):
         cfg = SystemConfig(

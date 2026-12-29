@@ -21,7 +21,7 @@ from .enums import ColorScheme, FrameSplit
 from .firmware import FirmwareVersion
 from .frame_layout import FrameLayout
 from .ident import DeviceIdent
-from .panel_drive import PACKET_TYPE_DISPLAY_MODE, LengthPrefixedPacket
+from .panel_drive import PACKET_TYPE_DISPLAY_MODE, PANEL_CANDIDATE_TYPES, LengthPrefixedPacket
 
 __all__ = ["FRAME_LAYOUT_FIRMWARE", "config_for_firmware", "honours_frame_layout", "knows_frame_layout"]
 
@@ -90,8 +90,8 @@ def config_for_firmware(
     """``config`` in the form ``firmware`` takes; ``config`` itself when nothing changes.
 
     On 3.2 and later scheme 8 becomes scheme 4 + HALVES; before 3.2, scheme 4 + HALVES becomes
-    scheme 8. The display's drive modes that name the old scheme follow it. Any other display,
-    layout or packet is left as it is.
+    scheme 8. The display's drive modes that name the old scheme follow it, and replacing any
+    mode removes that display's alternate set.
 
     A third-party display (``ident.third_party``) is never given scheme 8, which the standard
     retires, whatever its 0x0043 version says: that version is its own (§ 11.2(4)).
@@ -106,4 +106,8 @@ def config_for_firmware(
         if new is not old
     }
     packets = [_mode_for(p, schemes) for p in config.length_prefixed_packets]
+    replaced = {new.body[0] for old, new in zip(config.length_prefixed_packets, packets, strict=True) if new is not old}
+    packets = [
+        p for p in packets if p.packet_type not in PANEL_CANDIDATE_TYPES or not p.body or p.body[0] not in replaced
+    ]
     return dataclasses.replace(config, displays=displays, length_prefixed_packets=packets)

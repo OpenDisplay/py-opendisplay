@@ -76,6 +76,8 @@ def test_connection_disconnect_callback_is_invoked() -> None:
     calls: list[bool] = []
     conn = BLEConnection("AA:BB:CC:DD:EE:FF", disconnected_callback=lambda: calls.append(True))
 
-    conn._on_disconnect(MagicMock())
+    client = MagicMock()
+    conn._client = client
+    conn._on_disconnect(client)
 
     assert calls == [True]

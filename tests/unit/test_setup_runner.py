@@ -14,15 +14,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from test_profile import _config, _display
 
+from opendisplay.device.channel import SecureChannel
 from opendisplay.firmware.releases import ReleaseManifest
-from opendisplay.models.config import GlobalConfig, SecurityConfig
+from opendisplay.models.config import FlashConfig, GlobalConfig, SecurityConfig
 from opendisplay.models.enums import ColorScheme, ICType
 from opendisplay.models.ident import FirmwareTarget
-from opendisplay.sec2.errors import ClaimNotAcceptedError, Sec2CodeMismatchError
 from opendisplay.sec2.wire import SecState, SecStatus
 from opendisplay.setup import Step
 from opendisplay.setup import requests as rq
@@ -52,8 +53,11 @@ class _World:  # pylint: disable=too-many-instance-attributes
     major: int = 3
     target: int = FirmwareTarget.ESP32
     state: SecState = SecState.UNCLAIMED
+    lan: bool = False
     claim_mode: bool = False
-    hold: bool = False  # the display has a claim button (firmware 3.5)
+    hold: bool = False
+    ending_reads: int = 0
+    quarantined: bool = False
     fresh: bool = False
     key_legacy: bool = False
     config: GlobalConfig | None = None
@@ -62,12 +66,13 @@ class _World:  # pylint: disable=too-many-instance-attributes
     calls: list[str] = dataclasses.field(default_factory=list)
     on_wired_install: Any = None  # what the USB install leaves behind
     untested: bool = False  # the move's drive data needs the user's confirmation
-    not_accepted: bool = False  # kind HOLD: the accept hold did not come
 
     def status(self) -> SecStatus | None:
         if self.major < 3:
             return None
         flags = (0x01 if self.claim_mode else 0) | (0x20 if self.fresh else 0)
+        if self.claim_mode and self.hold:
+            flags |= 0x40  # CONFIG_LOCKED
         return SecStatus(
             2,
             self.state,
@@ -75,7 +80,9 @@ class _World:  # pylint: disable=too-many-instance-attributes
             300 if self.claim_mode else 0,
             bytes(8),
             3600,
-            (0x04 if self.key_legacy else 0) | (0x01 if self.config else 0) | (0x10 if self.hold else 0),
+            (0x04 if self.key_legacy else 0)
+            | (0x01 if self.config else 0)
+            | (0x10 if self.hold and (self.claim_mode or self.state == SecState.UNCLAIMED) else 0),
             3,
         )
 
@@ -84,20 +91,21 @@ class _Flow:
     def __init__(self, world: _World) -> None:
         self.world = world
 
-    async def begin(self) -> None:
+    uid = bytes(8)
+    remaining = 118
+    attempts = 0
+
+    async def start(self) -> None:
         self.world.calls.append("claim_begin")
 
-    async def exchange_nonces(self) -> Any:
-        return SimpleNamespace(has_panel=self.world.config is not None, accept_hold=self.world.hold)
-
-    async def confirm(self, typed: str) -> None:
-        if "".join(typed.split()) != self.world.code:  # as kdf.normalize_typed_code ignores spaces
-            await self.abort()  # as ClaimFlow.confirm does
-            raise Sec2CodeMismatchError()
-        if self.world.not_accepted:
-            raise ClaimNotAcceptedError()
+    async def submit(self, typed: str) -> bool:
+        self.attempts += 1
+        if typed.replace(" ", "") != self.world.code:
+            return False
         self.world.calls.append("claim_confirm")
-        self.world.state, self.world.claim_mode, self.world.fresh = SecState.CLAIMED, False, False
+        self.world.state, self.world.fresh = SecState.CLAIMED, False
+        self.world.claim_mode = bool(self.world.ending_reads)
+        return True
 
     async def abort(self) -> None:
         self.world.calls.append("claim_abort")
@@ -119,14 +127,12 @@ class _Dev:
 
         async def use_without_key() -> None:
             w.calls.append("use_without_key")
+            w.quarantined = w.hold
             w.claim_mode = w.fresh = False
 
-        async def claim() -> _Flow:
+        async def claim(*, selected_at: float, expected_uid: bytes) -> _Flow:
+            assert expected_uid == w.status().uid
             return _Flow(w)
-
-        async def wait_for_button_hold(timeout: float = 60.0) -> bool:
-            w.calls.append("wait_for_button_hold")
-            return w.claim_mode
 
         async def rotate_key() -> bytes:
             w.calls.append("rotate_key")
@@ -151,14 +157,20 @@ class _Dev:
             w.calls.append("read_ident")
 
         async def show(image: Any, **kw: Any) -> None:
+            if w.quarantined:
+                w.calls.append("quarantined")
+                await SecureChannel(
+                    SimpleNamespace(read_response=AsyncMock(return_value=bytes.fromhex("ff70fb")))
+                ).read(1)
             w.calls.append(f"show:{image.size[0]}x{image.size[1]}")
 
         self.security = SimpleNamespace(
             status=w.status(),
-            sec2_session_open=w.state == SecState.CLAIMED,
+            sec2_session_open=w.state == SecState.CLAIMED and not w.lan,
+            connected_as_owner=w.state == SecState.CLAIMED,
+            over_lan=w.lan,
             use_without_key=use_without_key,
             claim=claim,
-            wait_for_button_hold=wait_for_button_hold,
             rotate_key=rotate_key,
         )
         self.config = SimpleNamespace(cached=w.config, read=read, write=write)
@@ -177,8 +189,14 @@ def _factory(world: _World) -> Any:
     @asynccontextmanager
     async def open_device() -> AsyncIterator[_Dev]:
         world.calls.append("connect")
-        yield _Dev(world)
+        dev = _Dev(world)
+        yield dev
         world.calls.append("disconnect")
+        if world.ending_reads and dev.security.status.state == SecState.CLAIMED:
+            world.calls.append("claim_ending")
+            world.ending_reads -= 1
+            if not world.ending_reads:
+                world.claim_mode = False
 
     return open_device
 
@@ -256,8 +274,11 @@ async def test_a_virgin_device_is_configured_checked_and_claimed() -> None:
     assert "SETUP MODE" in req.detail and "OD123456" in req.detail
     run.answer(req, True)
 
+    selection = await run.run_until_input(_factory(world))
+    assert isinstance(selection, rq.NeedClaimSelection) and "claim_begin" not in world.calls
+    run.answer(selection, True)
     req = await run.run_until_input(_factory(world))
-    assert isinstance(req, rq.NeedClaimCode) and req.has_panel
+    assert isinstance(req, rq.NeedClaimCode) and req.remaining_s == 118
     run.answer(req, "123456")
 
     assert await run.run_until_input(_factory(world)) is None
@@ -269,6 +290,9 @@ async def test_a_claim_code_is_confirmed_on_the_link_that_asked_for_it() -> None
     world = _World(claim_mode=True, config=_keyed())  # GESTURE, configured
     run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
 
+    selection = await run.run_until_input(_factory(world))
+    assert isinstance(selection, rq.NeedClaimSelection) and "claim_begin" not in world.calls
+    run.answer(selection, True)
     req = await run.run_until_input(_factory(world))
     assert isinstance(req, rq.NeedClaimCode)
     connects = world.calls.count("connect")
@@ -280,45 +304,28 @@ async def test_a_claim_code_is_confirmed_on_the_link_that_asked_for_it() -> None
     assert world.calls.count("connect") >= connects
 
 
-async def test_a_display_with_a_button_is_held_into_claim_mode_on_an_open_link() -> None:
-    """§ 7.11: the hold counts only while a link is open, so the run keeps it across the request."""
-    world = _World(config=_keyed(), hold=True)
-    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
-
-    req = await run.run_until_input(_factory(world))
-    assert req == rq.NeedGesture("button_hold")
-    assert world.calls[-1] != "disconnect"  # held open for the hold
-    world.claim_mode = True  # the hold resets the display into claim mode, kind HOLD
-    run.answer(req, None)
-
-    code = await run.run_until_input(_factory(world))
-    assert isinstance(code, rq.NeedClaimCode) and code.accept_hold
-    assert world.calls.index("wait_for_button_hold") < world.calls.index("disconnect")
-
-
-async def test_a_claim_that_was_not_accepted_stops_the_run_with_the_reason() -> None:
-    world = _World(claim_mode=True, config=_keyed(), hold=True, not_accepted=True)
-    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
-
-    req = await run.run_until_input(_factory(world))
-    run.answer(req, "123456")
-    with pytest.raises(SetupError, match="not accept"):
-        await run.run_until_input(_factory(world))
-
-
 async def test_a_wrong_claim_code_is_asked_again() -> None:
     world = _World(claim_mode=True, config=_keyed())
     run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
 
+    selection = await run.run_until_input(_factory(world))
+    assert isinstance(selection, rq.NeedClaimSelection) and "claim_begin" not in world.calls
+    run.answer(selection, True)
     req = await run.run_until_input(_factory(world))
     run.answer(req, "000000")
     again = await run.run_until_input(_factory(world))
 
     assert isinstance(again, rq.NeedClaimCode) and again.retry
-    assert "claim_abort" in world.calls and world.state is SecState.UNCLAIMED
+    run.answer(again, "111111")
+    second = await run.run_until_input(_factory(world))
+    assert isinstance(second, rq.NeedClaimCode) and second.retry
+    assert "disconnect" not in world.calls[world.calls.index("claim_begin") :]
+    run.answer(second, world.code)
+    assert await run.run_until_input(_factory(world)) is None
+    assert "claim_abort" not in world.calls and world.calls.count("claim_begin") == 1
 
 
-async def test_an_open_device_asks_for_the_key_choice_then_needs_the_gesture() -> None:
+async def test_an_open_device_asks_for_the_key_choice_then_needs_explicit_ble_selection() -> None:
     world = _World(config=_keyed())
     run = SetupRun.start(want_key=None, backup_sink=lambda b: None)
 
@@ -327,11 +334,13 @@ async def test_an_open_device_asks_for_the_key_choice_then_needs_the_gesture() -
     run.answer(req, True)
 
     req = await run.run_until_input(_factory(world))
-    assert isinstance(req, rq.NeedGesture) and req.gesture == "claim_mode"
-    world.claim_mode = True  # the user power-cycles twice
-    run.answer(req, None)
-
+    assert isinstance(req, rq.NeedClaimSelection) and "claim_begin" not in world.calls
+    run.answer(req, True)
+    resumed = _restart(run)
+    assert isinstance(await resumed.run_until_input(_factory(world)), rq.NeedClaimSelection)
+    assert "claim_begin" not in world.calls
     assert isinstance(await run.run_until_input(_factory(world)), rq.NeedClaimCode)
+    await run.abort_claim()
 
 
 async def test_claim_mode_without_a_key_is_left_and_the_device_configured() -> None:
@@ -388,6 +397,70 @@ async def test_a_config_the_run_wrote_is_checked_on_the_panel_also_without_a_key
     assert run.finished and world.calls.count("show:800x480") == 2
 
 
+@pytest.mark.parametrize(("want_key", "ending_reads"), [(True, 1), (True, 2), (False, 0)])
+async def test_hold_resumed_with_panel_check_owed_draws_after_claim_mode(
+    monkeypatch: pytest.MonkeyPatch, want_key: bool, ending_reads: int
+) -> None:
+    world = _World(claim_mode=True, fresh=True)
+    run = SetupRun.start(want_key=want_key, backup_sink=lambda b: None)
+    run.answer(await run.run_until_input(_factory(world)), _config(displays=[_display(panel_ic_type=0x0037)]))
+    run.answer(await run.run_until_input(_factory(world)), True)  # untested panel
+    check = await run.run_until_input(_factory(world))
+    assert isinstance(check, rq.NeedConfirmation) and check.reason == "panel_ok"
+    assert "config_write" in world.calls
+    run.answer(check, False)
+    assert await run.run_until_input(_factory(world)) is None and not run.finished
+
+    world.claim_mode, world.fresh = True, False
+    gesture = _restart(run)
+    check = await gesture.run_until_input(_factory(world))
+    assert isinstance(check, rq.NeedConfirmation) and "SETUP MODE" in check.detail
+
+    world.hold = True
+    world.ending_reads = ending_reads
+    world.calls.clear()
+    sleep = AsyncMock()
+    monkeypatch.setattr(runner_mod.asyncio, "sleep", sleep)
+    run = _restart(run)
+    request = await run.run_until_input(_factory(world))
+    if want_key:
+        assert isinstance(request, rq.NeedClaimSelection)
+        run.answer(request, True)
+        request = await run.run_until_input(_factory(world))
+        assert isinstance(request, rq.NeedClaimCode)
+        run.answer(request, world.code)
+        if ending_reads == 2:
+            with pytest.raises(SetupError, match="Resume setup"):
+                await run.run_until_input(_factory(world))
+            assert not run.finished and "show:800x480" not in world.calls
+            run = _restart(run)
+        request = await run.run_until_input(_factory(world))
+        assert "claim_confirm" in world.calls
+        assert world.calls.count("claim_ending") == ending_reads
+        sleep.assert_awaited_once_with(1)
+    else:
+        assert isinstance(request, rq.NeedConfirmation) and request.reason == "quarantine"
+        assert "10 minutes" in request.detail and "power-cycle" in request.detail
+        assert not run.finished and "show:800x480" not in world.calls and "claim_begin" not in world.calls
+        assert world.calls.count("quarantined") == 1
+        run.answer(request, False)
+        assert await run.run_until_input(_factory(world)) is None and not run.finished
+        run = _restart(run)
+        again = await run.run_until_input(_factory(world))
+        assert again == request
+        world.quarantined = False  # the owner power-cycles once
+        run.answer(again, True)
+        request = await run.run_until_input(_factory(world))
+        assert world.calls.count("use_without_key") == 1 and world.state == SecState.UNCLAIMED
+    action = "claim_confirm" if want_key else "use_without_key"
+    assert world.calls.index(action) < world.calls.index("show:800x480")
+    assert isinstance(request, rq.NeedConfirmation) and request.reason == "panel_ok"
+    assert "bands" in request.detail and not run.finished
+    run.answer(request, True)
+    assert await run.run_until_input(_factory(world)) is None and run.finished
+    assert world.calls.count("show:800x480") == 1
+
+
 async def test_each_step_is_announced_before_it_runs() -> None:
     world = _World(claim_mode=True, fresh=True)
     run = SetupRun.start(want_key=False, backup_sink=lambda b: None)
@@ -406,6 +479,46 @@ async def test_a_claimed_device_with_a_2x_key_is_rotated() -> None:
 
     assert await run.run_until_input(_factory(world)) is None
     assert run.finished and world.calls.count("rotate_key") == 1
+
+
+@pytest.mark.parametrize(
+    "world",
+    [
+        pytest.param(
+            _World(state=SecState.CLAIMED, key_legacy=True, config=_keyed(), needs_migration=True), id="rotate"
+        ),
+        pytest.param(_World(config=_keyed(), needs_migration=True), id="claim"),
+    ],
+)
+async def test_a_key_change_over_lan_is_refused_before_the_display_is_changed(world: _World) -> None:
+    world.lan = True
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+
+    with pytest.raises(SetupError, match="over Bluetooth"):
+        await run.run_until_input(_factory(world))
+
+    assert world.calls == ["connect"]
+
+
+async def test_an_unclaimed_device_is_set_up_without_a_key_over_lan() -> None:
+    world = _World(lan=True)
+    run = SetupRun.start(want_key=False, backup_sink=lambda b: None)
+    run.answer(await run.run_until_input(_factory(world)), _keyed())  # NeedConfig
+    run.answer(await run.run_until_input(_factory(world)), True)  # untested_panel
+    run.answer(await run.run_until_input(_factory(world)), True)  # panel_ok
+
+    assert await run.run_until_input(_factory(world)) is None
+    assert run.finished and "config_write" in world.calls
+
+
+async def test_a_2x_device_to_be_claimed_is_still_backed_up_over_lan() -> None:
+    world = _World(major=2, config=_keyed(), lan=True)
+    backups: list[bytes] = []
+    run = SetupRun.start(want_key=True, backup_sink=backups.append)
+
+    with pytest.raises(SetupError, match="manifest"):
+        await run.run_until_input(_factory(world))
+    assert backups
 
 
 async def test_a_locked_device_finishes_with_the_factory_reset_note() -> None:
@@ -557,8 +670,9 @@ async def test_a_2x_device_without_a_manifest_is_an_error() -> None:
         await run.run_until_input(_factory(world))
 
 
-async def test_a_claimed_device_that_lost_its_config_is_configured_from_the_backup_without_its_0x27() -> None:
-    world = _World(state=SecState.CLAIMED, config=None)
+@pytest.mark.parametrize("lan", [False, True], ids=["bluetooth", "lan"])
+async def test_a_claimed_device_that_lost_its_config_is_configured_from_the_backup_without_its_0x27(lan: bool) -> None:
+    world = _World(state=SecState.CLAIMED, config=None, lan=lan)
     run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
     run.answer(await run.run_until_input(_factory(world)), _keyed())  # NeedConfig
     run.answer(await run.run_until_input(_factory(world)), True)  # untested_panel
@@ -1034,8 +1148,48 @@ async def test_the_backup_rides_in_the_usb_install_and_the_display_starts_config
     assert isinstance(req, rq.NeedConfirmation) and req.reason == "panel_ok"  # the run still checks it
 
 
+async def test_the_usb_install_warns_once_when_embedding_excess_flash_records(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _nrf52840_world()
+    assert world.config is not None
+    records = [FlashConfig.from_bytes(bytes([i, 0, 0, 1, 5, 6, 7, 0xFF]) + bytes(24)) for i in range(3)]
+    world.config.flash_configs = records
+    installed = _script_firmware_install(monkeypatch, world)
+
+    await _to_install(_area_run(), world)
+
+    burned = _burned_config(installed[0][-1])
+    assert burned is not None
+    assert burned.flash_configs == records
+    warnings = [record.message for record in caplog.records if record.name == "opendisplay.device.config_write"]
+    assert len(warnings) == 1
+    assert "3 flash and SD card records (maximum 2)" in warnings[0]
+
+
+async def test_the_usb_install_does_not_warn_about_flash_when_embedding_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _nrf52840_world()
+    assert world.config is not None
+    world.config.flash_configs = [
+        FlashConfig.from_bytes(bytes([i, 0, 0, 1, 5, 6, 7, 0xFF]) + bytes(24)) for i in range(3)
+    ]
+    _script_firmware_install(monkeypatch, world)
+
+    def fail_to_embed(_config: GlobalConfig, _size: int) -> bytes:
+        raise ValueError("The config does not fit the factory config area")
+
+    monkeypatch.setattr(runner_mod, "factory_config_record", fail_to_embed)
+
+    await _to_install(_area_run(), world)
+
+    assert any("it is written afterwards" in message for message in caplog.messages)
+    assert all(record.name != "opendisplay.device.config_write" for record in caplog.records)
+
+
 async def test_a_display_to_be_claimed_is_installed_without_its_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Claiming needs claim mode, which an install-time config skips."""
+    """The setup flow configures over BLE before explicit selection."""
     world = _nrf52840_world()
     world.untested = False
     installed = _script_firmware_install(monkeypatch, world)
@@ -1066,3 +1220,34 @@ async def test_a_release_without_an_area_installs_as_before(monkeypatch: pytest.
 
     assert installed[0][-1] == STEP2
     assert "use_without_key" in world.calls  # came up in claim mode, as a plain install does
+
+
+async def test_uncertain_claim_closes_setup_link(monkeypatch) -> None:
+    world = _World(claim_mode=True, config=_keyed())
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+    factory = _factory(world)
+    run.answer(await run.run_until_input(factory), True)
+    run.answer(await run.run_until_input(factory), world.code)
+    from opendisplay.sec2.claim import OwnershipUnconfirmed
+
+    async def pending(flow, code):
+        assert code == world.code
+        raise OwnershipUnconfirmed()
+
+    monkeypatch.setattr(_Flow, "submit", pending)
+    with pytest.raises(OwnershipUnconfirmed):
+        await run.run_until_input(factory)
+    assert world.calls.count("claim_begin") == 1
+    assert "claim_abort" in world.calls
+
+
+async def test_owner_verified_after_selection_skips_code() -> None:
+    world = _World(claim_mode=True, config=_keyed())
+    run = SetupRun.start(want_key=True, backup_sink=lambda b: None)
+    selection = await run.run_until_input(_factory(world))
+    assert isinstance(selection, rq.NeedClaimSelection)
+    run.answer(selection, True)
+    world.state = SecState.CLAIMED
+    world.claim_mode = False
+    assert await run.run_until_input(_factory(world)) is None
+    assert run.finished and "claim_begin" not in world.calls

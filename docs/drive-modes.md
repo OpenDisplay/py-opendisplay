@@ -16,6 +16,13 @@ is what happens below or above a mode's temperature window when its policy is "s
 device runs mode 0. A compressed upload is refused for its size in that case, before the device
 can say so, so the library asks again without compression to get the mode and the temperature.
 
+If the device reports that the requested mode is absent from its active drive
+set (0x03), `show()` and `show_prepared()` raise `DriveModeUnavailableError`
+with the requested mode name. The stored config may have changed since it was
+read. The same reply can come from a display with a built-in controller. A
+reTerminal Sticky with an SSD2677 can refuse `mode="gray4"`. An ordinary
+`show(image)` uses that display's monochrome scheme and dithers to black and white.
+
 A multi-pass mode is dithered to the colours its calibration packet (0xB0) measured, and each
 pass sends every colour's panel code for that pass. Two kinds are encoded: BWRY16 (`colour16`,
 2-bit codes, 2 bpp pass frames) and Spectra 6 modes such as `colour24` (3-bit codes, each pass an

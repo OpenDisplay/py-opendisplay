@@ -16,8 +16,9 @@ from test_profile import FW2, FW3, IDENT_NEEDS_MIGRATION, _config, _display
 
 from opendisplay import cli, cli_migrate
 from opendisplay.exceptions import ConfigSecretNeedsClaimError
-from opendisplay.models.config import GlobalConfig, SecurityConfig, WifiConfig
+from opendisplay.models.config import GlobalConfig, ManufacturerData, SecurityConfig, WifiConfig
 from opendisplay.models.config_json import config_to_json
+from opendisplay.models.panel_drive import LengthPrefixedPacket
 from opendisplay.models.profile import DeviceProfile, build_profile
 from opendisplay.panels import PanelDatabase, TargetClass
 from opendisplay.protocol.config_serializer import serialize_config
@@ -97,7 +98,7 @@ class _FakeDevice:
         self.write_error: Exception | None = None
         self.stored_after_write: GlobalConfig | None = None
         self.unclaimed = True
-        self.security = types.SimpleNamespace(sec2_session_open=False)
+        self.security = types.SimpleNamespace(connected_as_owner=False)
 
     async def __aenter__(self) -> _FakeDevice:
         return self
@@ -154,6 +155,28 @@ def test_dry_run_prints_the_plan_and_writes_nothing(
     assert "config has no drive packets" in text
     assert "equivalent" in text  # the verification level is always shown in a dry run
     assert "0xB1" in text and "bytes" in text
+
+
+def test_dry_run_labels_the_probe_and_wrappers_it_replaces(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    device = _device(
+        _config(
+            manufacturer=ManufacturerData(1, 9, 1),
+            displays=[_display(panel_ic_type=EQUIVALENT_PANEL, color_scheme=0)],
+            length_prefixed_packets=[LengthPrefixedPacket(7, kind, b"\x00") for kind in (0xB4, 0xB5)],
+        )
+    )
+    _patch(monkeypatch, device)
+
+    _migrate("--dry-run")
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert not device.written
+    for packet in ("0xB4 panel probe", "0xB5 alternate drive packet"):
+        assert f"Add    {packet} for display 0" in output
+        assert f"Remove {packet} for display 0" in output
 
 
 def test_dry_run_names_the_experimental_modes_it_writes(
@@ -648,10 +671,8 @@ def test_a_difference_outside_the_security_packet_still_fails(monkeypatch: pytes
     assert exit_info.value.code == 1
 
 
-def test_a_claimed_device_in_a_session_takes_the_backups_secrets(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # SECURITY_V2.md § 10.5: claim first, then write the secrets inside the session. The backup
+def test_a_claimed_device_takes_the_backups_secrets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # SECURITY_V2.md § 10.5: claim first, then write the secrets as its owner. The backup
     # goes out without its 0x27; a claimed device inserts its own key at rest.
     findmy = bytes([0, 0x2D]) + bytes(range(1, 129))
     backup = _backup(
@@ -659,7 +680,7 @@ def test_a_claimed_device_in_a_session_takes_the_backups_secrets(
         _plain(panel=GLASS_PANEL, security_config=_security(), wifi_config=_wifi(), findmy_config_raw=findmy),
     )
     device = _device(None)
-    device.security.sec2_session_open = True
+    device.security.connected_as_owner = True
     _patch(monkeypatch, device)
 
     _migrate("--from-backup", str(backup))

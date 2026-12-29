@@ -79,6 +79,16 @@ from .responses import (
     unpack_ack_ranges,
     validate_ack_response,
 )
+from .slots import (
+    build_flash_display_command,
+    build_flash_erase_command,
+    build_flash_info_command,
+    build_flash_list_command,
+    build_flash_preload_command,
+    parse_flash_info,
+    parse_flash_list,
+    validate_flash_slot_response,
+)
 
 __all__ = [
     "CommandCode",
@@ -105,6 +115,11 @@ __all__ = [
     "build_read_fw_version_command",
     "build_read_ident_command",
     "build_read_msd_command",
+    "build_flash_display_command",
+    "build_flash_erase_command",
+    "build_flash_info_command",
+    "build_flash_list_command",
+    "build_flash_preload_command",
     "build_enter_dfu_command",
     "build_deep_sleep_command",
     "build_power_off_command",
@@ -148,6 +163,9 @@ __all__ = [
     "is_ident_unsupported_frame",
     "parse_read_ident",
     "parse_read_msd",
+    "parse_flash_info",
+    "parse_flash_list",
+    "validate_flash_slot_response",
     "PipeParams",
     "classify_pipe_frame",
     "parse_pipe_start_response",

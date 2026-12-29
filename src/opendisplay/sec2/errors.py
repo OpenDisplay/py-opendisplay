@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from typing import Final
 
 from ..exceptions import ProtocolError
 
@@ -25,11 +26,25 @@ class SecErr(IntEnum):
     ATTEMPTS_EXHAUSTED = 0x0D
     LOCKED = 0x0E
     WRONG_TRANSPORT = 0x0F
-    ACCEPT_PENDING = 0x10  # kind HOLD: CONFIRM was right, the device waits for the accept hold (§ 8.9)
+    ACCEPT_PENDING = 0x10
+    UNSUPPORTED = 0x11
 
 
 class Sec2Error(ProtocolError):
     """A SEC2 handshake or session failed."""
+
+
+class ClaimQuarantinedError(Sec2Error):
+    """The unclaimed display temporarily refuses drawing, config writes and store changes (§ 7.12)."""
+
+    def __init__(
+        self,
+        message: str = (
+            "The display is quarantined after leaving claim mode without a key. "
+            "Wait 10 minutes or power-cycle it once before trying again."
+        ),
+    ) -> None:
+        super().__init__(message)
 
 
 class Sec2BadPointError(Sec2Error):
@@ -41,6 +56,10 @@ class Sec2BadPointError(Sec2Error):
 
 class Sec2FragmentError(Sec2Error):
     """A handshake fragment broke the rules of § 3.3 (order, split, length or sub)."""
+
+
+class Sec2UncorrelatedRefusal(Sec2FragmentError):
+    """An AUTH_FAILED response did not identify the pending ordinary FINISH."""
 
 
 class Sec2DeviceError(Sec2Error):
@@ -72,7 +91,7 @@ class Sec2MutualAuthError(Sec2Error):
 
 
 class Sec2RecordError(Sec2Error):
-    """A sealed frame from the device was refused (counter or integrity, § 9.5); it was discarded."""
+    """The device rejected a command record, or the client discarded an invalid device record (§ 9.5)."""
 
 
 class Sec2SessionLostError(Sec2Error):
@@ -95,6 +114,10 @@ class Sec2KeyRequiredError(Sec2Error):
             else "The display is claimed and no key for it is known. Pass its device key or a key store that has it; "
             "if the key is lost, factory-reset the display (five quick power cycles)."
         )
+
+
+class Sec2UidRequiredError(Sec2Error):
+    """LAN TLS to a claimed display needs its UID, and neither the caller nor the key store gave it."""
 
 
 class Sec2StorageError(Sec2Error):
@@ -125,11 +148,15 @@ class Sec2BusyError(Sec2DeviceError):
     """A display pass or flash erase holds the device."""
 
 
+CONNECTION_UNSUPPORTED: Final = (
+    "The display refused a secure session on this connection. The Bluetooth connection may be too small for one, "
+    "or the firmware may not support it. Reconnect and try again, or update the firmware."
+)
+
 _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
     SecErr.NOT_IN_CLAIM_MODE: (
         NotInClaimModeError,
-        "The display is not in claim mode. Power-cycle it twice quickly, or on a display with a button hold "
-        "it for about 5 seconds while connected, to start claim mode, then try again.",
+        "The display is not in claim mode. Power-cycle it twice quickly to start claim mode, then try again.",
     ),
     SecErr.ALREADY_CLAIMED: (
         AlreadyClaimedError,
@@ -139,7 +166,7 @@ _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
     SecErr.ATTEMPTS_EXHAUSTED: (
         ClaimAttemptsExhaustedError,
         "All three codes of this claim attempt were used and the display left claim mode. Power-cycle it "
-        "twice quickly, or hold its button, to try again.",
+        "twice quickly to try again.",
     ),
     SecErr.LOCKED: (
         DeviceLockedError,
@@ -154,6 +181,7 @@ _ADVICE: dict[SecErr, tuple[type[Sec2DeviceError], str]] = {
         Sec2AuthFailedError,
         "The display refused the key or the confirmation. If you have another key for it, try that one.",
     ),
+    SecErr.UNSUPPORTED: (Sec2DeviceError, CONNECTION_UNSUPPORTED),
 }
 
 
@@ -178,19 +206,6 @@ class Sec2CodeMismatchError(Sec2Error):
 
 class Sec2InterferenceError(Sec2Error):
     """A check that only an interfering party fails: the claim was aborted."""
-
-
-class ClaimNotAcceptedError(Sec2Error):
-    """A button claim (kind HOLD) was not accepted on the device: no second hold in time (§ 8.9).
-
-    The claim failed and cost one of the three codes; the key the client staged stays a candidate.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(
-            "The display did not accept the claim: the button was not held again in time. "
-            "Start the claim again while codes are left."
-        )
 
 
 class Sec2ClaimUnconfirmedError(Sec2Error):

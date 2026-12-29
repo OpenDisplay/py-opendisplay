@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Final
 
+from .cli_claim import claim_display
 from .cli_common import (
     _add_device_options,
     _add_key_store_option,
@@ -14,34 +15,20 @@ from .cli_common import (
     _device_kwargs,
     _error,
     _handle_ble_error,
-    _parse_hex_key,
     _run,
 )
 from .device import connect
 from .exceptions import OpenDisplayError
 from .landing import parse_landing_url
-from .sec2.errors import Sec2CodeMismatchError
+from .sec2.claim import claim_time
 from .sec2.keystore import JsonFileKeyStore
 
-_CODE_PROMPT: Final = (
-    "Enter the 6-digit code that now appears on the display. It can take up to a minute. If a code was already "
-    "showing before you started, stop: someone else is claiming this display.\nCode: "
-)
-_NO_SCREEN_PROMPT: Final = (
-    "This display reports that it has no screen, so its code cannot be checked. Claiming is then protected only "
-    "by claim mode, which you started on the device. Continue only if the display really has no screen and "
-    "nobody you distrust is nearby. Type 'yes' to continue: "
-)
 # SECURITY_V2.md § 10.7, the wording every client uses before it reveals a key.
 _EXPORT_PROMPT: Final = (
     "Anyone who has this key can change the display, update its firmware, and read your WiFi password "
     "and FindMy keys. Print it? [y/N] "
 )
 _DISPLAY_NAME = re.compile(r"^OD([0-9A-F]{6})$", re.IGNORECASE)
-_HOLD_PROMPT: Final = (
-    "Hold the display's button for about 5 seconds, then let go. The display restarts into claim mode."
-)
-_ACCEPT_PROMPT: Final = "Code accepted by this client. Now hold the display's button again for about 5 seconds."
 _UNCLAIM_PROMPT: Final = (
     "Unclaiming removes the display's key: it becomes open to anyone nearby until it is claimed again. Continue? [y/N] "
 )
@@ -56,7 +43,7 @@ def _input(prompt: str) -> str:
 
 
 def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    kwargs = _device_kwargs(args.device, _parse_hex_key(args.key), args.timeout, args.host, args.port, args.tls)
+    kwargs = _device_kwargs(args)
     names = {"mac_address": "address", "device_name": "name"}
     out = {names.get(k, k): v for k, v in kwargs.items()}
     out["key_store"] = JsonFileKeyStore(Path(args.key_store))
@@ -65,9 +52,12 @@ def _connect_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register ``claim``, ``unclaim`` and ``rotate-key``."""
-    claim = subparsers.add_parser("claim", help="Claim a firmware 3.0 display in claim mode and keep its new key")
+    claim = subparsers.add_parser("claim", help="Claim a compatible display over BLE and keep its new key")
     _add_device_options(claim)
-    claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args))))
+    recovery = claim.add_mutually_exclusive_group()
+    recovery.add_argument("--recover", metavar="UID", help="Resume recovery or restart an exhausted pass for this UID")
+    recovery.add_argument("--try-next", metavar="UID", help="Try the next saved credential for this UID")
+    claim.set_defaults(func=lambda args: _run(_claim(_connect_kwargs(args), args.recover, args.try_next)))
 
     unclaim_parser = subparsers.add_parser("unclaim", help="Remove a firmware 3.0 display's key (it becomes open)")
     _add_device_options(unclaim_parser)
@@ -81,7 +71,9 @@ def add_sec2_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     key = subparsers.add_parser("key", help="Move a firmware 3.0 device key to or from another client")
     actions = key.add_subparsers(dest="key_action", required=True)
     export = actions.add_parser("export", help="Print a display's confirmed key (to give to another client)")
-    export.add_argument("--device", required=True, metavar="NAME", help="Display name as in the key store (OD...)")
+    export.add_argument(
+        "--device", required=True, metavar="NAME", help="Store index (uid: followed by 16 hex digits, or a legacy name)"
+    )
     export.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     _add_key_store_option(export)
     export.set_defaults(func=_cmd_key_export)
@@ -138,37 +130,24 @@ def _cmd_key_import(args: argparse.Namespace) -> None:
     )
 
 
-async def _hold_into_claim_mode(kwargs: dict[str, Any]) -> None:
-    """A display with a claim button, in normal mode: the user's hold resets it into claim mode."""
-    async with connect(**kwargs) as dev:
-        status = dev.security.status
-        if status is None or not status.button_claim:
-            return
-        _console.print(_HOLD_PROMPT)
-        if not await dev.security.wait_for_button_hold():
-            _error("The display did not restart into claim mode. Try the hold again.")
-
-
-async def _claim(kwargs: dict[str, Any]) -> None:
+async def _claim(kwargs: dict[str, Any], recover: str | None = None, try_next: str | None = None) -> None:
     try:
-        await _hold_into_claim_mode(kwargs)
-        async with connect(**kwargs) as dev:
-            flow = await dev.security.claim()
-            await flow.begin()
-            code = await flow.exchange_nonces()
-
-            def accept() -> None:
-                _console.print(_ACCEPT_PROMPT)
-
-            if code.has_panel:
-                await flow.confirm(_input(_CODE_PROMPT), on_accept_pending=accept)
-            elif _input(_NO_SCREEN_PROMPT).strip().lower() == "yes":
-                await flow.confirm_without_code(acknowledged=True, on_accept_pending=accept)
-            else:
-                await flow.abort()
-                _error("Not claimed.")
-    except Sec2CodeMismatchError as exc:
-        _error(str(exc))
+        selected = claim_time()
+        uid = recover if recover is not None else try_next
+        if uid is None:
+            connection = connect(**kwargs, claim_selected_at=selected)
+        else:
+            if not re.fullmatch("[0-9a-fA-F]{16}", uid):
+                _error("Recovery requires the 16 hexadecimal digits of the display UID")
+            connection = connect(**kwargs)
+            connection.select_claim(selected, bytes.fromhex(uid), recovery="next" if try_next else "restart")
+        async with connection as dev:
+            if dev.security.sec2_session_open:
+                _console.print("Ownership verified. This display is already claimed.")
+                return
+            await claim_display(await dev.security.claim(selected_at=selected))
+    except TimeoutError:
+        _error("Claim timed out")
     except OpenDisplayError as exc:
         _handle_ble_error(exc)
     _console.print(f"Display claimed; its key is in [bold]{kwargs['key_store'].path}[/bold]. Keep that file safe.")

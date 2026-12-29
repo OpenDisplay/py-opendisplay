@@ -32,6 +32,8 @@ REDRAW_HINT: Final = (
 _clock: Callable[[], float] = time.monotonic
 _sleep = asyncio.sleep
 _deadlines: dict[str, float] = {}
+# A store display confirms support across reconnects, only for the duration of its own redraw.
+_store_deadlines: dict[str, float] = {}
 
 #: Called each time the library actually waits past a normal timeout for a redraw (the CLI prints
 #: one line from it). ``None``: nobody is told.
@@ -65,20 +67,29 @@ def no_wait() -> Iterator[None]:
         _no_wait.reset(token)
 
 
-def mark_redrawing(*keys: str | None, allowance: float = REDRAW_ALLOWANCE_S) -> None:
+def mark_redrawing(*keys: str | None, allowance: float = REDRAW_ALLOWANCE_S, store_display: bool = False) -> None:
     """Note that the display known by ``keys`` is redrawing for up to ``allowance`` seconds."""
     deadline = _clock() + allowance
     for key in _keys(keys):
         _deadlines[key] = max(_deadlines.get(key, 0.0), deadline)
+        if store_display:
+            _store_deadlines[key] = max(_store_deadlines.get(key, 0.0), deadline)
+
+
+def store_redrawing(*keys: str | None) -> bool:
+    """Whether this device may still be refreshing a stored image it agreed to display."""
+    now = _clock()
+    return any(_store_deadlines.get(key, 0.0) > now for key in _keys(keys))
 
 
 def link(*keys: str | None) -> None:
     """Give every key the latest deadline any of them has (a name resolved to an address)."""
     names = _keys(keys)
-    latest = max((_deadlines.get(k, 0.0) for k in names), default=0.0)
-    if latest > _clock():
-        for key in names:
-            _deadlines[key] = latest
+    for deadlines in (_deadlines, _store_deadlines):
+        latest = max((deadlines.get(k, 0.0) for k in names), default=0.0)
+        if latest > _clock():
+            for key in names:
+                deadlines[key] = latest
 
 
 def remaining(*keys: str | None) -> float:
@@ -119,3 +130,4 @@ async def retry_busy(op: Callable[[], Awaitable[_T]], *keys: str | None) -> _T:
 def _reset() -> None:
     """Forget every note (tests)."""
     _deadlines.clear()
+    _store_deadlines.clear()

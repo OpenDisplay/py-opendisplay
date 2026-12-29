@@ -25,7 +25,14 @@ from opendisplay import OpenDisplayDevice
 
 SNAPSHOT = Path(__file__).parent / "data" / "public_api.json"
 
-DEVICE_MODULE_EXPORTS = ("OpenDisplayDevice", "prepare_image", "preview_image")
+DEVICE_MODULE_EXPORTS = (
+    "OpenDisplayDevice",
+    "QualifiedStoreView",
+    "StoreDirectory",
+    "StoreInitialization",
+    "prepare_image",
+    "preview_image",
+)
 
 HA_IMPORTS = {
     "opendisplay": [
@@ -98,7 +105,7 @@ def _describe(member: object) -> str:
 def _current_api() -> dict[str, object]:
     members = {
         name: _describe(member)
-        for name, member in sorted(vars(OpenDisplayDevice).items())
+        for name, member in inspect.getmembers_static(OpenDisplayDevice)
         if not name.startswith("_") or name == "__init__"
     }
     return {

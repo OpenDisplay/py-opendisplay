@@ -3,7 +3,8 @@
 
 Every release from 3.1.0 on lists its drive presets in ``manifest.json`` (``presets[]``, each with
 its size and SHA-256). This script downloads them, checks them against the manifest, stores them
-gzip-compressed in ``src/opendisplay/panels/`` and records where they came from in
+gzip-compressed in ``src/opendisplay/panels/``, extracts panel candidates from simple-config
+presets when available, and records where the data came from in
 ``src/opendisplay/panels/source.json`` (which ``tests/unit/test_panel_database.py`` checks).
 
     uv run python tools/sync_drive_presets.py              # the latest release
@@ -32,6 +33,8 @@ PANELS = Path(__file__).resolve().parents[1] / "src" / "opendisplay" / "panels"
 RECORD = PANELS / "source.json"
 # ``presets[].type`` of a drive database.
 DRIVE_PRESETS = "drive-presets"
+SIMPLE_PRESETS = "simple_config_presets.json"
+CANDIDATES = "panel_candidates.json"
 # Release file -> bundled file. A drive database not named here is a new one: stop and ask.
 BUNDLED = {
     "drive_presets.json": "drive_presets.json.gz",
@@ -60,36 +63,77 @@ def fetch_release(tag: str) -> tuple[dict[str, Any], dict[str, bytes]]:
     """The release's manifest and its drive preset files, each checked against the manifest."""
     base = f"https://github.com/{REPO}/releases/download/{tag}/"
     manifest = json.loads(_get(base + "manifest.json"))
-    # Releases after 3.2.0 also list other presets here (simple_config_presets.json, Firmware_Unified
-    # #129: the setup tool's board, display and power presets); this script syncs drive data only.
-    presets = [e for e in manifest.get("presets") or [] if e["type"] == DRIVE_PRESETS]
-    if not presets:
-        raise SystemExit(f"Release {tag} lists no drive presets (releases before 3.1.0 have none)")
     files: dict[str, bytes] = {}
-    for entry in presets:
+    for entry in manifest.get("presets") or []:
         name = entry["file"]
-        if name not in BUNDLED:
-            raise SystemExit(f"Release {tag} has a drive database py-opendisplay does not bundle yet: {name}")
+        if entry["type"] == DRIVE_PRESETS:
+            if name not in BUNDLED:
+                raise SystemExit(f"Release {tag} has a drive database py-opendisplay does not bundle yet: {name}")
+        elif entry["type"] != "simple-config-presets" or name != SIMPLE_PRESETS or entry.get("schema_version", 0) < 2:
+            # Schema 1 predates board-specific candidate packets.
+            continue
         data = _get(base + name)
         if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise SystemExit(f"{name} from release {tag} does not match the manifest's size and SHA-256")
         files[name] = data
+    if not BUNDLED.keys() & files.keys():
+        raise SystemExit(f"Release {tag} lists no drive presets (releases before 3.1.0 have none)")
     missing = set(BUNDLED) - set(files)
     if missing:
         raise SystemExit(f"Release {tag} lacks {', '.join(sorted(missing))}")
     return manifest, files
 
 
+def extract_candidates(data: bytes) -> bytes:
+    """Keep the board and display identity with each unmodified generated packet list."""
+    doc = json.loads(data)
+    displays = {d["id"]: d for d in doc["displays"]}
+    rows = []
+    for board in doc["boards"]:
+        for display_id, packets in (board.get("panel_candidates") or {}).items():
+            display = displays[display_id]
+            drive_class = board["drive_class"]
+            manufacturer = board["fields"]["manufacturer_data"]
+            geometry = display["fields"]["display"]
+            rows.append(
+                {
+                    "board": board["id"],
+                    "display": display_id,
+                    "board_index": board["index"],
+                    "display_index": display["index"],
+                    **{k: manufacturer[k] for k in ("manufacturer_id", "board_type", "board_revision")},
+                    "ic_type": board["fields"]["system_config"]["ic_type"],
+                    "drive_class": drive_class,
+                    "panel_ic_type": display["drive"][drive_class]["panel_ic_type"],
+                    "panel_ic_type_2x": display["panel_ic_type_2x"],
+                    **{k: geometry[k] for k in ("pixel_width", "pixel_height", "color_scheme")},
+                    "packets": packets,
+                }
+            )
+    return (json.dumps(rows, indent=2) + "\n").encode()
+
+
 def record_for(tag: str, manifest: dict[str, Any], files: dict[str, bytes]) -> dict[str, Any]:
-    return {
+    record = {
         "repository": REPO,
         "release": tag,
         "commit": manifest.get("commit", ""),
         "files": {
             BUNDLED[name]: {"source": name, "sha256": hashlib.sha256(data).hexdigest()}
             for name, data in sorted(files.items())
+            if name in BUNDLED
         },
     }
+    if SIMPLE_PRESETS in files:
+        data = files[SIMPLE_PRESETS]
+        record["panel_candidates"] = {
+            "release": tag,
+            "commit": manifest.get("commit", ""),
+            "source": SIMPLE_PRESETS,
+            "source_sha256": hashlib.sha256(data).hexdigest(),
+            "sha256": hashlib.sha256(extract_candidates(data)).hexdigest(),
+        }
+    return record
 
 
 def _panels(data: bytes) -> dict[str, dict[str, Any]]:
@@ -141,10 +185,17 @@ def main() -> int:
     tag = args.release or latest_tag()
     manifest, files = fetch_release(tag)
     record = record_for(tag, manifest, files)
+    simple_presets = files.pop(SIMPLE_PRESETS, None)
+    candidates = extract_candidates(simple_presets) if simple_presets is not None else None
     bundled = {n: gzip.decompress((PANELS / g).read_bytes()) for n, g in BUNDLED.items() if (PANELS / g).exists()}
     current = json.loads(RECORD.read_text(encoding="utf-8")) if RECORD.exists() else None
+    candidate_path = PANELS / CANDIDATES
+    previous = candidate_path.read_bytes() if candidate_path.exists() else None
+    if candidates is None and current and "panel_candidates" in current:
+        record["panel_candidates"] = current["panel_candidates"]
+    candidates_changed = candidates is not None and candidates != previous
     # Judged by the files themselves, so a stale copy behind a correct record is refreshed too.
-    same_data = bundled == files and current == record
+    same_data = bundled == files and current == record and not candidates_changed
     if args.check:
         print(f"Bundled drive presets {'match' if same_data else 'differ from'} release {tag}")
         return 0 if same_data else 1
@@ -152,10 +203,15 @@ def main() -> int:
         print(f"Bundled drive presets already match release {tag}; nothing written")
         return 0
     if args.summary:
-        Path(args.summary).write_text(summarize(bundled, files), encoding="utf-8")
+        summary = summarize(bundled, files)
+        if candidates_changed:
+            summary += "\nPanel candidate presets changed.\n"
+        Path(args.summary).write_text(summary, encoding="utf-8")
     for name, data in files.items():
         # mtime=0 and no file name in the header: the same input always gives the same bytes.
         (PANELS / BUNDLED[name]).write_bytes(gzip.compress(data, compresslevel=9, mtime=0))
+    if candidates is not None:
+        candidate_path.write_bytes(candidates)
     RECORD.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     print(f"Bundled drive presets updated to release {tag}")
     return 0

@@ -11,5 +11,12 @@
       "source": "drive_presets_nrf52811.json",
       "sha256": "747d78ba7cf46bde69e95ea883b06a20c958dac6e804dcd7c36223a42765aead"
     }
+  },
+  "panel_candidates": {
+    "commit": "414035818d13e063b38a7ab9ca27d692e16e10d1",
+    "source": "presets/generated/simple_config_presets.json",
+    "source_sha256": "6cd2d8ca70711d407ce95c227fe1fe994122e3a8076f3f2dfa1f1b0c881530ee",
+    "sha256": "ed9abcbad6598fdb63902b0696d60a0a2b3aaa2c5ce35bbddb13b580ea9bc1a5",
+    "ref": "slideshow"
   }
 }

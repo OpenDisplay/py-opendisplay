@@ -1,0 +1,680 @@
+{
+  "capabilities": {
+    "list_request": "0058010008",
+    "names": ["OD_STORE_CAP_SLIDESHOW", "OD_STORE_CAP_BINDINGS", "OD_STORE_CAP_ACTION"],
+    "peers": [
+      {
+        "name": "P1-only STORE peer",
+        "reply": "0058010700ff0100",
+        "supported": [false, false, false],
+        "ident": "00460a0100"
+      },
+      {
+        "name": "slideshow without configurable bindings or actions",
+        "reply": "0058010800ff0100",
+        "supported": [true, false, false],
+        "ident": "00460a01011e00a800800103"
+      },
+      {
+        "name": "all P2 capabilities",
+        "reply": "0058013800ff03000709",
+        "supported": [true, true, true],
+        "ident": "00460a01011e00a800800103"
+      },
+      {
+        "name": "old identity with P2 bits is not sufficient",
+        "ident": "00460901011e00a800800103",
+        "reply": "0058013800ff03000709",
+        "supported": [false, false, false]
+      },
+      {
+        "name": "future LIST capability bit is ignored",
+        "ident": "00460a0100",
+        "reply": "0058013880ff03000709",
+        "supported": [true, true, true]
+      }
+    ],
+    "malformed": [
+      {"name": "missing display record", "ident": "00460a0101", "reply": "0058013800ff03000709"},
+      {
+        "name": "display record missing color scheme",
+        "ident": "00460a01011e00a8008001",
+        "reply": "0058013800ff03000709"
+      },
+      {
+        "name": "truncated optional board name",
+        "ident": "00460a0100000010000000037869",
+        "reply": "0058013800ff03000709"
+      },
+      {"name": "LIST count without enough IDs", "ident": "00460a0100", "reply": "0058013800ff030007"},
+      {"name": "LIST repeats a store ID", "ident": "00460a0100", "reply": "0058013800ff03070709"},
+      {"name": "LIST returns reserved store ID", "ident": "00460a0100", "reply": "0058013800ff030007ff"},
+      {
+        "name": "dispatcher reply lacks STORE application fields",
+        "ident": "00460a0100",
+        "reply": "0058fe"
+      }
+    ]
+  },
+  "info_request": "00580f",
+  "info_replies": [
+    {"name": "never opted in", "reply": "00580f000000", "status": [0, [], null, null]},
+    {
+      "name": "ordered with absent endpoint and no confirmed draw",
+      "reply": "00580f01030900070107887766554433221100",
+      "status": [1, [9, 0, 7], [7, "8877665544332211", 0], null]
+    },
+    {
+      "name": "confirmed ordinary image with zero digest",
+      "reply": "00580f010207000300010203040506070800000102030405060708000000000000000000",
+      "status": [1, [7, 0], [0, "0102030405060708", 0], [0, "0102030405060708", 0, 0, 0]]
+    },
+    {
+      "name": "named glass identity with qualified tuple and little-endian digest and fingerprint",
+      "reply": "00580f0102070003078877665544332211ef078877665544332211ef78563412efcdab90",
+      "status": [1, [7, 0], [7, "8877665544332211", 239], [7, "8877665544332211", 239, 305419896, 2427178479]]
+    },
+    {
+      "name": "retained source order with absent old ID and independently known glass",
+      "reply": "00580f01020907020788776655443322110a0000000000000000",
+      "status": [1, [9, 7], null, [7, "8877665544332211", 10, 0, 0]]
+    }
+  ],
+  "invalid_info_replies": [
+    {"name": "unknown mode", "reply": "00580f020000"},
+    {"name": "duplicate source", "reply": "00580f0102070700"},
+    {"name": "legacy with an explicit source", "reply": "00580f00010700"},
+    {"name": "unrecognized flag", "reply": "00580f000004"},
+    {"name": "short cursor", "reply": "00580f000001078877665544332211"},
+    {"name": "long absent cursor", "reply": "00580f00000000"},
+    {"name": "reserved cursor store", "reply": "00580f000001ff887766554433221100"},
+    {"name": "reserved slot f0", "reply": "00580f000001078877665544332211f0"},
+    {"name": "unknown incarnation", "reply": "00580f00000107000000000000000000"},
+    {"name": "short glass fingerprint", "reply": "00580f000002078877665544332211ef78563412efcdab"}
+  ],
+  "selection": [
+    {
+      "name": "legacy to ordered to legacy, retaining absent configured sources and write no-ops",
+      "stores": [0, 7, 9],
+      "absent": [9],
+      "exchanges": [
+        {
+          "request": "0058100103090007",
+          "reply": "0058100103090007",
+          "order": [1, [9, 0, 7]],
+          "commits": 1
+        },
+        {
+          "request": "0058100103090007",
+          "reply": "0058100103090007",
+          "order": [1, [9, 0, 7]],
+          "commits": 1
+        },
+        {
+          "request": "0058100103070900",
+          "reply": "0058100103070900",
+          "order": [1, [7, 9, 0]],
+          "commits": 2
+        },
+        {"request": "0058100000", "reply": "0058100000", "order": [0, []], "commits": 3},
+        {"request": "0058100000", "reply": "0058100000", "order": [0, []], "commits": 3}
+      ]
+    },
+    {
+      "name": "legacy is empty by definition",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "005810000107", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "empty explicit mode",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100100", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "duplicate IDs",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "00581001020707", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "reserved ID",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100101ff", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "unknown mode",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100200", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "missing count",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "00581001", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "missing ID",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "005810010207", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "extra bytes",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "00581001010700", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "more than eight sources",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "0058100109000102030405060708", "reply": "ff580110", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "unknown endpoint",
+      "stores": [0, 7, 9],
+      "exchanges": [{"request": "005810010108", "reply": "ff580310", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "feature unavailable",
+      "stores": [0, 7, 9],
+      "supported": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580210", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "write by an unsealed peer",
+      "stores": [0, 7, 9],
+      "owner": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580610", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "authorization precedes malformed body",
+      "stores": [0, 7, 9],
+      "owner": false,
+      "exchanges": [{"request": "005810", "reply": "ff580610", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "board capacity",
+      "stores": [0, 7, 9],
+      "capacity": 2,
+      "exchanges": [{"request": "0058100103070900", "reply": "ff580910", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "storage busy",
+      "stores": [0, 7, 9],
+      "busy": true,
+      "exchanges": [{"request": "005810010107", "reply": "ff580710", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "reply MTU before commit",
+      "stores": [0, 7, 9],
+      "reply_fits": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580d10", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "persistent write failure leaves old settings",
+      "stores": [0, 7, 9],
+      "saved": false,
+      "exchanges": [{"request": "005810010107", "reply": "ff580a10", "order": [0, []], "commits": 0}]
+    },
+    {
+      "name": "eight sources in owner order",
+      "stores": [0, 1, 2, 3, 4, 5, 6, 7],
+      "exchanges": [
+        {
+          "request": "00581001080701040302050600",
+          "reply": "00581001080701040302050600",
+          "order": [1, [7, 1, 4, 3, 2, 5, 6, 0]],
+          "commits": 1
+        }
+      ]
+    }
+  ],
+  "descriptors": {"7": ["nor", "carrier-u5"], "9": ["sd", "spi-card"], "11": ["nor", "carrier-u5"]},
+  "legacy_configs": [
+    {
+      "name": "raw default and appended carrier binding",
+      "baseline": "b500010001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000001e00a80080011d004300000000010203040500030006ff000000000000000000000000000000000000000000002b000000010d0e0fff00000000100000000000000000000000000000000000000000b20a000a054200010103000000ebb2",
+      "extended": "bc00010001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000001e00a80080011d004300000000010203040500030006ff000000000000000000000000000000000000000000002b000000010d0e0fff00000000100000000000000000000000000000000000000000b20a000a05420001010300000000b603000001074401",
+      "legacy_selection": ["nor", null, "000000010d0e0fff000000001000000000000000000000000000000000000000"],
+      "bindings": [7]
+    },
+    {
+      "name": "active SD remains the default even when media is absent",
+      "baseline": "d700010001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000001e00a80080011d004300000000010203040500030006ff000000000000000000000000000000000000000000002b000000010d0e0fff000000001000000000000000000000000000000000000000012b010100001314151701000000160000000000000000000000000000000000000000b20a000a054200010103000000b66f",
+      "extended": "de00010001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000001e00a80080011d004300000000010203040500030006ff000000000000000000000000000000000000000000002b000000010d0e0fff000000001000000000000000000000000000000000000000012b010100001314151701000000160000000000000000000000000000000000000000b20a000a05420001010300000000b60300000107f794",
+      "legacy_selection": [
+        "sd",
+        "0101000013141517010000001600000000000000000000000000000000000000",
+        "000000010d0e0fff000000001000000000000000000000000000000000000000"
+      ],
+      "bindings": [7]
+    },
+    {
+      "name": "appended NOR and SD bindings keep implicit raw default",
+      "baseline": "b500010001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000001e00a80080011d004300000000010203040500030006ff000000000000000000000000000000000000000000002b000000010d0e0fff00000000100000000000000000000000000000000000000000b20a000a054200010103000000ebb2",
+      "extended": "bd00010001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000001e00a80080011d004300000000010203040500030006ff000000000000000000000000000000000000000000002b000000010d0e0fff00000000100000000000000000000000000000000000000000b20a000a05420001010300000000b6040000020907d896",
+      "legacy_selection": ["nor", null, "000000010d0e0fff000000001000000000000000000000000000000000000000"],
+      "bindings": [9, 7]
+    }
+  ],
+  "invalid_bindings": [
+    {"name": "missing packet body byte", "packets": ["00b60400000207"], "fixture_reason": "MALFORMED"},
+    {
+      "name": "truncated body within valid TLV",
+      "packets": ["00b60300000207"],
+      "fixture_reason": "MALFORMED"
+    },
+    {"name": "trailing body byte", "packets": ["00b6040000010709"], "fixture_reason": "MALFORMED"},
+    {"name": "unknown version", "packets": ["00b60300010107"], "fixture_reason": "MALFORMED"},
+    {"name": "empty bindings use omission", "packets": ["00b602000000"], "fixture_reason": "MALFORMED"},
+    {"name": "three bindings", "packets": ["00b60500000307090b"], "fixture_reason": "MALFORMED"},
+    {
+      "name": "duplicate bindings packet",
+      "packets": ["00b60300000107", "00b60300000109"],
+      "fixture_reason": "MALFORMED"
+    },
+    {"name": "duplicate descriptor ID", "packets": ["00b6040000020707"], "fixture_reason": "MALFORMED"},
+    {"name": "reserved descriptor ID", "packets": ["00b603000001ff"], "fixture_reason": "MALFORMED"},
+    {
+      "name": "unrecognized board-approved descriptor",
+      "packets": ["00b60300000106"],
+      "fixture_reason": "UNKNOWN_STORE"
+    },
+    {
+      "name": "two locations alias the same physical region",
+      "packets": ["00b604000002070b"],
+      "fixture_reason": "CONFLICT"
+    },
+    {
+      "name": "card socket on SD-free target",
+      "packets": ["00b60300000109"],
+      "sd_supported": false,
+      "fixture_reason": "UNSUPPORTED"
+    },
+    {
+      "name": "second SD socket aliases the legacy SD role",
+      "packets": ["00b60300000109"],
+      "legacy_sd": true,
+      "fixture_reason": "CONFLICT"
+    }
+  ],
+  "actions": [
+    {
+      "name": "same local slot on distinct stores",
+      "tlv": "00b20e000e05420001020300000008070000",
+      "legacy_id": 0,
+      "available": [0, 7],
+      "old_choices": [[0, 0]],
+      "new_choices": [[0, 0], [7, 0]]
+    },
+    {
+      "name": "unavailable qualified endpoint has no legacy fallback",
+      "tlv": "00b20a000a054200010108090032",
+      "legacy_id": 0,
+      "available": [0, 7],
+      "old_choices": [],
+      "new_choices": []
+    },
+    {
+      "name": "qualified selection does not require slideshow membership",
+      "tlv": "00b20a000a054200010108090000",
+      "legacy_id": 0,
+      "available": [0, 7, 9],
+      "old_choices": [],
+      "new_choices": [[9, 0]]
+    },
+    {
+      "name": "highest local slot and largest valid ID",
+      "tlv": "00b20a000a054200010108feef00",
+      "legacy_id": 0,
+      "available": [0, 254],
+      "old_choices": [],
+      "new_choices": [[254, 239]]
+    },
+    {
+      "name": "invalid ID FF and invalid slot F0 are inert",
+      "tlv": "00b20e000e054200010208ff00000807f000",
+      "legacy_id": 0,
+      "available": [0, 7, 255],
+      "old_choices": [],
+      "new_choices": []
+    }
+  ],
+  "next_367": {
+    "name": "EN04 module and carrier",
+    "order": [0, 7],
+    "slots": [127, 240],
+    "total": 367,
+    "checkpoints": [[1, [0, 0]], [127, [0, 126]], [128, [7, 0]], [256, [7, 128]], [367, [7, 239]]],
+    "wrap": [0, 0]
+  },
+  "next_edges": [
+    {
+      "name": "an absent source contributes zero slot attempts",
+      "order": [7, 0],
+      "slots": [240, 127],
+      "absent": [7],
+      "skip_prefixes": [[0, 20]],
+      "result": [[0, 20], 21]
+    },
+    {
+      "name": "present but ineligible slots require a counter wider than one byte",
+      "order": [7, 0],
+      "slots": [240, 127],
+      "skip_prefixes": [[7, 240], [0, 20]],
+      "result": [[0, 20], 261]
+    },
+    {
+      "name": "both sources absent",
+      "order": [0, 7],
+      "slots": [127, 240],
+      "absent": [0, 7],
+      "result": [null, 0]
+    },
+    {
+      "name": "source order is the owner order",
+      "order": [7, 0],
+      "slots": [240, 127],
+      "result": [[7, 0], 1]
+    },
+    {
+      "name": "last local slot is followed by the next source",
+      "order": [0, 7],
+      "slots": [127, 240],
+      "cursor": [0, 126],
+      "glass": [0, 126],
+      "result": [[7, 0], 1]
+    },
+    {
+      "name": "a known sole image needs no refresh",
+      "order": [0, 7],
+      "slots": [1, 1],
+      "absent": [7],
+      "cursor": [0, 0],
+      "glass": [0, 0],
+      "result": [null, 1]
+    },
+    {
+      "name": "a sole image without glass evidence can redraw",
+      "order": [0, 7],
+      "slots": [1, 1],
+      "absent": [7],
+      "cursor": [0, 0],
+      "result": [[0, 0], 1]
+    },
+    {
+      "name": "unsafe ownership stops the traversal",
+      "order": [0, 7],
+      "slots": [127, 240],
+      "unsafe": [[0, 0]],
+      "result": [null, 1]
+    },
+    {
+      "name": "global contention stops before candidate access",
+      "order": [0, 7],
+      "slots": [127, 240],
+      "busy": true,
+      "result": [null, 0]
+    },
+    {
+      "name": "cursor from qualified draw outside source list",
+      "order": [7, 0],
+      "slots": [240, 127],
+      "cursor": [9, 0],
+      "glass": [9, 0],
+      "result": [[7, 0], 1]
+    }
+  ],
+  "shuffle": [
+    {
+      "name": "unequal stores and an absent endpoint",
+      "order": [9, 0, 7],
+      "eligible": [0, 127, 240],
+      "checkpoints": [[0, [0, 0]], [126, [0, 126]], [127, [7, 0]], [255, [7, 128]], [366, [7, 239]]]
+    },
+    {
+      "name": "480 slots across two full stores",
+      "order": [7, 0],
+      "eligible": [240, 240],
+      "checkpoints": [[239, [7, 239]], [240, [0, 0]], [479, [0, 239]]]
+    },
+    {
+      "name": "720 slots across three full stores",
+      "order": [7, 0, 9],
+      "eligible": [240, 240, 240],
+      "checkpoints": [[239, [7, 239]], [240, [0, 0]], [479, [0, 239]], [480, [9, 0]], [719, [9, 239]]]
+    }
+  ],
+  "prev": [
+    {
+      "name": "cross-store history skips a replaced card with the same local slot",
+      "history": [[0, "a", 1], [7, "b", 1], [9, "c", 1], [7, "b", 2]],
+      "cursor": [7, "b", 2],
+      "selected": [7, "b", 1],
+      "remaining": [[0, "a", 1]],
+      "current_incarnations": {"0": "a", "7": "b", "9": "d"}
+    },
+    {
+      "name": "a temporarily ineligible history head is skipped",
+      "history": [[0, "a", 1], [7, "b", 1], [9, "c", 1], [7, "b", 2]],
+      "cursor": [7, "b", 2],
+      "refusal": [[9, "c", 1]],
+      "selected": [7, "b", 1],
+      "remaining": [[0, "a", 1]],
+      "current_incarnations": {"0": "a", "7": "b", "9": "c"}
+    },
+    {
+      "name": "queue refusal preserves history",
+      "history": [[0, "a", 1], [7, "b", 1], [7, "b", 2]],
+      "cursor": [7, "b", 2],
+      "queued": false,
+      "selected": null,
+      "remaining": [[0, "a", 1], [7, "b", 1], [7, "b", 2]],
+      "current_incarnations": {"0": "a", "7": "b"}
+    }
+  ],
+  "binding_packet_name": "OD_PKT_STORE_BINDINGS",
+  "action_effect_name": "OD_ACTION_EFF_DISPLAY_STORE_SLOT",
+  "legacy_erase": {
+    "request": "0049ff",
+    "list_reply": "004800",
+    "order": [7, 0],
+    "legacy_id": 0,
+    "slots": [3, 2],
+    "images": {"0": [0, 1], "7": [2]},
+    "remaining": {"0": [], "7": [2]},
+    "next": [7, 2]
+  },
+  "invalid_bindings_commit_reply": "ff420000",
+  "shuffle_rounds": [
+    {
+      "name": "weight by remaining slots and exclude the known glass image",
+      "order": [0, 7, 9],
+      "eligible": [[0, 1, 2], [0, 1], []],
+      "played": [[0, 1]],
+      "glass": [0, 0],
+      "ranks": [1],
+      "attempts": [[3, [7, 0]]],
+      "accepted": [7, 0],
+      "next_round": [[0, 1], [7, 0]]
+    },
+    {
+      "name": "skip shrinks the set and failed tentative rollover cannot commit",
+      "order": [0, 7],
+      "eligible": [[0, 1], [0]],
+      "played": [[0, 0], [0, 1], [7, 0]],
+      "ranks": [1, 0],
+      "skip": [[0, 1]],
+      "queue_accepts": false,
+      "attempts": [[3, [0, 1]], [2, [0, 0]]],
+      "accepted": null,
+      "next_round": [[0, 0], [0, 1], [7, 0]]
+    },
+    {
+      "name": "acceptance commits rollover against the reduced candidate set",
+      "order": [0, 7],
+      "eligible": [[0, 1], [0]],
+      "played": [[0, 0], [0, 1], [7, 0]],
+      "ranks": [1, 1],
+      "skip": [[0, 1]],
+      "attempts": [[3, [0, 1]], [2, [7, 0]]],
+      "accepted": [7, 0],
+      "next_round": [[7, 0]]
+    },
+    {
+      "name": "a candidate-specific skip can exhaust the remaining round",
+      "order": [0, 7],
+      "eligible": [[0, 1], [0]],
+      "played": [[0, 0], [7, 0]],
+      "glass": [7, 0],
+      "ranks": [0, 0],
+      "skip": [[0, 1]],
+      "attempts": [[1, [0, 1]], [1, [0, 0]]],
+      "accepted": [0, 0],
+      "next_round": [[0, 0]]
+    },
+    {
+      "name": "sole known glass image never queues",
+      "order": [0, 7],
+      "eligible": [[0], []],
+      "played": [[0, 0]],
+      "glass": [0, 0],
+      "ranks": [0],
+      "attempts": [],
+      "accepted": null,
+      "next_round": [[0, 0]]
+    }
+  ],
+  "mode_transitions": [
+    {
+      "name": "LEGACY to ORDERED qualifies only proven current legacy records",
+      "legacy_id": 0,
+      "ordered_sources": [0, 7],
+      "current_incarnation": "a",
+      "before": {
+        "cursor": [0, "a", 5],
+        "history": [[0, "old", 2], [0, "a", 3]],
+        "glass": [0, "a", 5, 123, 0],
+        "round": [[0, 5]]
+      },
+      "after": {"cursor": [0, "a", 5], "history": [[0, "a", 3]], "glass": [0, "a", 5, 123, 0], "round": []}
+    },
+    {
+      "name": "LEGACY to ORDERED drops navigation for an unadopted legacy medium",
+      "legacy_id": 0,
+      "ordered_sources": [0, 7],
+      "current_incarnation": null,
+      "before": {
+        "cursor": [0, null, 5],
+        "history": [[0, null, 3]],
+        "glass": [0, null, 5, 123, 0],
+        "round": [[0, 5]]
+      },
+      "after": {"cursor": null, "history": [], "glass": null, "round": []}
+    },
+    {
+      "name": "ORDERED to LEGACY never interprets peer slot as a legacy slot",
+      "legacy_id": 0,
+      "current_incarnation": "a",
+      "before": {
+        "cursor": [7, "b", 5],
+        "history": [[0, "a", 3], [7, "b", 4]],
+        "glass": [7, "b", 5, 123, 0],
+        "round": [[0, 3], [7, 5]]
+      },
+      "after": {"cursor": null, "history": [3], "glass": null, "round": []}
+    },
+    {
+      "name": "ORDERED to LEGACY retains a current cursor and glass on the legacy medium",
+      "legacy_id": 0,
+      "current_incarnation": "a",
+      "before": {
+        "cursor": [0, "a", 5],
+        "history": [[0, "old", 1], [7, "b", 2], [0, "a", 3]],
+        "glass": [0, "a", 5, 123, 0],
+        "round": [[0, 5]]
+      },
+      "after": {"cursor": 5, "history": [3], "glass": [5, 123, 0], "round": []}
+    },
+    {
+      "name": "LEGACY to ORDERED preserves proven glass independent of ordered membership",
+      "legacy_id": 0,
+      "ordered_sources": [7],
+      "current_incarnation": "a",
+      "before": {"cursor": [0, "a", 5], "history": [[0, "a", 3]], "glass": [0, "a", 5, 123, 0], "round": [[0, 5]]},
+      "after": {"cursor": null, "history": [], "glass": [0, "a", 5, 123, 0], "round": []}
+    }
+  ],
+  "explicit_navigation": [
+    {
+      "name": "qualified display of the legacy ID advances legacy cursor and history",
+      "mode": 0,
+      "legacy_id": 0,
+      "target": [0, "a", 5],
+      "before": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [0, "a", 2, 123, 0], "round": [[0, 2]]},
+      "after": {"cursor": [0, "a", 5], "history": [[0, "a", 1], [0, "a", 2]], "glass": null, "round": [[0, 2]]}
+    },
+    {
+      "name": "qualified display of another ID leaves legacy cursor alone and reports successful glass",
+      "mode": 0,
+      "legacy_id": 0,
+      "target": [7, "b", 5],
+      "before": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [0, "a", 2, 123, 0], "round": [[0, 2]]},
+      "draw_completed": true,
+      "fingerprint": [321, 0],
+      "after": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [7, "b", 5, 321, 0], "round": [[0, 2]]}
+    },
+    {
+      "name": "unqualified legacy display clears ordered cursor with no history entry",
+      "mode": 1,
+      "legacy_id": 0,
+      "target": [0, null, 5],
+      "before": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [0, "a", 2, 123, 0], "round": [[0, 2]]},
+      "after": {"cursor": null, "history": [[0, "a", 1]], "glass": null, "round": [[0, 2]]}
+    },
+    {
+      "name": "qualified display outside the owner list advances ordered cursor",
+      "mode": 1,
+      "legacy_id": 0,
+      "target": [9, "c", 5],
+      "before": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [0, "a", 2, 123, 0], "round": [[0, 2]]},
+      "after": {"cursor": [9, "c", 5], "history": [[0, "a", 1], [0, "a", 2]], "glass": null, "round": [[0, 2]]}
+    },
+    {
+      "name": "queue refusal leaves ordered navigation and panel evidence unchanged",
+      "mode": 1,
+      "legacy_id": 0,
+      "target": [9, "c", 5],
+      "before": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [0, "a", 2, 123, 0], "round": [[0, 2]]},
+      "accepted": false,
+      "after": {"cursor": [0, "a", 2], "history": [[0, "a", 1]], "glass": [0, "a", 2, 123, 0], "round": [[0, 2]]}
+    }
+  ],
+  "status_binding": {
+    "order": [1, [7]],
+    "cursor": [7, "a", 0],
+    "glass": [7, "a", 0, 305419896, 0],
+    "events": [
+      {
+        "name": "first connection",
+        "current_incarnations": {"7": "a"},
+        "store_info_bindings": {"7": "0102030405060708"},
+        "reply": "00580f0101070307010203040506070800070102030405060708007856341200000000"
+      },
+      {
+        "name": "same incarnation after reconnect with a fresh STORE INFO binding",
+        "current_incarnations": {"7": "a"},
+        "store_info_bindings": {"7": "1112131415161718"},
+        "reply": "00580f0101070307111213141516171800071112131415161718007856341200000000"
+      },
+      {
+        "name": "same incarnation but a binding would need a probe",
+        "current_incarnations": {"7": "a"},
+        "store_info_bindings": {},
+        "reply": "00580f01010700"
+      },
+      {
+        "name": "replacement incarnation cannot inherit earlier queue or glass identities",
+        "current_incarnations": {"7": "b"},
+        "store_info_bindings": {"7": "2122232425262728"},
+        "reply": "00580f01010700"
+      }
+    ]
+  }
+}

@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
+from .cli_claim import claim_display
 from .cli_common import _add_device_options, _console, _error, _handle_ble_error, _run
 from .cli_sec2 import _connect_kwargs, _input
 from .device import connect
@@ -30,18 +31,6 @@ _YES: Final = ("y", "yes")
 _KEY_CHOICE: Final = (
     "Claim this display? It then answers only to clients that hold its key; without a key anyone "
     "nearby can change it. [y/N] "
-)
-_GESTURE: Final = (
-    "Put the display in claim mode: power-cycle it twice quickly (off, on, off, on). "
-    "Press Enter when it shows that it waits to be claimed. "
-)
-_BUTTON_HOLD: Final = (
-    "Put the display in claim mode: hold its button for about 5 seconds, then let go. "
-    "Press Enter once you let go; the display restarts and then shows its code. "
-)
-_ACCEPT_HOLD: Final = (
-    "After you enter the code, check that it matches the display, then hold the button again for about "
-    "5 seconds to accept the claim."
 )
 _STEP_LINES: Final = {
     Step.BACK_UP: "Backing up the config...",
@@ -166,17 +155,6 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
     """The answer to ``request``, from the options or the terminal."""
     if isinstance(request, rq.NeedKeyChoice):
         return _ask(_KEY_CHOICE)
-    if isinstance(request, rq.NeedGesture):
-        _input(_BUTTON_HOLD if request.gesture == "button_hold" else _GESTURE)
-        return None
-    if isinstance(request, rq.NeedClaimCode):
-        if not request.has_panel:
-            _error("The display cannot show a claim code; claim it with `opendisplay claim` instead.")
-        if request.retry:
-            _console.print("That code did not match; the display shows a new one.")
-        if request.accept_hold:
-            _console.print(_ACCEPT_HOLD)
-        return _input("The 6-digit code on the display: ")
     if isinstance(request, rq.NeedConfirmation):
         return _confirm(request, args)
     if isinstance(request, rq.NeedBoardChoice):
@@ -188,7 +166,14 @@ def _answer(request: rq.Request, args: argparse.Namespace) -> Any:  # pylint: di
         return _usb_port(request, args)
     if isinstance(request, rq.NeedConfig):
         path = args.config or _input("A config JSON to start from (Config Builder export): ").strip()
-        return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
+        try:
+            return config_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
+        except ValueError as exc:
+            raise SetupError(f"Cannot read config file: {exc}") from exc
+    if isinstance(request, rq.NeedClaimSelection):
+        return _ask(f"Select display {request.uid} and draw a new claim code? [y/N] ")
+    if isinstance(request, rq.NeedClaimCode):
+        raise SetupError("Claim requires a live terminal session")
     _wired_install(request)
     raise _Paused
 
@@ -247,6 +232,7 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
             _console.print(_STEP_LINES.get(step, f"{step.value}..."))
 
     run.on_step = announce
+    run.on_claim = claim_display
     shown = [-1]
 
     def progress(percent: float) -> None:
@@ -278,6 +264,8 @@ async def _setup(args: argparse.Namespace, *, open_device: Any = None, releases:
     except OpenDisplayError as exc:
         save()
         _handle_ble_error(exc)
+    finally:
+        await run.abort_claim()
     save()
     if run.stopped:
         _console.print(f"Stopped ({run.stopped}). Run the same command again to go on.")

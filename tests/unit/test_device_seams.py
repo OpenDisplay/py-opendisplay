@@ -72,3 +72,22 @@ async def test_timeout_set_on_the_device_applies_to_its_uploads(fake_transport) 
     await device._uploader.execute_upload(b"\x00" * 10, RefreshMode.FULL, use_compression=False)
 
     assert fake.timeouts[3] == 1.5
+
+
+async def test_graceful_ble_reconnect_reprobes_pipe(fake_transport) -> None:
+    from unittest.mock import AsyncMock
+
+    from opendisplay.transport.connection import BLEConnection
+
+    device = _device()
+    conn = BLEConnection(device.mac_address, disconnected_callback=device._on_disconnect)
+    client = AsyncMock(is_connected=True)
+    conn._client = client
+    device._attach(conn)
+    _mark_probed(device)
+    await device.__aexit__(None, None, None)
+    device._attach(fake_transport())
+    assert _probe_state(device) == (False, False, None)
+    _mark_probed(device)
+    conn._on_disconnect(client)
+    assert _probe_state(device) == (True, True, True)

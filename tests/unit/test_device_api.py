@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 import opendisplay
-from opendisplay import Device, Generation, OpenDisplayDevice, redraw
+from opendisplay import Device, Generation, OpenDisplayDevice, SlideshowConfig, redraw
 from opendisplay.device import channel
 from opendisplay.exceptions import (
     BLEConnectionError,
@@ -19,11 +19,14 @@ from opendisplay.exceptions import (
     NoStoredConfigError,
     OpenDisplayTimeoutError,
 )
-from opendisplay.models.config import GlobalConfig
+from opendisplay.models.config import FlashConfig, GlobalConfig
 from opendisplay.models.enums import ICType
 from opendisplay.models.ident import FirmwareTarget
+from opendisplay.models.panel_drive import LengthPrefixedPacket
+from opendisplay.protocol.actions import parse_action_table
+from opendisplay.protocol.commands import build_write_config_command
 from opendisplay.protocol.config_parser import parse_config_response
-from opendisplay.protocol.config_serializer import serialize_config
+from opendisplay.protocol.config_serializer import calculate_config_crc, serialize_config
 
 BG22_CONFIG = parse_config_response(
     (Path(__file__).parent.parent / "fixtures" / "configs" / "bg22_alpha_drive_packets.bin").read_bytes()
@@ -59,6 +62,58 @@ def _opcodes(written: list[bytes]) -> list[bytes]:
     return [frame[:2] for frame in written]
 
 
+def _blob_with_flash(config: GlobalConfig, flash_bodies: list[bytes]) -> bytes:
+    """Build expected wire bytes independently of the serializer's FlashConfig loop."""
+    body = serialize_config(config)[:-2] + b"".join(bytes([i, 0x2B]) + flash for i, flash in enumerate(flash_bodies))
+    return body + calculate_config_crc(body).to_bytes(2, "little")
+
+
+@pytest.mark.parametrize(
+    ("records", "expected_counts"),
+    [
+        ([(0, 1), (1, 0)], []),
+        ([(0, 1), (0, 1)], ["2 SD cards, but only one is supported"]),
+        ([(0, 1), (1, 1)], ["2 SD cards, but only one is supported"]),
+        ([(0, 0), (1, 0), (2, 0)], ["3 flash and SD card records (maximum 2)"]),
+        (
+            [(0, 1), (1, 1), (2, 0)],
+            ["3 flash and SD card records (maximum 2)", "2 SD cards, but only one is supported"],
+        ),
+        ([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], ["5 flash and SD card records (maximum 2)"]),
+    ],
+    ids=["nor-and-sd", "identical-sd", "two-sd", "three-nor", "both-limits", "five-nor"],
+)
+async def test_read_modify_write_warns_for_flash_counts_and_preserves_frames(
+    records: list[tuple[int, int]], expected_counts: list[str], fake_transport, caplog: pytest.LogCaptureFixture
+) -> None:
+    base = dataclasses.replace(
+        ESP32_CONFIG, flash_configs=[], data_extended=None, nfc_configs=[], findmy_config_raw=None, unparsed_tail=b""
+    )
+    flash_bodies = [
+        bytes([instance, kind, 0, int(kind == 0), 5 + instance, 6, 7, 0xFF, 0, 0, 0, 0, 8]) + bytes(19)
+        for instance, kind in records
+    ]
+    stored = _blob_with_flash(base, flash_bodies)
+    reply = READ_CONFIG + b"\x00\x00" + len(stored).to_bytes(2, "little") + stored
+    displays = [dataclasses.replace(base.displays[0], rotation=1)]
+    expected = _blob_with_flash(dataclasses.replace(base, displays=displays), flash_bodies[:4])
+    first, chunks = build_write_config_command(expected)
+    frames = [first, *chunks]
+    fake = fake_transport([reply, *_opcodes(frames)])
+
+    async with OpenDisplayDevice(transport=fake) as dev:
+        config = dev.config
+        assert config is not None
+        assert config.flash_configs == [FlashConfig.from_bytes(body) for body in flash_bodies]
+        assert not caplog.messages
+        await dev.write_config(dataclasses.replace(config, displays=displays))
+
+    assert fake.written == [READ_CONFIG, *frames]
+    assert len(caplog.messages) == len(expected_counts)
+    for message, count in zip(caplog.messages, expected_counts, strict=True):
+        assert count in message
+
+
 async def test_connect_to_a_2x_device_reads_version_and_config_but_not_identity(fake_transport) -> None:
     fake = fake_transport([_version(2, 27, 1), _config_reply(ESP32_CONFIG)])
 
@@ -71,6 +126,52 @@ async def test_connect_to_a_2x_device_reads_version_and_config_but_not_identity(
 
     assert _opcodes(fake.written) == [READ_FW_VERSION, READ_CONFIG]
     assert READ_IDENT not in _opcodes(fake.written)
+
+
+@pytest.mark.parametrize(
+    ("operation", "info_fails"), [("write", False), ("set", True), ("off", False), ("unchanged", False)]
+)
+async def test_action_edits_keep_config_views_current_for_later_writes(fake_transport, operation, info_fails) -> None:
+    info = bytes.fromhex("004c0101000000000001")
+    table = LengthPrefixedPacket(0, 0xB2, bytes.fromhex("0a080100010105000000"))
+    # The fresh read for the edit can include changes made since the device object connected.
+    stored = dataclasses.replace(
+        ESP32_CONFIG,
+        displays=[dataclasses.replace(ESP32_CONFIG.displays[0], pixel_width=400)],
+        length_prefixed_packets=[table] if operation in ("off", "unchanged") else [],
+    )
+    expected = dataclasses.replace(stored, length_prefixed_packets=[] if operation == "off" else [table])
+    from_cache_write, cache_chunks = build_write_config_command(serialize_config(expected))
+    cache_frames = [from_cache_write, *cache_chunks]
+    edit_frames = []
+    if operation != "unchanged":
+        raw = serialize_config(expected)
+        initial, chunks = build_write_config_command(len(raw).to_bytes(2, "little") + raw[2:])
+        edit_frames = [initial, *chunks]
+    edit_response = [*_opcodes(edit_frames), b"\x00\x4c" if info_fails else info] if edit_frames else []
+    fake = fake_transport([_version(2, 27), info, _config_reply(stored), *edit_response, *_opcodes(cache_frames)])
+
+    async with opendisplay.connect(transport=fake, config=ESP32_CONFIG) as dev:
+        legacy = dev.legacy
+        assert legacy.width == dev.profile.width == 184
+        if operation == "write":
+            await legacy.write_action_table(parse_action_table(table.body))
+        elif operation == "off":
+            await legacy.set_slideshow(None)
+        elif info_fails:
+            with pytest.raises(InvalidResponseError, match="ACTION_INFO"):
+                await legacy.set_slideshow(SlideshowConfig(timer_minutes=1))
+        else:
+            await legacy.set_slideshow(SlideshowConfig(timer_minutes=1))
+
+        assert legacy.config is dev.config.cached
+        assert legacy.config is not None
+        assert legacy.config.action_table == expected.action_table
+        assert legacy.width == dev.profile.width == 400
+        await legacy.write_config(legacy.config)
+
+    edit_commands = [*edit_frames, b"\x00\x4c"] if edit_frames else []
+    assert fake.written == [READ_FW_VERSION, b"\x00\x4c", READ_CONFIG, *edit_commands, *cache_frames]
 
 
 async def test_connect_to_a_2x_efr32bg22_does_not_ask_for_the_identity(fake_transport) -> None:  # decision 3
@@ -463,8 +564,13 @@ async def test_default_still_interrogates(fake_transport) -> None:
     assert _opcodes(fake.written) == [READ_CONFIG]
 
 
-async def test_3_0_device_with_a_malformed_identity_reply_still_connects(fake_transport, caplog) -> None:
-    fake = fake_transport([_version(3, 0), bytes.fromhex("00460401"), _config_reply(ESP32_CONFIG)])  # cut short
+@pytest.mark.parametrize(
+    "replies",
+    [[bytes.fromhex("00460401")], [READ_CONFIG] * (OpenDisplayDevice.MAX_STRAY_CONFIG_FRAMES + 1)],
+    ids=["malformed", "too-many-strays"],
+)
+async def test_3_0_device_with_an_unusable_identity_reply_still_connects(fake_transport, caplog, replies) -> None:
+    fake = fake_transport([_version(3, 0), *replies, _config_reply(ESP32_CONFIG)])
 
     async with opendisplay.connect(transport=fake) as dev:
         assert dev.profile.generation is Generation.V3

@@ -32,6 +32,9 @@ IDENT_MIN_MAJOR = 3
 #: READ_IDENT proto_minor from which a display meets the OpenDisplay standard (protocol 2.9 § 11).
 STANDARD_PROTO_MINOR = 9
 
+#: READ_IDENT proto_minor required for the section 14 STORE capabilities.
+SLIDESHOW_MIN_PROTO_MINOR = 10
+
 IDENT_ESC_WINDOW = 0x01
 IDENT_ESC_FILL = 0x02
 

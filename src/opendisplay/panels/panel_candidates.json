@@ -1,0 +1,35 @@
+[
+  {
+    "board": "reterminal-sticky",
+    "display": "ep397-800x480",
+    "board_index": 20,
+    "display_index": 40,
+    "manufacturer_id": 1,
+    "board_type": 9,
+    "board_revision": 1,
+    "ic_type": 2,
+    "drive_class": "default",
+    "panel_ic_type": 69,
+    "panel_ic_type_2x": 69,
+    "pixel_width": 800,
+    "pixel_height": 480,
+    "color_scheme": 0,
+    "packets": [
+      {
+        "id": 180,
+        "number": 0,
+        "body_hex": "00180100061000000514000006100100053200017000091401000007ff"
+      },
+      {
+        "id": 181,
+        "number": 0,
+        "body_hex": "00b1000101b88800000001020301120202000005140000010207a50005c8000000"
+      },
+      {
+        "id": 181,
+        "number": 0,
+        "body_hex": "00ae000066756c6c00000000000000000001000000ffffffffffffffff000000000000000075000300270e000105060f8b93c102e7c102300802507709627676765a9d8a76620561032001e002e01005650000000002e901000102e012000fe6040ae814eb1eee7ff1ee01a500051400000100050a00000e000300000110000301040005140000010212000005140000010202000005140000010000"
+      }
+    ]
+  }
+]

@@ -386,8 +386,9 @@ def test_findmy_packet_survives_a_json_round_trip() -> None:
 
 def test_action_table_and_display_controllers_are_exposed_raw() -> None:
     action = LengthPrefixedPacket(0, 0xB2, b"\x01\x02\x03")
+    empty = LengthPrefixedPacket(1, 0xB2, b"")
     controllers = [LengthPrefixedPacket(0, 0xB3, bytes(12)), LengthPrefixedPacket(1, 0xB3, bytes(range(12)))]
-    config = _reparse(_config([*_PACKETS, action, *controllers]))
+    config = _reparse(_config([*_PACKETS, empty, action, *controllers]))
 
     assert config.action_table == action
     assert config.display_controllers == controllers

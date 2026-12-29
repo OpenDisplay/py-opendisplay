@@ -21,6 +21,8 @@ from opendisplay.models.enums import ColorScheme
 from opendisplay.models.firmware import FirmwareVersion
 from opendisplay.models.firmware_form import config_for_firmware
 from opendisplay.models.frame_layout import FrameLayout
+from opendisplay.models.panel_drive import LengthPrefixedPacket
+from opendisplay.panels import PanelDatabase, apply_migration, plan_move
 
 HALVES = FrameLayout(frame_split=1)
 
@@ -94,6 +96,27 @@ def test_a_mode_naming_scheme_8_follows_the_display_on_3_2() -> None:
 def test_a_mode_follows_back_to_scheme_8_before_3_2() -> None:
     config = _with_modes(_halves(), _mode(0, "full", scheme=4))
     assert _schemes(config_for_firmware(config, _fw(3, 1))) == [8]
+
+
+def test_converting_a_mode_removes_its_alternate_in_the_same_write() -> None:
+    mode = _mode(0, "full", scheme=8)
+    own = LengthPrefixedPacket(7, 0xB4, b"\x00\x01")
+    other = LengthPrefixedPacket(0, 0xB5, b"\x01\xb1")
+    config = _with_modes(_split(), mode, own, other)
+    config.displays.append(_display(instance_number=1))
+    written = config_for_firmware(config, _fw(3, 2))
+    assert written.length_prefixed_packets == [_mode(0, "full", scheme=4), other]
+    assert config_for_firmware(_with_modes(_split(), own, other), _fw(3, 2)).length_prefixed_packets == [own, other]
+
+    # Given the existing panel packet, migration only needs the firmware-form rewrite.
+    panel = LengthPrefixedPacket(0, 0xB1, bytes(13))
+    config.length_prefixed_packets.insert(0, panel)
+    plan = plan_move(config, PanelDatabase.load(), firmware=_fw(3, 2))
+    assert plan.needed and not plan.blocked and plan.remove == (own,) and not plan.add
+    assert config_for_firmware(apply_migration(config, plan), _fw(3, 2)).length_prefixed_packets == [
+        panel,
+        *written.length_prefixed_packets,
+    ]
 
 
 def test_inheriting_modes_other_schemes_and_other_displays_modes_are_kept() -> None:

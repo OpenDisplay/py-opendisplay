@@ -39,6 +39,18 @@ def test_link_shares_the_latest_deadline(clock: list[float]) -> None:
     assert redraw.remaining("AA:BB") == 60.0
 
 
+def test_store_refresh_follows_linked_keys_and_expires_independently(clock: list[float]) -> None:
+    redraw.mark_redrawing("OD4064C9", store_display=True)
+    redraw.mark_redrawing("AA:BB", allowance=90)
+    redraw.link("OD4064C9", "AA:BB")
+
+    assert redraw.store_redrawing("aa:bb")
+    assert not redraw.store_redrawing("CC:DD")
+    clock[0] += 60
+    assert not redraw.store_redrawing("OD4064C9", "AA:BB")
+    assert redraw.remaining("OD4064C9") == 30
+
+
 def test_empty_and_none_keys_are_ignored(clock: list[float]) -> None:
     redraw.mark_redrawing(None, "")
 

@@ -114,11 +114,13 @@ async def test_unknown_start_refusal_keeps_the_compressed_fallback() -> None:
     assert len(conn.written[1]) < len(conn.written[0])  # the retry carries no compressed payload
 
 
-async def test_unknown_uncompressed_start_refusal_is_still_an_invalid_response() -> None:
-    dev, _ = make_device([bytes.fromhex("ff700a00")], transmission_modes=ZIP_ONLY)
+@pytest.mark.parametrize("reply", ["ff70", "ff700300", "ff700a00"])
+async def test_uncompressed_start_refusal_is_still_an_invalid_response(reply: str) -> None:
+    dev, conn = make_device([bytes.fromhex(reply)], transmission_modes=ZIP_ONLY)
 
     with pytest.raises(InvalidResponseError):
         await dev._uploader.execute_upload(b"\x00" * 8, RefreshMode.FULL, use_compression=False)
+    assert _opcodes(conn) == [0x70]
 
 
 # ─── Partial START (0x76) ────────────────────────────────────────────────────
@@ -167,14 +169,16 @@ async def test_pipe_start_needs_migration() -> None:
     assert _opcodes(conn) == [0x80]  # no fallback to DIRECT_WRITE
 
 
-async def test_pipe_start_other_nack_still_falls_back_to_direct_write() -> None:
+@pytest.mark.parametrize("error", [0x03, 0x04])
+async def test_pipe_start_other_nack_still_falls_back_to_direct_write(error: int) -> None:
     dev, conn = make_device(
-        [start_nack(0x04), ACK_START, ACK_DATA, ACK_END, ACK_REFRESH], transmission_modes=ZIP_AND_PIPE
+        [start_nack(error), ACK_START, ACK_DATA, ACK_END, ACK_REFRESH], transmission_modes=ZIP_AND_PIPE
     )
 
     await dev.upload_prepared_image((b"\x00" * 8, None, Image.new("P", (8, 8), 0)), compress=False)
 
     assert _opcodes(conn)[:2] == [0x80, 0x70]
+    assert conn.written[2] == b"\x00\x71" + b"\x00" * 8
 
 
 async def test_pipe_start_unknown_opcode_answer_falls_back_to_direct_write() -> None:

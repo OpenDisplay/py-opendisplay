@@ -23,6 +23,7 @@ from opendisplay.exceptions import (
     DriveEtagMismatchError,
     DriveModeSubstitutedError,
     DriveModeTemperatureError,
+    DriveModeUnavailableError,
     DriveSequenceUnsupportedError,
     InvalidResponseError,
     NeedsMigrationError,
@@ -108,7 +109,7 @@ def test_start_answer_is_parsed() -> None:
         (0x07, DriveSequenceUnsupportedError),
         (0x08, PanelBusyError),
         (0x02, NeedsMigrationError),
-        (0x03, InvalidResponseError),
+        (0x03, DriveModeUnavailableError),
     ],
 )
 def test_each_refusal_maps_to_its_error(err: int, error: type[Exception]) -> None:
@@ -117,8 +118,8 @@ def test_each_refusal_maps_to_its_error(err: int, error: type[Exception]) -> Non
 
 
 def test_an_unnamed_refusal_names_its_code() -> None:
-    with pytest.raises(InvalidResponseError, match="0x03"):
-        parse_drive_write_start(bytes([0xFF, 0x85, 0x03, 0x01]))
+    with pytest.raises(InvalidResponseError, match="0x01"):
+        parse_drive_write_start(bytes([0xFF, 0x85, 0x01, 0x01]))
 
 
 def test_an_etag_mismatch_is_named() -> None:
@@ -233,6 +234,29 @@ async def test_a_single_pass_named_mode_sends_the_normal_frame(fake_transport) -
 
     assert fake.written[0] == bytes.fromhex("00850000000000")
     assert b"".join(frame[2:] for frame in fake.written[1:-1]) == frames
+
+
+async def test_named_drive_write_disarms_pending_preload(fake_transport) -> None:
+    dev, fake = await _connected(fake_transport)
+    try:
+        info = bytes.fromhex("00 47 01 08 00 10 00 00 00 10 02 00")
+        fake._responses.extend([info, b"\x00\x4a\x03", info, b"\x00\x4a"])  # noqa: SLF001
+        await dev.legacy.flash_preload(3)
+
+        image = Image.new("RGB", (184, 360), "white")
+        mode = next(mode for mode in ALPHA.display_modes if mode.name == "full")
+        frames, _ = prepare_multipass(image, ALPHA, mode)
+        _script_transfer(dev, fake, bytes.fromhex("0085000119"), len(frames))
+        await dev.display.show(image, mode="full", compress=False)
+    finally:
+        await dev.__aexit__(None, None, None)
+    assert fake.written[:5] == [
+        b"\x00\x47",
+        b"\x00\x4a\x03",
+        b"\x00\x47",
+        b"\x00\x4a\xff",
+        bytes.fromhex("00850000000000"),
+    ]
 
 
 async def test_show_without_a_mode_is_todays_upload(fake_transport, monkeypatch) -> None:
@@ -860,6 +884,46 @@ def test_a_declared_gray4_mode_is_not_checked_against_the_2x_panel_list(caplog) 
         opendisplay.prepare_drive_mode(_image(), config, "gray4")
 
     assert "4-gray" not in caplog.text
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_gray4_refusal_names_the_mode_and_ordinary_upload_dithers_to_mono(fake_transport, prepared) -> None:
+    display = dataclasses.replace(
+        ALPHA.displays[0],
+        pixel_width=8,
+        pixel_height=8,
+        color_scheme=opendisplay.ColorScheme.MONO,
+    )
+    config = _with_gray4_mode(dataclasses.replace(ALPHA, displays=[display]))
+    dev, fake = await _connected(fake_transport, config)
+    image = Image.new("L", (8, 8), 128)
+    gray = opendisplay.prepare_drive_mode(image, config, "gray4")
+    fake._responses.append(bytes.fromhex("ff850302"))
+    state = opendisplay.PartialState(etag=1, last_image=gray.frames, width=8, height=8, bytes_per_pixel=1)
+
+    with pytest.raises(
+        DriveModeUnavailableError,
+        match=r"^The device has no drive mode 'gray4' for the fitted panel \(0x03\); "
+        r"the stored config may have changed since it was read\.$",
+    ) as caught:
+        if prepared:
+            await dev.display.show_prepared(gray, state=state, compress=False)
+        else:
+            await dev.display.show(image, mode="gray4", state=state, compress=False)
+
+    assert caught.value.mode == "gray4"
+    assert fake.written == [bytes.fromhex("00850200000000")]
+    assert state.etag == 0 and state.last_image is None
+
+    fake.written.clear()
+    fake._responses.extend([b"\x00\x70", ACK_DATA, ACK_END, REFRESHED])
+    await dev.display.show(image, compress=False)
+
+    frame, _, processed = opendisplay.prepare_image(image, config=config, compress=False)
+    assert set(processed.tobytes()) == {0, 1}
+    assert len(frame) == 8 and len(gray.frames) == 16
+    assert fake.written == [b"\x00\x70", b"\x00\x71" + frame, b"\x00\x72\x00"]
+    await dev.__aexit__(None, None, None)
 
 
 def test_a_display_set_to_gray4_on_an_unlisted_panel_still_warns(caplog) -> None:  # noqa: ANN001

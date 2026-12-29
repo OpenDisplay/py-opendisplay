@@ -27,7 +27,15 @@ from .config import FW_FLAG_CONFIG_READ_ONLY, FW_FLAG_THIRD_PARTY, GlobalConfig
 from .firmware import FirmwareVersion
 from .ident import DeviceIdent
 
-__all__ = ["OPEN", "Permissions", "config_for_write", "flags_apply", "permissions_for"]
+__all__ = [
+    "OPEN",
+    "Permissions",
+    "check_config_write",
+    "config_for_write",
+    "flags_apply",
+    "flags_for_write",
+    "permissions_for",
+]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,8 +69,9 @@ OPEN = Permissions(config_write=True, plain_packets_only=False, presets=True, fi
 def flags_apply(firmware: FirmwareVersion, ident: DeviceIdent | None) -> bool:
     """Whether the display's ``firmware_flags`` mean anything.
 
-    Third-party firmware always reports them; OpenDisplay firmware from 0x0043 major 3 on (2.x
-    predates the field). A third-party display's 0x0043 is its own version and is not consulted.
+    Section 11.1(13) requires third-party firmware to report major 3 or later,
+    with its own version in minor.patch. An explicit third-party identity always
+    takes precedence. OpenDisplay 2.x predates the field.
     """
     return (ident is not None and ident.third_party) or firmware["major"] >= _FLAGS_MIN_MAJOR
 
@@ -73,23 +82,60 @@ def permissions_for(firmware: FirmwareVersion, config: GlobalConfig | None, iden
     A display that did not answer READ_IDENT is taken for OpenDisplay firmware: third-party
     firmware must answer it (§ 11.1(13)).
     """
+    return _permissions(firmware, config.manufacturer.firmware_flags if config is not None else 0, ident)
+
+
+def _permissions(firmware: FirmwareVersion, stored_flags: int, ident: DeviceIdent | None) -> Permissions:
     third_party = ident is not None and ident.third_party
-    read_only = config is not None and flags_apply(firmware, ident) and config.manufacturer.config_read_only
-    if third_party:
-        return Permissions(
-            config_write=not read_only,
-            plain_packets_only=True,
-            presets=False,
-            firmware_update=False,
-            factory_reset=False,
-        )
+    read_only = flags_apply(firmware, ident) and bool(stored_flags & FW_FLAG_CONFIG_READ_ONLY)
     return Permissions(
         config_write=not read_only,
-        plain_packets_only=False,
-        presets=not read_only,
-        firmware_update=True,
-        factory_reset=True,
+        plain_packets_only=third_party,
+        presets=not third_party and not read_only,
+        firmware_update=not third_party,
+        factory_reset=not third_party,
     )
+
+
+def check_config_write(stored_flags: int, firmware: FirmwareVersion, ident: DeviceIdent | None, *, plain: bool) -> None:
+    """Refuse a config write this display does not take (§ 11.7), and warn about third-party firmware.
+
+    ``stored_flags`` is byte 16 of the 0x02 the display stores (0 when it has none); ``plain`` says
+    the config to write has plain packets (0x01-0x2D) only.
+
+    Raises:
+        ConfigReadOnlyError: The stored config is read-only; nothing may be written.
+        NotPermittedError: A third-party display and a config that is not plain.
+    """
+    permissions = _permissions(firmware, stored_flags, ident)
+    if not permissions.config_write:
+        raise ConfigReadOnlyError()
+    if permissions.plain_packets_only:
+        if not plain:
+            raise NotPermittedError(
+                "A third-party display takes plain config packets only (0x01-0x2D); this config carries "
+                "presets, drive packets or an action table (0x80 and up)"
+            )
+        _LOGGER.warning(
+            "Writing the config of a display that runs third-party firmware; that firmware decides what it uses"
+        )
+
+
+def flags_for_write(flags: int, stored_flags: int, firmware: FirmwareVersion, ident: DeviceIdent | None) -> int:
+    """Byte 16 of 0x02 as it may be written to this display; see ``config_for_write``."""
+    if not flags_apply(firmware, ident):
+        return flags
+    if ident is not None and ident.third_party:
+        return stored_flags
+    if flags & FW_FLAG_THIRD_PARTY:
+        _LOGGER.info("Clearing a THIRD_PARTY flag copied into this config: the display runs OpenDisplay firmware")
+        flags &= ~FW_FLAG_THIRD_PARTY
+    if flags & FW_FLAG_CONFIG_READ_ONLY:
+        _LOGGER.warning(
+            "This config sets CONFIG_READ_ONLY: the display will refuse config writes until a factory reset "
+            "(five quick power cycles) or a reflash"
+        )
+    return flags
 
 
 def config_for_write(
@@ -111,30 +157,10 @@ def config_for_write(
         ConfigReadOnlyError: The stored config is read-only; nothing may be written.
         NotPermittedError: A third-party display and a config with presets or drive packets.
     """
-    if not permissions_for(firmware, current, ident).config_write:
-        raise ConfigReadOnlyError()
-    if not flags_apply(firmware, ident):
-        return config
+    stored = current.manufacturer.firmware_flags if current is not None else None
+    check_config_write(stored or 0, firmware, ident, plain=not config.length_prefixed_packets)
     flags = config.manufacturer.firmware_flags
-    if ident is not None and ident.third_party:
-        if config.length_prefixed_packets:
-            raise NotPermittedError(
-                "A third-party display takes plain config packets only (0x01-0x2D); this config carries "
-                "presets or drive packets (0x80 and up)"
-            )
-        _LOGGER.warning(
-            "Writing the config of a display that runs third-party firmware; that firmware decides what it uses"
-        )
-        flags = current.manufacturer.firmware_flags if current is not None else flags
-    else:
-        if flags & FW_FLAG_THIRD_PARTY:
-            _LOGGER.info("Clearing a THIRD_PARTY flag copied into this config: the display runs OpenDisplay firmware")
-            flags &= ~FW_FLAG_THIRD_PARTY
-        if flags & FW_FLAG_CONFIG_READ_ONLY:
-            _LOGGER.warning(
-                "This config sets CONFIG_READ_ONLY: the display will refuse config writes until a factory reset "
-                "(five quick power cycles) or a reflash"
-            )
+    flags = flags_for_write(flags, flags if stored is None else stored, firmware, ident)
     if flags == config.manufacturer.firmware_flags:
         return config
     return dataclasses.replace(config, manufacturer=dataclasses.replace(config.manufacturer, firmware_flags=flags))

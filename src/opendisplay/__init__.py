@@ -15,16 +15,25 @@ from .device import (
     DisplayView,
     DriveModeImage,
     OpenDisplayDevice,
+    QualifiedStoreView,
     SecurityView,
+    StoreDirectory,
+    StoreInitialization,
     connect,
     prepare_drive_mode,
     prepare_image,
     preview_image,
 )
+from .device.named_store import (
+    NamedStoreIdentity,
+    NamedStoreResult,
+    NamedStoreVerificationError,
+)
 from .discovery import discover_devices, discover_devices_with_adv
 from .discovery_ip import IpDeviceInfo, discover_ip_devices
 from .encoding.hold import PriorConflictError
 from .exceptions import (
+    ActionRunnerNotSupportedError,
     AuthenticationError,
     AuthenticationFailedError,
     AuthenticationRequiredError,
@@ -43,6 +52,8 @@ from .exceptions import (
     DeepSleepRefusedError,
     DriveModeSubstitutedError,
     DriveModeTemperatureError,
+    DriveModeUnavailableError,
+    DriveRuntimeError,
     DriveSequenceUnsupportedError,
     FrameTooLongError,
     IdentNotSupportedError,
@@ -61,9 +72,14 @@ from .exceptions import (
     OTANotSupportedError,
     PanelBusyError,
     ProtocolError,
-    QuarantinedError,
     RefreshTimeoutError,
     Sec2RequiredError,
+    SlotStoreNotSupportedError,
+    SlotStoreStartError,
+    StoreDiscoveryRequiredError,
+    StoreErrorCode,
+    StoreNotSupportedError,
+    StoreRefusedError,
     TruncatedConfigError,
 )
 from .landing import (
@@ -74,6 +90,7 @@ from .landing import (
     parse_landing_payload,
     parse_landing_url,
 )
+from .models.actions import ActionEffect, ActionEntry, ActionEntryFlags, ActionInfo, ActionStep, ActionTrigger
 from .models.advertisement import (
     AdvertisementData,
     AdvertisementTracker,
@@ -147,11 +164,36 @@ from .models.panel_drive import (
     LengthPrefixedPacket,
 )
 from .models.profile import DeviceProfile, Generation, ProfileMode, build_profile
+from .models.slots import (
+    FlashInfo,
+    FlashSlot,
+    FlashSlotAvailability,
+    FlashSlotDetail,
+    FlashSlotRole,
+    FlashSlotState,
+    FlashTemperatureSource,
+)
+from .models.stores import (
+    SlideshowCursor,
+    SlideshowGlass,
+    SlideshowMode,
+    SlideshowPreference,
+    SlideshowStatus,
+    StoreBackend,
+    StoreCapability,
+    StoreFlag,
+    StoreInfo,
+    StoreLocation,
+    StoreRef,
+    StoreState,
+)
 from .ota import find_nrf_dfu_device, perform_nrf_dfu, perform_silabs_ota
 from .partial import PartialState
 from .protocol import MANUFACTURER_ID, SERVICE_UUID
-from .sec2.errors import ClaimNotAcceptedError, DeviceLockedError, Sec2KeyRequiredError
+from .sec2.errors import ClaimQuarantinedError as QuarantinedError
+from .sec2.errors import DeviceLockedError, Sec2KeyRequiredError
 from .sensors import SensorReading, read_sensor_values
+from .slideshow import SlideshowConfig, apply_slideshow
 from .transport import BleTransport, TcpTransport, Transport
 
 
@@ -180,6 +222,38 @@ __all__ = [
     "prepare_drive_mode",
     "DriveModeImage",
     "PartialState",
+    "FlashInfo",
+    "FlashSlot",
+    "FlashSlotAvailability",
+    "FlashSlotDetail",
+    "FlashSlotRole",
+    "FlashSlotState",
+    "QualifiedStoreView",
+    "StoreBackend",
+    "StoreCapability",
+    "StoreDirectory",
+    "StoreFlag",
+    "StoreInfo",
+    "StoreInitialization",
+    "StoreLocation",
+    "StoreRef",
+    "StoreState",
+    "NamedStoreIdentity",
+    "NamedStoreResult",
+    "FlashTemperatureSource",
+    "ActionEffect",
+    "ActionEntry",
+    "ActionEntryFlags",
+    "ActionInfo",
+    "ActionStep",
+    "ActionTrigger",
+    "SlideshowConfig",
+    "SlideshowCursor",
+    "SlideshowGlass",
+    "SlideshowMode",
+    "SlideshowPreference",
+    "SlideshowStatus",
+    "apply_slideshow",
     # Transports
     "Transport",
     "TcpTransport",
@@ -198,10 +272,10 @@ __all__ = [
     "ConfigParseError",
     "TruncatedConfigError",
     "InvalidResponseError",
+    "NamedStoreVerificationError",
     "ImageEncodingError",
     "ClaimFirstError",
     "ClaimModeError",
-    "ClaimNotAcceptedError",
     "FrameTooLongError",
     "IntegrityCheckError",
     "ConfigClearError",
@@ -212,6 +286,8 @@ __all__ = [
     "DeepSleepRefusedError",
     "DriveModeSubstitutedError",
     "DriveModeTemperatureError",
+    "DriveModeUnavailableError",
+    "DriveRuntimeError",
     "DriveSequenceUnsupportedError",
     "PriorConflictError",
     "QuarantinedError",
@@ -227,6 +303,13 @@ __all__ = [
     "NeedsMigrationError",
     "NfcNotSupportedError",
     "PanelBusyError",
+    "SlotStoreNotSupportedError",
+    "SlotStoreStartError",
+    "StoreDiscoveryRequiredError",
+    "StoreErrorCode",
+    "StoreNotSupportedError",
+    "StoreRefusedError",
+    "ActionRunnerNotSupportedError",
     "IdentNotSupportedError",
     "DeviceIdent",
     "DeviceProfile",

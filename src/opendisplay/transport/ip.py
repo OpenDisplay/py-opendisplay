@@ -142,6 +142,11 @@ class TcpTransport:
             _LOGGER.debug("Error during TCP disconnect: %s", err)
 
     @property
+    def link_identity(self) -> object:
+        """Identify the writer that owns this link."""
+        return self._writer
+
+    @property
     def is_connected(self) -> bool:
         """Whether the link is up (writer present and not closing)."""
         return self._writer is not None and not self._writer.is_closing()
