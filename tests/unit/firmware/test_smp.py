@@ -217,6 +217,12 @@ async def test_an_error_code_is_a_refusal(server: _Server, links: _Links, reply:
     assert caught.value.rc == 6
 
 
+def test_a_denied_request_says_what_to_do() -> None:
+    error = smp.SmpRefusedError("group 1 command 0", 11)
+
+    assert "rc 11 (denied; a display that was released or reset must be restarted first)" in str(error)
+
+
 async def test_no_reply_is_a_stall(server: _Server, links: _Links) -> None:
     async with smp.session(DEVICE) as client:  # type: ignore[arg-type]
         server.silent_on = lambda group, command, body: True
@@ -235,7 +241,7 @@ async def test_a_dropped_link_is_a_stall_at_once(server: _Server, links: _Links)
 async def test_a_display_without_the_smp_service_is_explained(server: _Server, links: _Links) -> None:
     links.queued.extend([_Link(server, has_smp=False), _Link(server, has_smp=False)])
 
-    with pytest.raises(smp.SmpError, match="offers no SMP service"):
+    with pytest.raises(smp.SmpError, match="offers no SMP service.*must be restarted first"):
         async with smp.session(DEVICE):  # type: ignore[arg-type]
             pass
 

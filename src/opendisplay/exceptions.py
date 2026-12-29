@@ -162,13 +162,16 @@ class ClaimModeError(ProtocolError):
 
 
 class ClaimFirstError(ProtocolError):
-    """An unclaimed display refused a firmware update: ``[FF][51][FC]`` (firmware 3.5 and later).
+    """An unclaimed display takes no firmware update right now: ``[FF][51][FC]`` (firmware 3.5 and later).
 
-    Only the owner can update a display: claim it, then update it over the sealed session.
+    It answers so after a release or a factory reset, until it has restarted. Restart it, or claim it,
+    then try again.
     """
 
     def __init__(self, command: int = 0x51) -> None:
-        super().__init__("The display is not claimed and takes firmware updates only from its owner; claim it first")
+        super().__init__(
+            "The display is not claimed and takes no firmware update right now; restart it, or claim it, then try again"
+        )
         self.command = command
 
 

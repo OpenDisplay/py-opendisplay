@@ -75,7 +75,7 @@ class Refusal(IntEnum):
     REPLAY = 0xF2
     INTEGRITY = 0xF3
     QUARANTINED = 0xFB  # unclaimed, a claim-mode session ended without a claim < 10 min ago
-    CLAIM_FIRST = 0xFC  # ENTER_DFU on an unclaimed device: claim it first
+    CLAIM_FIRST = 0xFC  # ENTER_DFU on an unclaimed device that takes no update right now
     CLAIM_MODE = 0xFD
     OVERSIZE = 0xFE
 
